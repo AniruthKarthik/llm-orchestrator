@@ -8,7 +8,8 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observability"
 )
 
-func NewRouter(h *Handler) http.Handler {
+// NewRouter constructs the HTTP mux and applies middleware.
+func NewRouter(h *Handler, rl *RateLimiter) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /job", h.CreateJob)
@@ -22,10 +23,19 @@ func NewRouter(h *Handler) http.Handler {
 		}
 	})
 	mux.HandleFunc("GET /metrics", h.GetMetrics)
+	mux.HandleFunc("GET /dlq", h.GetDLQ)
+	mux.HandleFunc("GET /health", HealthHandler)
+	mux.HandleFunc("GET /ready", ReadyHandler(h.readyCheck()))
 
-	return loggingMiddleware(mux, h.obs)
+	var handler http.Handler = mux
+	handler = loggingMiddleware(handler, h.obs)
+	handler = RateLimitMiddleware(handler, rl, h.obs)
+	handler = RecoveryMiddleware(handler, h.obs)
+
+	return handler
 }
 
+// loggingMiddleware wraps an http.Handler to provide request logging and tracing.
 func loggingMiddleware(next http.Handler, obs *observability.Obs) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -53,6 +63,7 @@ type responseWriter struct {
 	status int
 }
 
+// WriteHeader captures the status code before sending it to the underlying ResponseWriter.
 func (rw *responseWriter) WriteHeader(code int) {
 	rw.status = code
 	rw.ResponseWriter.WriteHeader(code)

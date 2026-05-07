@@ -27,8 +27,10 @@ type Executor struct {
 	retriever *memory.Retriever
 	orch      *orchestrator.Orchestrator
 	obs       *observability.Obs
+	dlq       queue.DeadLetterQueue
 }
 
+// New creates a new Executor with the necessary store, queue, tool registry, memory, and observability bundle.
 func New(
 	s store.Store,
 	q queue.Queue,
@@ -46,9 +48,14 @@ func New(
 		tools:     toolMap,
 		retriever: retriever,
 		obs:       obs,
+		dlq:       queue.NewMemoryDLQ(),
 	}
 }
 
+// SetDLQ replaced the dead-letter queue implementation
+func (e *Executor) SetDLQ(dlq queue.DeadLetterQueue) { e.dlq = dlq }
+
+// SetOrchestrator sets the orchestrator for the executor to publish events.
 func (e *Executor) SetOrchestrator(o *orchestrator.Orchestrator) {
 	e.orch = o
 }
@@ -151,6 +158,13 @@ func (e *Executor) Run(ctx context.Context, task models.Task) {
 		span.SetError(execErr)
 		e.obs.Metrics.RecordTaskDuration(spanCtx, task.Type, elapsed, false)
 		e.failTask(spanCtx, task, execErr.Error())
+
+		if e.dlq != nil {
+			if dlqErr := queue.SendToDLQ(spanCtx, e.dlq, task, execErr.Error()); dlqErr != nil {
+				e.obs.Log.Warn(spanCtx, "executor: DLQ send failed", observability.F("error", dlqErr.Error()))
+			}
+		}
+
 		e.publishEvent(orchestrator.EventTaskFailed, task.JobID, task.ID)
 		return
 	}
@@ -186,6 +200,7 @@ const (
 	depStateFailed
 )
 
+// checkDeps determines if all upstream tasks have been completed successfully.
 func (e *Executor) checkDeps(jobID, taskID string) (depState, error) {
 	task, err := e.store.GetTask(jobID, taskID)
 	if err != nil {
@@ -207,6 +222,7 @@ func (e *Executor) checkDeps(jobID, taskID string) (depState, error) {
 	return depStateReady, nil
 }
 
+// executeWithRetry runs a tool with a specific input, retrying on failure up to maxTaskRetries.
 func (e *Executor) executeWithRetry(
 	ctx context.Context,
 	task models.Task,
@@ -257,6 +273,7 @@ func (e *Executor) executeWithRetry(
 	return nil, fmt.Errorf("all %d attempts failed, last: %w", maxTaskRetries, lastErr)
 }
 
+// resolveTool maps a task type string to its corresponding tool implementation.
 func (e *Executor) resolveTool(taskType string) (tools.Tool, error) {
 	if t, ok := e.tools[taskType]; ok {
 		return t, nil
@@ -276,6 +293,7 @@ func (e *Executor) resolveTool(taskType string) (tools.Tool, error) {
 	return nil, fmt.Errorf("no tool registered for task type %q", taskType)
 }
 
+// failTask marks a task as failed in the store and logs the reason.
 func (e *Executor) failTask(ctx context.Context, task models.Task, reason string) {
 	if err := e.store.UpdateTaskStatus(task.JobID, task.ID, models.TaskStatusFailed); err != nil {
 		e.obs.Log.Error(ctx, "executor: cannot mark task failed", observability.F("err", err.Error()))
@@ -283,6 +301,7 @@ func (e *Executor) failTask(ctx context.Context, task models.Task, reason string
 	e.obs.Log.Warn(ctx, "executor: task marked failed", observability.F("reason", reason))
 }
 
+// publishEvent sends an event to the orchestrator.
 func (e *Executor) publishEvent(evtType orchestrator.EventType, jobID, taskID string) {
 	if e.orch == nil {
 		return
@@ -294,6 +313,7 @@ func (e *Executor) publishEvent(evtType orchestrator.EventType, jobID, taskID st
 	})
 }
 
+// requeueWithBackoff delays and then re-submits a task to the queue for retry.
 func (e *Executor) requeueWithBackoff(task models.Task, delay time.Duration) {
 	if delay > requeueBackoffMax {
 		delay = requeueBackoffMax
@@ -309,6 +329,7 @@ func (e *Executor) requeueWithBackoff(task models.Task, delay time.Duration) {
 	}()
 }
 
+// buildInput prepares the data needed by a tool by merging task payload, job context, and memory context.
 func buildInput(task models.Task, job *models.Job, memContext string) map[string]any {
 	var input map[string]any
 	if m, ok := task.Payload.(map[string]any); ok {

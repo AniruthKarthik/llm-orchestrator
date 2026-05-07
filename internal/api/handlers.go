@@ -23,17 +23,20 @@ type Handler struct {
 	plan  *planner.Planner
 	queue queue.Queue
 	orch  *orchestrator.Orchestrator
+	dlq   queue.DeadLetterQueue
 	obs   *observability.Obs
 }
 
+// NewHandler creates a new instance of the API handler with its dependencies.
 func NewHandler(
 	s store.Store,
 	p *planner.Planner,
 	q queue.Queue,
 	orch *orchestrator.Orchestrator,
+	dlq queue.DeadLetterQueue,
 	obs *observability.Obs,
 ) *Handler {
-	return &Handler{store: s, plan: p, queue: q, orch: orch, obs: obs}
+	return &Handler{store: s, plan: p, queue: q, orch: orch, dlq: dlq, obs: obs}
 }
 
 type createJobRequest struct {
@@ -46,6 +49,7 @@ type createJobResponse struct {
 	TraceID string `json:"trace_id,omitempty"`
 }
 
+// CreateJob handles the POST /job request to start a new high-level goal.
 func (h *Handler) CreateJob(w http.ResponseWriter, r *http.Request) {
 	ctx, span := h.obs.Tracer.Start(r.Context(), "api.CreateJob")
 	defer span.End(ctx)
@@ -125,6 +129,7 @@ func (h *Handler) CreateJob(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// GetJob handles the GET /job/{id} request to retrieve the current state of a job.
 func (h *Handler) GetJob(w http.ResponseWriter, r *http.Request) {
 	ctx, span := h.obs.Tracer.Start(r.Context(), "api.GetJob")
 	defer span.End(ctx)
@@ -147,6 +152,7 @@ func (h *Handler) GetJob(w http.ResponseWriter, r *http.Request) {
 	utils.WriteJSON(w, http.StatusOK, job)
 }
 
+// GetJobResult handles the GET /job/{id}/result request to retrieve the final output if available.
 func (h *Handler) GetJobResult(w http.ResponseWriter, r *http.Request) {
 	ctx, span := h.obs.Tracer.Start(r.Context(), "api.GetJobResult")
 	defer span.End(ctx)
@@ -185,11 +191,47 @@ func (h *Handler) GetJobResult(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// GetMetrics handles the GET /metrics request to retrieve a snapshot of the system telemetry.
 func (h *Handler) GetMetrics(w http.ResponseWriter, r *http.Request) {
 	snapshot := h.obs.Metrics.Snapshot()
 	utils.WriteJSON(w, http.StatusOK, snapshot)
 }
 
+// GetDLQ handles GET /dlq — returns all dead-letter entries.
+func (h *Handler) GetDLQ(w http.ResponseWriter, r *http.Request) {
+	ctx, span := h.obs.Tracer.Start(r.Context(), "api.GetDLQ")
+	defer span.End(ctx)
+ 
+	jobID := r.URL.Query().Get("job_id")
+	entries, err := h.dlq.List(ctx, jobID)
+	if err != nil {
+		span.SetError(err)
+		utils.WriteError(w, http.StatusInternalServerError, "failed to list DLQ")
+		return
+	}
+	utils.WriteJSON(w, http.StatusOK, map[string]any{
+		"count":   len(entries),
+		"entries": entries,
+	})
+}
+
+// readyCheck returns a readiness function used by ReadyHandler.The system is ready when the worker queue is operational.
+func (h *Handler) readyCheck() func() error {
+	return func() error {
+		if _, err := h.store.GetJob("__readycheck__"); err != nil {
+			errStr := err.Error()
+			if strings.Contains(errStr, "not found") ||
+				strings.Contains(errStr, "no rows") ||
+				strings.Contains(errStr, "found") {
+				return nil
+			}
+			return fmt.Errorf("store not ready: %w", err)
+		}
+		return nil
+	}
+}
+
+// jobIDFromPath extracts the job ID from a URL path.
 func jobIDFromPath(path string) string {
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	if len(parts) < 2 {
@@ -198,6 +240,7 @@ func jobIDFromPath(path string) string {
 	return parts[len(parts)-1]
 }
 
+// newID generates a random UUID-like string.
 func newID() string {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
