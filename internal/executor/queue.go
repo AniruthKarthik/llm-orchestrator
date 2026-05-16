@@ -2,6 +2,7 @@ package executor
 
 import (
 	"container/heap"
+	"context"
 	"sync"
 )
 
@@ -49,43 +50,67 @@ func (pq *PriorityQueue) Pop() any {
 // TaskQueue defines the interface for a task queue.
 type TaskQueue interface {
 	Push(task *QueuedTask) error
-	Pop() (*QueuedTask, error)
+	Pop(ctx context.Context) (*QueuedTask, error)
 	Size() int
 }
 
 // MemoryTaskQueue is a thread-safe in-memory priority queue.
 type MemoryTaskQueue struct {
-	pq    PriorityQueue
-	mutex sync.Mutex
-	cond  *sync.Cond
+	pq     PriorityQueue
+	mutex  sync.Mutex
+	notify chan struct{}
 }
 
 func NewMemoryTaskQueue() *MemoryTaskQueue {
 	mq := &MemoryTaskQueue{
-		pq: make(PriorityQueue, 0),
+		pq:     make(PriorityQueue, 0),
+		notify: make(chan struct{}, 1),
 	}
-	mq.cond = sync.NewCond(&mq.mutex)
 	heap.Init(&mq.pq)
 	return mq
 }
 
 func (q *MemoryTaskQueue) Push(task *QueuedTask) error {
 	q.mutex.Lock()
-	defer q.mutex.Unlock()
 	heap.Push(&q.pq, task)
-	q.cond.Signal()
+	q.mutex.Unlock()
+
+	// Notify a waiting consumer
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
-func (q *MemoryTaskQueue) Pop() (*QueuedTask, error) {
-	q.mutex.Lock()
-	defer q.mutex.Unlock()
-	for q.pq.Len() == 0 {
-		q.cond.Wait()
+func (q *MemoryTaskQueue) Pop(ctx context.Context) (*QueuedTask, error) {
+	for {
+		q.mutex.Lock()
+		if q.pq.Len() > 0 {
+			item := heap.Pop(&q.pq).(*QueuedTask)
+			hasMore := q.pq.Len() > 0
+			q.mutex.Unlock()
+
+			if hasMore {
+				// Signal another consumer if there are more items
+				select {
+				case q.notify <- struct{}{}:
+				default:
+				}
+			}
+			return item, nil
+		}
+		q.mutex.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-q.notify:
+			// Loop again to check the queue
+		}
 	}
-	item := heap.Pop(&q.pq).(*QueuedTask)
-	return item, nil
 }
+
 
 func (q *MemoryTaskQueue) Size() int {
 	q.mutex.Lock()
