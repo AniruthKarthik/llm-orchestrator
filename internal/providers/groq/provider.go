@@ -29,6 +29,14 @@ func (p *GroqProvider) Name() string {
 	return "groq"
 }
 
+func (p *GroqProvider) Capabilities() providers.Capabilities {
+	return providers.Capabilities{
+		SupportsTools:     true,
+		SupportsStreaming: true,
+		SupportsVision:    false,
+	}
+}
+
 func (p *GroqProvider) Stream(
 	ctx context.Context,
 	request providers.GenerateRequest,
