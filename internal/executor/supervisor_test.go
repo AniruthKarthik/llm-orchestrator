@@ -13,7 +13,10 @@ func TestSupervisor_CheckStuckTasks(t *testing.T) {
 	s := store.NewMemoryStore()
 	ar := agents.NewAgentRegistry()
 	art := core.NewArtifactRegistry()
-	e := NewExecutor(NewWorkerRegistry(), ar, art, nil, s)
+	mem := core.NewMemoryRegistry()
+	tr := core.NewToolRegistry()
+	tp := core.NewToolPolicy()
+	e := NewExecutor(NewWorkerRegistry(), ar, art, mem, tr, tp, nil, s)
 	supervisor := NewSupervisor(s, e, 100*time.Millisecond)
 
 	// 1. Setup a stuck task
