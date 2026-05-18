@@ -292,7 +292,7 @@ func (e *Executor) executeTask(
 
 	if len(agentIDs) > 0 {
 		// Agent-based execution with fallback
-		agentExec := agents.NewAgentExecutor(e.agentRegistry)
+		agentExec := agents.NewAgentExecutor(e.agentRegistry, e.artifactRegistry)
 		handler = func(ctx context.Context, execCtx *ExecutionContext, t *core.Task) (map[string]any, error) {
 			var lastErr error
 			for _, id := range agentIDs {
@@ -326,6 +326,34 @@ func (e *Executor) executeTask(
 		store.TaskToRecord(workflow.ID, task),
 	); err != nil {
 		return err
+	}
+
+	if task.RequiresApproval {
+		if err := task.WaitForApproval(); err != nil {
+			return err
+		}
+		if err := e.store.UpdateTask(store.TaskToRecord(workflow.ID, task)); err != nil {
+			return err
+		}
+
+		fmt.Printf("[Executor] Task %s is waiting for approval\n", task.ID)
+
+		// Wait for approval via store update (e.g., from API)
+		for {
+			time.Sleep(1 * time.Second)
+			rec, _ := e.store.GetTask(workflow.ID, task.ID)
+			if rec.Status == string(core.TaskRunning) {
+				// Approved externally
+				_ = task.Approve() // Update local state
+				break
+			}
+			// Check for timeout or cancellation
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+		}
 	}
 
 	e.eventBus.Publish(events.Event{
