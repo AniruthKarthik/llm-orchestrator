@@ -4,6 +4,24 @@ import { useWorkflowStore } from '@/store/useWorkflowStore';
 import type { Artifact } from '@/types';
 
 function ArtifactPreviewModal({ artifact, onClose }: { artifact: Artifact; onClose: () => void }) {
+  // Intelligently extract actual text response if data is an object
+  let displayContent = artifact.data;
+  let isExtracted = false;
+
+  if (typeof artifact.data === 'object' && artifact.data !== null) {
+    const d = artifact.data as any;
+    if (d.response && typeof d.response === 'string') {
+      displayContent = d.response;
+      isExtracted = true;
+    } else if (d.output && typeof d.output === 'string') {
+      displayContent = d.output;
+      isExtracted = true;
+    }
+  }
+
+  const renderAsJson = !isExtracted && (artifact.type === 'JSON' || typeof displayContent !== 'string');
+  const renderAsCode = !isExtracted && artifact.type === 'CODE';
+
   return (
     <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={onClose}>
       <div
@@ -24,15 +42,28 @@ function ArtifactPreviewModal({ artifact, onClose }: { artifact: Artifact; onClo
             <X size={18} />
           </button>
         </div>
-        <div className="flex-1 overflow-auto p-4">
-          <pre className="text-xs font-mono bg-[#0d1117] text-[#e6edf3] p-4 rounded-md overflow-auto whitespace-pre-wrap break-all">
-            {typeof artifact.data === 'string'
-              ? artifact.data
-              : JSON.stringify(artifact.data, null, 2)}
-          </pre>
+        <div className="flex-1 overflow-auto bg-muted/5 p-6">
+          <div className="max-w-3xl mx-auto">
+            {renderAsJson ? (
+              <pre className="text-xs font-mono bg-[#0d1117] text-[#e6edf3] p-4 rounded-md overflow-auto whitespace-pre-wrap break-all shadow-inner border border-[#30363d]">
+                {JSON.stringify(displayContent, null, 2)}
+              </pre>
+            ) : renderAsCode ? (
+              <pre className="text-xs font-mono bg-[#0d1117] text-[#e6edf3] p-4 rounded-md overflow-auto whitespace-pre-wrap break-all shadow-inner border border-[#30363d]">
+                {displayContent as string}
+              </pre>
+            ) : (
+              <div className="prose prose-sm dark:prose-invert max-w-none">
+                <div className="text-[14px] leading-relaxed text-foreground whitespace-pre-wrap font-sans">
+                  {displayContent as string}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
-        <div className="p-3 border-t border-border text-xs text-muted-foreground">
-          Created: {new Date(artifact.createdAt).toLocaleString()} · Type: {artifact.type}
+        <div className="p-3 bg-card border-t border-border text-[11px] text-muted-foreground flex justify-between">
+          <span>Created: {new Date(artifact.createdAt).toLocaleString()}</span>
+          <span className="uppercase font-semibold tracking-wider">{artifact.type}</span>
         </div>
       </div>
     </div>
