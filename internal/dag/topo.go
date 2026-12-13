@@ -11,92 +11,42 @@ type TopologicalPlanner struct {
 }
 
 func NewTopologicalPlanner() *TopologicalPlanner {
-	return &TopologicalPlanner{
-		validator: NewValidator(),
-	}
+	return &TopologicalPlanner{validator: NewValidator()}
 }
 
-func (p *TopologicalPlanner) BuildExecutionPlan(
-	workflow *core.Workflow,
-) (*ExecutionPlan, error) {
+func (p *TopologicalPlanner) BuildExecutionPlan(workflow *core.Workflow) (*ExecutionPlan, error) {
 	if err := p.validator.Validate(workflow); err != nil {
 		return nil, err
 	}
 
 	tasks := workflow.GetTasks()
 	plan := NewExecutionPlan(workflow.ID)
-	indegree := p.buildIndegreeMap(tasks)
-	adjacency := p.buildAdjacencyList(tasks)
-	processed := make(map[string]bool)
-
-	level := 0
-	for {
-		currentLevelTasks := p.collectZeroIndegree(indegree, processed)
-		if len(currentLevelTasks) == 0 {
-			break
-		}
-
-		stage := ExecutionStage{
-			Level:   level,
-			TaskIDs: currentLevelTasks,
-		}
-		plan.AddStage(stage)
-
-		for _, taskID := range currentLevelTasks {
-			processed[taskID] = true
-			p.decrementNeighbors(taskID, adjacency, indegree)
-		}
-		level++
-	}
-
-	return plan, nil
-}
-
-func (p *TopologicalPlanner) buildIndegreeMap(
-	tasks map[string]*core.Task,
-) map[string]int {
-	indegree := make(map[string]int)
+	indegree := make(map[string]int, len(tasks))
+	dependents := make(map[string][]string, len(tasks))
+	var frontier []string
 	for id, task := range tasks {
-		if _, exists := indegree[id]; !exists {
-			indegree[id] = 0
-		}
 		indegree[id] = len(task.Dependencies)
-	}
-	return indegree
-}
-
-func (p *TopologicalPlanner) buildAdjacencyList(
-	tasks map[string]*core.Task,
-) map[string][]string {
-	adjacency := make(map[string][]string)
-	for id, task := range tasks {
-		for _, dep := range task.Dependencies {
-			adjacency[dep] = append(adjacency[dep], id)
+		if len(task.Dependencies) == 0 {
+			frontier = append(frontier, id)
+		}
+		for _, dependency := range task.Dependencies {
+			dependents[dependency] = append(dependents[dependency], id)
 		}
 	}
-	return adjacency
-}
 
-func (p *TopologicalPlanner) collectZeroIndegree(
-	indegree map[string]int,
-	processed map[string]bool,
-) []string {
-	var tasks []string
-	for id, count := range indegree {
-		if count == 0 && !processed[id] {
-			tasks = append(tasks, id)
+	for level := 0; len(frontier) > 0; level++ {
+		sort.Strings(frontier)
+		plan.AddStage(ExecutionStage{Level: level, TaskIDs: frontier})
+		var next []string
+		for _, id := range frontier {
+			for _, dependent := range dependents[id] {
+				indegree[dependent]--
+				if indegree[dependent] == 0 {
+					next = append(next, dependent)
+				}
+			}
 		}
+		frontier = next
 	}
-	sort.Strings(tasks)
-	return tasks
-}
-
-func (p *TopologicalPlanner) decrementNeighbors(
-	taskID string,
-	adjacency map[string][]string,
-	indegree map[string]int,
-) {
-	for _, neighbor := range adjacency[taskID] {
-		indegree[neighbor]--
-	}
+	return plan, nil
 }

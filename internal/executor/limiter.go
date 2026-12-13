@@ -2,6 +2,8 @@ package executor
 
 import (
 	"context"
+	"errors"
+	"math"
 	"sync"
 	"time"
 )
@@ -19,10 +21,12 @@ type TokenBucketLimiter struct {
 	tokens     float64
 	lastRefill time.Time
 	mu         sync.Mutex
+	invalid    bool
 }
 
 func NewTokenBucketLimiter(rate, capacity float64) *TokenBucketLimiter {
 	return &TokenBucketLimiter{
+		invalid:    rate <= 0 || capacity < 1 || math.IsNaN(rate) || math.IsInf(rate, 0) || math.IsNaN(capacity) || math.IsInf(capacity, 0),
 		rate:       rate,
 		capacity:   capacity,
 		tokens:     capacity,
@@ -41,7 +45,13 @@ func (l *TokenBucketLimiter) refill() {
 }
 
 func (l *TokenBucketLimiter) Wait(ctx context.Context) error {
+	if l.invalid {
+		return errors.New("token bucket requires a finite positive rate and capacity of at least one")
+	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		l.mu.Lock()
 		l.refill()
 		if l.tokens >= 1 {
@@ -52,7 +62,7 @@ func (l *TokenBucketLimiter) Wait(ctx context.Context) error {
 
 		// Calculate sleep time
 		needed := 1 - l.tokens
-		sleepTime := time.Duration(needed / l.rate * float64(time.Second))
+		sleepTime := time.Duration(max(1, min(needed/l.rate, (24*time.Hour).Seconds())*float64(time.Second)))
 		l.mu.Unlock()
 
 		select {
@@ -65,6 +75,9 @@ func (l *TokenBucketLimiter) Wait(ctx context.Context) error {
 }
 
 func (l *TokenBucketLimiter) Allow() bool {
+	if l.invalid {
+		return false
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.refill()
@@ -82,7 +95,7 @@ type ConcurrencyLimiter struct {
 
 func NewConcurrencyLimiter(limit int) *ConcurrencyLimiter {
 	return &ConcurrencyLimiter{
-		sem: make(chan struct{}, limit),
+		sem: make(chan struct{}, max(1, limit)),
 	}
 }
 
@@ -91,6 +104,10 @@ func (l *ConcurrencyLimiter) Acquire(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case l.sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			l.Release()
+			return err
+		}
 		return nil
 	}
 }

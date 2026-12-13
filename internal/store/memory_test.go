@@ -9,7 +9,7 @@ import (
 func TestMemoryStore_DeepCopy(t *testing.T) {
 	s := NewMemoryStore()
 	workflowID := "w1"
-	s.SaveWorkflow(WorkflowRecord{ID: workflowID})
+	s.SaveWorkflow(t.Context(), WorkflowRecord{ID: workflowID})
 
 	nestedMap := map[string]any{
 		"key1": "val1",
@@ -25,7 +25,7 @@ func TestMemoryStore_DeepCopy(t *testing.T) {
 	}
 
 	// Save task
-	err := s.SaveTask(task)
+	err := s.SaveTask(t.Context(), task)
 	if err != nil {
 		t.Fatalf("failed to save task: %v", err)
 	}
@@ -34,7 +34,7 @@ func TestMemoryStore_DeepCopy(t *testing.T) {
 	nestedMap["nested"].(map[string]any)["inner"] = "mutated"
 
 	// Retrieve task from store
-	retrieved, err := s.GetTask(workflowID, "t1")
+	retrieved, err := s.GetTask(t.Context(), workflowID, "t1")
 	if err != nil {
 		t.Fatalf("failed to get task: %v", err)
 	}
@@ -49,7 +49,7 @@ func TestMemoryStore_DeepCopy(t *testing.T) {
 	retrieved.Input["nested"].(map[string]any)["inner"] = "mutated_again"
 
 	// Retrieve again
-	retrieved2, _ := s.GetTask(workflowID, "t1")
+	retrieved2, _ := s.GetTask(t.Context(), workflowID, "t1")
 	innerVal2 := retrieved2.Input["nested"].(map[string]any)["inner"]
 	if innerVal2 != "orig" {
 		t.Errorf("expected inner value 'orig' on second retrieval, got '%v'", innerVal2)
@@ -92,10 +92,10 @@ func TestCoreTask_DeepCopy(t *testing.T) {
 
 func TestMemoryStore_ListWorkflows(t *testing.T) {
 	s := NewMemoryStore()
-	s.SaveWorkflow(WorkflowRecord{ID: "w1", Name: "Workflow 1"})
-	s.SaveWorkflow(WorkflowRecord{ID: "w2", Name: "Workflow 2"})
+	s.SaveWorkflow(t.Context(), WorkflowRecord{ID: "w1", Name: "Workflow 1"})
+	s.SaveWorkflow(t.Context(), WorkflowRecord{ID: "w2", Name: "Workflow 2"})
 
-	workflows, err := s.ListWorkflows()
+	workflows, err := s.ListWorkflows(t.Context())
 	if err != nil {
 		t.Fatalf("ListWorkflows failed: %v", err)
 	}

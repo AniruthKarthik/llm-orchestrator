@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { Workflow, Provider, Agent, Artifact, Task } from '@/types';
+import type { Workflow, Provider, Agent, Artifact } from '@/types';
 import api from '@/api/client';
 import { toast } from '@/store/useToastStore';
 
@@ -10,13 +10,22 @@ interface ResourceState<T> {
   error: string | null;
 }
 
+interface TokenUsage {
+  totalPromptTokens: number;
+  totalCompletionTokens: number;
+  totalTokens: number;
+  byModel: { model: string; promptTokens: number; completionTokens: number; totalTokens: number }[];
+}
+
 interface MetricsData {
+  tokenUsage?: TokenUsage;
   activeWorkflows: number;
   completedWorkflows: number;
   failedWorkflows: number;
   pendingWorkflows: number;
   totalWorkflows: number;
   tasksInQueue: number;
+  queueCounts: Record<'PENDING' | 'RUNNING' | 'WAITING_FOR_APPROVAL', number>;
   providersOnline: number;
   providers: Provider[];
 }
@@ -27,17 +36,16 @@ interface WorkflowState {
   providers: ResourceState<Provider>;
   agents: ResourceState<Agent>;
   artifacts: ResourceState<Artifact>;
-  queueTasks: ResourceState<Task>;
   metrics: MetricsData | null;
   metricsLoading: boolean;
+  metricsError: string | null;
 
   // Actions
   fetchWorkflows: () => Promise<void>;
   fetchProviders: () => Promise<void>;
   fetchAgents: () => Promise<void>;
   fetchArtifacts: () => Promise<void>;
-  fetchQueues: () => Promise<void>;
-  fetchMetrics: () => Promise<void>;
+  fetchMetrics: (signal?: AbortSignal) => Promise<void>;
   createWorkflow: (workflow: Record<string, unknown>) => Promise<Workflow | null>;
   deleteWorkflow: (id: string) => Promise<boolean>;
   executeWorkflow: (id: string) => Promise<boolean>;
@@ -54,15 +62,15 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   providers: emptyResource<Provider>(),
   agents: emptyResource<Agent>(),
   artifacts: emptyResource<Artifact>(),
-  queueTasks: emptyResource<Task>(),
   metrics: null,
   metricsLoading: false,
+  metricsError: null,
 
   fetchWorkflows: async () => {
     set((s) => ({ workflows: { ...s.workflows, isLoading: true, error: null } }));
     try {
-      const response = await api.get('/workflows');
-      set({ workflows: { data: response.data ?? [], isLoading: false, error: null } });
+      const response = await api.get<{ items: Workflow[] }>('/workflows', { params: { limit: 50 } });
+      set({ workflows: { data: response.data.items, isLoading: false, error: null } });
     } catch (error: unknown) {
       const msg = extractErrorMessage(error);
       set((s) => ({ workflows: { ...s.workflows, isLoading: false, error: msg } }));
@@ -102,24 +110,14 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     }
   },
 
-  fetchQueues: async () => {
-    set((s) => ({ queueTasks: { ...s.queueTasks, isLoading: true, error: null } }));
-    try {
-      const response = await api.get('/queues');
-      set({ queueTasks: { data: response.data ?? [], isLoading: false, error: null } });
-    } catch (error: unknown) {
-      const msg = extractErrorMessage(error);
-      set((s) => ({ queueTasks: { ...s.queueTasks, isLoading: false, error: msg } }));
-    }
-  },
-
-  fetchMetrics: async () => {
+  fetchMetrics: async (signal) => {
+    if (get().metricsLoading || signal?.aborted) return;
     set({ metricsLoading: true });
     try {
-      const response = await api.get('/metrics');
-      set({ metrics: response.data, metricsLoading: false });
-    } catch {
-      set({ metricsLoading: false });
+      const response = await api.get<MetricsData>('/metrics', { signal });
+      set({ metrics: response.data, metricsLoading: false, metricsError: null });
+    } catch (error) {
+      set((state) => ({ metricsLoading: false, metricsError: signal?.aborted ? state.metricsError : extractErrorMessage(error) }));
     }
   },
 
@@ -129,8 +127,6 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       const response = await api.post('/workflows', workflow);
       // Refresh list after creation
       get().fetchWorkflows();
-      // Only import toast inside the module to avoid circular deps if any
-      const { toast } = await import('@/store/useToastStore');
       toast.success(`Workflow created successfully!`);
       return response.data as Workflow;
     } catch (error: unknown) {
@@ -163,8 +159,6 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     try {
       await api.post(`/workflows/${id}/execute`, {});
       toast.success('Workflow execution started.');
-      // Refresh to get updated status
-      setTimeout(() => get().fetchWorkflows(), 1000);
       return true;
     } catch (error: unknown) {
       const msg = extractErrorMessage(error);

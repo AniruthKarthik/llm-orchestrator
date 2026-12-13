@@ -1,30 +1,24 @@
+import { usePagedResource } from '@/hooks/usePagedResource';
+import { Pagination } from '@/components/Pagination';
+import { useWsContext } from '@/context/WsContext';
+import type { Task } from '@/types';
 import { useEffect, useState } from 'react';
 import { Search, ListTodo, Loader2, RefreshCw } from 'lucide-react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { cn } from '@/lib/utils';
 
 export default function QueuesPage() {
-  const { queueTasks, fetchQueues } = useWorkflowStore();
   const [search, setSearch] = useState('');
+  const queueTasks = usePagedResource<Task>('/queues', search, 5_000);
+  const { refresh } = queueTasks;
+  const { addListener, isConnected } = useWsContext();
+  const statusCounts = useWorkflowStore((state) => state.metrics?.queueCounts);
+  const metricsError = useWorkflowStore((state) => state.metricsError);
 
-  useEffect(() => {
-    fetchQueues();
-    const interval = setInterval(fetchQueues, 5000);
-    return () => clearInterval(interval);
-  }, [fetchQueues]);
-
-  const filtered = queueTasks.data.filter(
-    (t) =>
-      t.id?.toLowerCase().includes(search.toLowerCase()) ||
-      t.workflowId?.toLowerCase().includes(search.toLowerCase()) ||
-      t.name?.toLowerCase().includes(search.toLowerCase())
-  );
-
-  const statusCounts = {
-    PENDING: queueTasks.data.filter((t) => t.status === 'PENDING').length,
-    RUNNING: queueTasks.data.filter((t) => t.status === 'RUNNING').length,
-    WAITING: queueTasks.data.filter((t) => t.status === 'WAITING_FOR_APPROVAL').length,
-  };
+  useEffect(() => addListener((event) => {
+    if (event.type.startsWith('TASK_') && event.type !== 'TASK_TOKEN_USAGE') refresh();
+  }), [addListener, refresh]);
+  useEffect(() => { if (isConnected) refresh(); }, [isConnected, refresh]);
 
   return (
     <div className="p-6 max-w-[1600px] mx-auto space-y-6">
@@ -36,7 +30,7 @@ export default function QueuesPage() {
           </p>
         </div>
         <button
-          onClick={fetchQueues}
+          onClick={refresh}
           disabled={queueTasks.isLoading}
           className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground border border-border px-3 py-1.5 rounded-md hover:bg-secondary transition-colors disabled:opacity-50"
         >
@@ -51,11 +45,13 @@ export default function QueuesPage() {
         </div>
       )}
 
+      {metricsError && <p role="alert" className="text-xs text-red-600">{metricsError}</p>}
+
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {[
-          { label: 'Pending', count: statusCounts.PENDING, color: 'text-orange-600' },
-          { label: 'Running', count: statusCounts.RUNNING, color: 'text-blue-600' },
-          { label: 'Awaiting Approval', count: statusCounts.WAITING, color: 'text-amber-600' },
+          { label: 'Pending', count: statusCounts?.PENDING ?? '—', color: 'text-orange-600' },
+          { label: 'Running', count: statusCounts?.RUNNING ?? '—', color: 'text-blue-600' },
+          { label: 'Awaiting Approval', count: statusCounts?.WAITING_FOR_APPROVAL ?? '—', color: 'text-amber-600' },
         ].map((s) => (
           <div key={s.label} className="bg-card border border-border rounded-lg p-4 shadow-sm">
             <div className="text-[10px] font-bold text-muted-foreground uppercase mb-1">{s.label}</div>
@@ -67,7 +63,7 @@ export default function QueuesPage() {
       <div className="bg-card border border-border rounded-lg shadow-sm">
         <div className="p-3 border-b border-border flex items-center justify-between bg-muted/20">
           <span className="text-xs font-bold text-muted-foreground">
-            Global Task Queue ({filtered.length})
+            Global Task Queue
           </span>
           <div className="relative">
             <Search size={12} className="absolute left-2.5 top-2 text-muted-foreground" />
@@ -84,7 +80,7 @@ export default function QueuesPage() {
             <div className="py-20 flex justify-center">
               <Loader2 size={24} className="animate-spin text-muted-foreground" />
             </div>
-          ) : filtered.length === 0 ? (
+          ) : queueTasks.data.length === 0 ? (
             <div className="py-20 text-center">
               <ListTodo size={48} className="mx-auto text-muted-foreground opacity-20 mb-4" />
               <p className="text-muted-foreground text-sm">
@@ -103,8 +99,8 @@ export default function QueuesPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border font-medium">
-                {filtered.map((task) => (
-                  <tr key={task.id} className="hover:bg-secondary/10 transition-colors">
+                {queueTasks.data.map((task) => (
+                  <tr key={JSON.stringify([task.workflowId, task.id])} className="hover:bg-secondary/10 transition-colors">
                     <td className="px-4 py-3 font-mono text-[11px]">{task.id}</td>
                     <td className="px-4 py-3">{task.name || '—'}</td>
                     <td className="px-4 py-3 text-muted-foreground font-mono text-[11px]">{task.workflowId}</td>
@@ -131,6 +127,7 @@ export default function QueuesPage() {
             </table>
           )}
         </div>
+        <Pagination {...queueTasks} />
       </div>
     </div>
   );

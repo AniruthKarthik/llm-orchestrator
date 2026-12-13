@@ -17,11 +17,11 @@ import (
 type AgentRole string
 
 const (
-	RolePlanner   AgentRole = "PLANNER"
+	RolePlanner    AgentRole = "PLANNER"
 	RoleResearcher AgentRole = "RESEARCHER"
-	RoleExecutor  AgentRole = "EXECUTOR"
-	RoleReviewer  AgentRole = "REVIEWER"
-	RoleEvaluator AgentRole = "EVALUATOR"
+	RoleExecutor   AgentRole = "EXECUTOR"
+	RoleReviewer   AgentRole = "REVIEWER"
+	RoleEvaluator  AgentRole = "EVALUATOR"
 )
 
 // Agent represents a runtime entity with specific configuration.
@@ -81,8 +81,10 @@ func (r *AgentRegistry) List() []*Agent {
 
 // AgentExecutor is responsible for executing tasks using an agent.
 type AgentExecutor struct {
+	eventSink        func(context.Context, events.Event)
 	registry         *AgentRegistry
 	artifactRegistry *core.ArtifactRegistry
+	artifactView     *core.ArtifactView
 	eventBus         *events.EventBus
 }
 
@@ -92,6 +94,16 @@ func NewAgentExecutor(r *AgentRegistry, ar *core.ArtifactRegistry, eb *events.Ev
 		artifactRegistry: ar,
 		eventBus:         eb,
 	}
+}
+
+func (e *AgentExecutor) WithEventSink(sink func(context.Context, events.Event)) *AgentExecutor {
+	e.eventSink = sink
+	return e
+}
+
+func (e *AgentExecutor) WithArtifactView(view *core.ArtifactView) *AgentExecutor {
+	e.artifactView = view
+	return e
 }
 
 func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.Task) (map[string]any, error) {
@@ -105,145 +117,57 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 	if agent.Provider != "" {
 		provider, err := providers.Get(agent.Provider)
 		if err != nil {
-			return nil, fmt.Errorf("failed to get provider for agent %s: %w", agent.Name, err)
+			return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: fmt.Errorf("resolve provider for agent %s: %w", agent.Name, err)}
 		}
 
-		// Prepare messages
-		messages := []providers.Message{}
-		
-		var systemPrompt strings.Builder
-
-		// 1. System Prompt
-		if agent.SystemPrompt != "" {
-			systemPrompt.WriteString(agent.SystemPrompt)
-			systemPrompt.WriteString("\n\n")
+		var artifacts []*core.Artifact
+		if e.artifactView != nil {
+			artifacts = e.artifactView.List()
+		} else if e.artifactRegistry != nil {
+			artifacts = e.artifactRegistry.ListByRun(task.WorkflowID, task.RunID)
+		}
+		req, err := prepareRequest(agent, task, provider.Capabilities(), artifacts)
+		if err != nil {
+			return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: err}
 		}
 
-		// 1b. Inject direct dependency outputs from task.Input["dep_outputs"]
-		// This is the primary, authoritative source of upstream task results.
-		if depOutputs, ok := task.Input["dep_outputs"].(map[string]any); ok && len(depOutputs) > 0 {
-			systemPrompt.WriteString("## Outputs from upstream tasks you depend on\n")
-			systemPrompt.WriteString("The following are the COMPLETE outputs of the tasks that ran before you. ")
-			systemPrompt.WriteString("Use them as the primary context and input for your work.\n\n")
-			for depLabel, depOut := range depOutputs {
-				// Skip numeric taskID duplicates if we have the named version
-				// (we store both depID and depName so skip raw IDs when name exists)
-				outJSON, _ := json.MarshalIndent(depOut, "  ", "  ")
-				// Extract just the "response" or "output" field if available for cleaner context
-				if outMap, ok := depOut.(map[string]any); ok {
-					if resp, ok := outMap["response"].(string); ok && resp != "" {
-						systemPrompt.WriteString(fmt.Sprintf("### Task: %s\n%s\n\n", depLabel, resp))
-						continue
-					}
-					if out, ok := outMap["output"].(string); ok && out != "" {
-						systemPrompt.WriteString(fmt.Sprintf("### Task: %s\n%s\n\n", depLabel, out))
-						continue
-					}
-				}
-				systemPrompt.WriteString(fmt.Sprintf("### Task: %s\n```json\n%s\n```\n\n", depLabel, string(outJSON)))
-			}
-		}
-
-		// 2. Retrieval Injection: Inject relevant artifacts
-		if e.artifactRegistry != nil {
-			artifacts := e.artifactRegistry.ListByWorkflow(task.WorkflowID)
-			if len(artifacts) > 0 {
-				stitcher := NewContextStitcher(32000) // Increased limit to 32k chars (~8k tokens)
-
-				// Identify dependencies for highlighting
-				deps := make(map[string]bool)
-				for _, d := range task.Dependencies {
-					deps[d] = true
-				}
-
-				artifactStrings := make([]string, 0, len(artifacts))
-				for _, a := range artifacts {
-					dataJSON, _ := json.MarshalIndent(a.Data, "  ", "  ")
-					
-					isDep := ""
-					if deps[a.TaskID] {
-						isDep = " [DIRECT DEPENDENCY]"
-					}
-
-					artifactStrings = append(artifactStrings, fmt.Sprintf("- Artifact: %s%s (Type: %s, From Task: %s)\n  Data: %s", a.Name, isDep, a.Type, a.TaskID, string(dataJSON)))
-				}
-
-				contextMsg := "The following artifacts are available from previous tasks in this workflow. You can reference them by their name or the data provided below:\n"
-				contextMsg += stitcher.StitchArtifacts(artifactStrings)
-
-				systemPrompt.WriteString("## Context from previous tasks\n")
-				systemPrompt.WriteString(contextMsg)
-			}
-		}
-
-		if systemPrompt.Len() > 0 {
-			messages = append(messages, providers.Message{Role: "system", Content: systemPrompt.String()})
-		}
-
-		// Prepare user prompt with interpolation
-		userPrompt := ""
-		if prompt, ok := task.Input["prompt"].(string); ok && prompt != "" {
-			userPrompt = prompt
-		} else {
-			// fallback generic prompt
-			userPrompt = fmt.Sprintf("Execute task: %s. Description: %s", task.Name, task.Description)
-		}
-
-		// 3. Template Interpolation: Replace {{Task Name.field}} with actual values
-		if e.artifactRegistry != nil {
-			artifacts := e.artifactRegistry.ListByWorkflow(task.WorkflowID)
-			for _, a := range artifacts {
-				// Remove " Output" suffix from artifact name for easier referencing if it exists
-				cleanName := strings.TrimSuffix(a.Name, " Output")
-				
-				// Try to replace {{TaskName}} with the whole data
-				dataJSON, _ := json.Marshal(a.Data)
-				placeholder := fmt.Sprintf("{{%s}}", cleanName)
-				userPrompt = strings.ReplaceAll(userPrompt, placeholder, string(dataJSON))
-
-				// If data is a map, allow referencing specific fields: {{TaskName.field}}
-				if dataMap, ok := a.Data.(map[string]any); ok {
-					for k, v := range dataMap {
-						fieldPlaceholder := fmt.Sprintf("{{%s.%s}}", cleanName, k)
-						valStr := fmt.Sprintf("%v", v)
-						if vs, ok := v.(string); ok {
-							valStr = vs
-						} else {
-							vj, _ := json.Marshal(v)
-							valStr = string(vj)
-						}
-						userPrompt = strings.ReplaceAll(userPrompt, fieldPlaceholder, valStr)
-					}
-				}
-			}
-		}
-
-		messages = append(messages, providers.Message{Role: "user", Content: userPrompt})
-
-		req := providers.GenerateRequest{
-			Model:    agent.Model,
-			Messages: messages,
-		}
-
+		started := time.Now()
 		resp, err := provider.Generate(ctx, req)
+		latency := time.Since(started)
 		if err != nil {
 			return nil, fmt.Errorf("LLM generation failed: %w", err)
 		}
 
+		if resp == nil {
+			return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: fmt.Errorf("provider %s returned no generation response", agent.Provider)}
+		}
+
 		// Publish token usage
-		if e.eventBus != nil {
-			e.eventBus.Publish(events.Event{
+		if e.eventSink != nil || e.eventBus != nil {
+			event := events.Event{
 				Type:       events.TaskTokenUsage,
 				WorkflowID: task.WorkflowID,
+				RunID:      task.RunID,
 				TaskID:     task.ID,
 				Timestamp:  time.Now(),
 				Payload: map[string]any{
-					"model":             resp.Model,
+					"model":             agent.Model,
+					"provider":          agent.Provider,
+					"latency_ms":        float64(latency) / float64(time.Millisecond),
 					"prompt_tokens":     resp.Usage.PromptTokens,
 					"completion_tokens": resp.Usage.CompletionTokens,
 					"total_tokens":      resp.Usage.TotalTokens,
+					"attempt":           task.Attempt,
 				},
-			})
+			}
+			if index, ok := task.Input["iteration_index"]; ok {
+				event.Payload["iteration"] = index
+			}
+			if e.eventSink != nil {
+				e.eventSink(ctx, event)
+			} else {
+				e.eventBus.Publish(event)
+			}
 		}
 
 		result := map[string]any{

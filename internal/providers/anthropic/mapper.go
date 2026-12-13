@@ -17,7 +17,7 @@ func mapGenerateRequest(req providers.GenerateRequest) anthropicGenerateRequest 
 		} else {
 			msgs = append(msgs, anthropicMessage{
 				Role:    m.Role,
-				Content: m.Content,
+				Content: mapContent(m),
 			})
 		}
 	}
@@ -53,4 +53,20 @@ func mapGenerateResponse(resp anthropicGenerateResponse) *providers.GenerateResp
 			TotalTokens:      resp.Usage.InputTokens + resp.Usage.OutputTokens,
 		},
 	}
+}
+
+func mapContent(m providers.Message) any {
+	if len(m.Images) == 0 {
+		return m.Content
+	}
+	blocks := make([]anthropicContentBlock, 0, len(m.Images)+1)
+	if m.Content != "" {
+		blocks = append(blocks, anthropicContentBlock{Type: "text", Text: m.Content})
+	}
+	for _, image := range m.Images {
+		blocks = append(blocks, anthropicContentBlock{Type: "image", Source: &anthropicImageSource{
+			Type: "base64", MediaType: image.MIMEType, Data: image.Base64,
+		}})
+	}
+	return blocks
 }

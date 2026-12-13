@@ -1,0 +1,178 @@
+package executor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/dag"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
+)
+
+// PrepareRun saves a queued run and its immutable definition before a caller acknowledges it.
+func (r *Reservation) PrepareRun(ctx context.Context, id string, workflow *core.Workflow) (store.RunRecord, error) {
+	if err := dag.ValidateDefinition(workflow); err != nil {
+		return store.RunRecord{}, err
+	}
+	if len(workflow.Tasks) == 0 {
+		return store.RunRecord{}, errors.New("workflow has no tasks")
+	}
+	definition, err := r.executor.snapshotDefinition(ctx, workflow)
+	if err != nil {
+		return store.RunRecord{}, err
+	}
+	return r.prepare(ctx, id, "", workflow, definition, true, nil)
+}
+
+// PrepareResume creates a continuation from a terminal run. The parent and its results remain immutable.
+func (r *Reservation) PrepareResume(ctx context.Context, id string, parent store.RunDetail) (*core.Workflow, store.RunRecord, error) {
+	workflow := store.RecordToWorkflow(parent.Definition.Workflow, parent.Tasks)
+	switch parent.Status {
+	case store.RunFailed, store.RunInterrupted, store.RunCanceled:
+	default:
+		return nil, store.RunRecord{}, fmt.Errorf("%w: execution cannot resume from %s", store.ErrConflict, parent.Status)
+	}
+	if parent.WorkflowID != r.id {
+		return nil, store.RunRecord{}, store.ErrConflict
+	}
+	checkpoint, err := r.executor.store.GetRunCheckpoint(ctx, parent.ID)
+	if err == nil {
+		if err := workflow.ValidateCheckpoint(checkpoint.StateData); err != nil {
+			return nil, store.RunRecord{}, err
+		}
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, store.RunRecord{}, err
+	}
+	workflow.ResetForRun(true)
+	var artifacts []store.ArtifactRecord
+	for _, artifact := range parent.Artifacts {
+		if task, err := workflow.GetTask(artifact.TaskID); err == nil && task.GetStatus() == core.TaskCompleted {
+			artifacts = append(artifacts, artifact)
+		}
+	}
+	current, err := r.executor.store.GetWorkflow(ctx, r.id)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, store.RunRecord{}, err
+	}
+	// Older runs and runs from deleted definitions can continue without replacing today's definition.
+	projected := err == nil && current.RunID == parent.ID
+	run, err := r.prepare(ctx, id, parent.ID, workflow, parent.Definition, projected, artifacts)
+	return workflow, run, err
+}
+
+func (r *Reservation) prepare(ctx context.Context, id, parentID string, workflow *core.Workflow, definition store.Definition, projected bool, artifacts []store.ArtifactRecord) (store.RunRecord, error) {
+	e := r.executor
+	e.mu.Lock()
+	if r.used || r.preparing || r.run.ID != "" || e.reservations[r.id] != r || r.id != workflow.ID {
+		e.mu.Unlock()
+		return store.RunRecord{}, store.ErrConflict
+	}
+	r.preparing = true
+	e.mu.Unlock()
+	defer func() { e.mu.Lock(); r.preparing = false; e.mu.Unlock() }()
+	if id == "" {
+		id = core.NewID()
+	}
+	run := store.RunRecord{
+		ID: id, WorkflowID: workflow.ID, ParentID: parentID, Status: store.RunQueued,
+		CreatedAt: time.Now().UTC(), Definition: definition, Projected: projected,
+	}
+	tasks := make([]store.TaskRecord, 0, len(workflow.Tasks))
+	for _, task := range workflow.GetTasks() {
+		record := store.TaskToRecord(workflow.ID, task)
+		record.RunID = id
+		tasks = append(tasks, record)
+	}
+	for i := range artifacts {
+		artifacts[i].RunID, artifacts[i].ID = id, core.NewID()
+	}
+	if err := e.store.CreateRun(ctx, run, tasks, artifacts); err != nil {
+		return store.RunRecord{}, err
+	}
+	workflow.RunID = id
+	for _, task := range workflow.GetTasks() {
+		task.RunID, task.WorkflowID = id, workflow.ID
+	}
+	e.mu.Lock()
+	r.run, r.artifacts = run, artifacts
+	e.mu.Unlock()
+	return run, nil
+}
+
+func (e *Executor) snapshotDefinition(ctx context.Context, wf *core.Workflow) (store.Definition, error) {
+	def := store.Definition{Workflow: store.WorkflowToRecord(wf)}
+	def.Workflow.Status, def.Workflow.RunID = string(core.WorkflowPending), ""
+	def.Workflow.StartedAt, def.Workflow.FinishedAt = nil, nil
+	ids := make(map[string]bool)
+	for _, task := range wf.GetTasks() {
+		record := store.TaskToRecord(wf.ID, task)
+		record.Status, record.Error, record.RunID, record.SkipReason = string(core.TaskPending), "", "", ""
+		record.StartedAt, record.FinishedAt, record.Output, record.Attempt = nil, nil, nil, 0
+		def.Tasks = append(def.Tasks, record)
+		if task.AgentID != "" {
+			ids[task.AgentID] = true
+		}
+	}
+	sort.Slice(def.Tasks, func(i, j int) bool { return def.Tasks[i].ID < def.Tasks[j].ID })
+
+	records := make(map[string]store.AgentRecord)
+	for _, agent := range e.agentRegistry.List() {
+		def.RoutingAgentIDs = append(def.RoutingAgentIDs, agent.ID)
+		records[agent.ID] = store.AgentToRecord(agent)
+	}
+	if len(ids) > 0 {
+		persisted, err := e.store.ListAgents(ctx)
+		if err != nil {
+			return def, fmt.Errorf("snapshot agents: %w", err)
+		}
+		for _, agent := range persisted {
+			if ids[agent.ID] {
+				records[agent.ID] = agent
+			}
+		}
+	}
+	for _, agent := range records {
+		def.Agents = append(def.Agents, agent)
+	}
+	sort.Strings(def.RoutingAgentIDs)
+	sort.Slice(def.Agents, func(i, j int) bool { return def.Agents[i].ID < def.Agents[j].ID })
+	return def, nil
+}
+
+func configureRunAgents(execCtx *ExecutionContext, def store.Definition) error {
+	execCtx.routingAgents = agents.NewAgentRegistry()
+	execCtx.configuredAgents = make(map[string]agentSelection, len(def.Agents))
+	for _, record := range def.Agents {
+		registry := agents.NewAgentRegistry()
+		if err := registry.Register(store.RecordToAgent(record)); err != nil {
+			return err
+		}
+		execCtx.configuredAgents[record.ID] = agentSelection{registry: registry}
+	}
+	for _, id := range def.RoutingAgentIDs {
+		selected := execCtx.configuredAgents[id]
+		if selected.registry == nil {
+			continue
+		}
+		agent, _ := selected.registry.Get(id)
+		if err := execCtx.routingAgents.Register(agent); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Executor) CancelRun(workflowID, runID string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	r := e.reservations[workflowID]
+	if r == nil || r.run.ID != runID {
+		return store.ErrConflict
+	}
+	r.cancel()
+	return nil
+}

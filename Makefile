@@ -1,4 +1,4 @@
-.PHONY: help build build-backend build-ui test lint run run-dev clean docker-build docker-push
+.PHONY: help build build-backend build-ui test lint run run-dev smoke clean docker-build docker-push docker-run migrate-up migrate-down
 
 # Sensible defaults
 IMAGE ?= llm-orchestrator
@@ -14,8 +14,9 @@ help: ## Show this help message
 
 build: build-backend build-ui ## Build everything (backend + UI)
 
-build-backend: ## Compile the Go server binary
+build-backend: ## Compile the Go server and CLI binaries
 	CGO_ENABLED=0 go build -ldflags="-s -w" -o server ./cmd/server
+	CGO_ENABLED=0 go build -ldflags="-s -w" -o orch ./cmd/orch
 
 build-ui: ## Build the React UI (output: ui/dist)
 	cd ui && npm ci && npm run build
@@ -23,29 +24,27 @@ build-ui: ## Build the React UI (output: ui/dist)
 # ─── Test ─────────────────────────────────────────────────────────────────────
 
 test: ## Run all Go tests
-	go test ./... -race -count=1
+	go test -race -count=1 ./cmd/... ./internal/...
 
 test-cover: ## Run tests and open coverage report
-	go test ./... -race -coverprofile=coverage.out && go tool cover -html=coverage.out
+	go test -race -coverprofile=coverage.out ./cmd/... ./internal/... && go tool cover -html=coverage.out
 
 lint: ## Run golangci-lint (install: https://golangci-lint.run/usage/install/)
 	golangci-lint run ./...
 
 # ─── Run ──────────────────────────────────────────────────────────────────────
 
-run: build ## Build everything and start the production server
-	@echo "Starting server and opening browser at http://localhost:$(PORT)..."
-	@echo "Press Ctrl+C to stop the server."
-	@trap 'kill 0' EXIT; \
-	(sleep 2 && (xdg-open http://localhost:$(PORT) || open http://localhost:$(PORT) || explorer "http://localhost:$(PORT)" || true)) & \
+run: build ## Build everything and start the server
 	SERVER_PORT=:$(PORT) ./server
 
-run-dev: ## Start backend (hot-reload with Air) + UI dev server in parallel
-	@echo "Starting backend with Air and UI dev server..."
-	@echo "Press Ctrl+C to stop both servers."
-	@trap 'kill 0' EXIT; \
-	air -c .air.toml & \
-	cd ui && npm run dev -- --open
+run-dev: build-backend ## Start the backend and Vite development server
+	cd ui && npm ci
+	@SERVER_PORT=:8080 ./server & backend=$$!; \
+	trap 'kill "$$backend" 2>/dev/null || true; wait "$$backend" 2>/dev/null || true' EXIT; \
+	cd ui && npm run dev
+
+smoke: build-backend ## Verify startup, datastore selection and health endpoints
+	bash scripts/smoke-server.sh
 
 # ─── Docker ───────────────────────────────────────────────────────────────────
 
@@ -56,7 +55,7 @@ docker-push: ## Push to a registry (set IMAGE and TAG)
 	docker push $(IMAGE):$(TAG)
 
 docker-run: ## Run the Docker image locally (requires .env)
-	docker run --rm -p $(PORT):8080 --env-file .env $(IMAGE):$(TAG)
+	docker run --rm -p 127.0.0.1:$(PORT):8080 --env-file .env $(IMAGE):$(TAG)
 
 # ─── Misc ─────────────────────────────────────────────────────────────────────
 

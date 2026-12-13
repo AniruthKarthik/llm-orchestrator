@@ -3,11 +3,15 @@ package executor
 import (
 	"sync"
 
+	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
+
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 )
 
 type ExecutionContext struct {
-	WorkflowID string
+	WorkflowID       string
+	configuredAgents map[string]agentSelection
+	routingAgents    *agents.AgentRegistry
 
 	sharedMemory map[string]any
 	Artifacts    *core.ArtifactRegistry

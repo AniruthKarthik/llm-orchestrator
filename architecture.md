@@ -112,17 +112,15 @@ The system implements a unified interface for multiple LLM providers (Groq, Open
 
 The system follows the **Repository Pattern** to decouple domain logic from storage implementations.
 
-- **Storage Interfaces:** Defines `Store`, `WorkflowStore`, `TaskStore`, and `ArtifactStore`.
-- **Implementations:**
-    - **Memory Store:** Uses thread-safe maps for local development and testing.
-    - **Postgres Store:** Uses `sqlx` for production-grade persistence, supporting ACID transactions and complex queries.
-- **Object Mapping:** Domain objects are converted to "Record" structs (e.g., `TaskRecord`) before being persisted to ensure database schema changes don't leak into core logic.
+- **Storage** uses `store.Store` and its execution-history contract. Both implementations receive caller contexts and return errors classifying missing records, conflicts, invalid input and unavailable storage.
+- **Snapshots** isolate records from callers. Payloads support finite JSON numbers, strings, booleans, nulls, arrays and objects. Go callers can pass JSON-encodable typed containers or structs with immutable opaque state. PostgreSQL reads payloads back as JSON values.
+- **Execution history** uses immutable run definitions and run-scoped attempts, approvals and artifacts. PostgreSQL uses pgx transactions and the memory store makes equivalent updates under its lock. Stage artifact views use the workflow and run IDs and remain stable while tasks in the current stage commit new outputs.
 
 ---
 
 ## 8. Async Event Bus (`internal/events/`)
 
-A high-performance, asynchronous pub/sub system facilitates decoupling between components.
+The event bus delivers live notifications through bounded queues. Durable execution transitions and their audit records are committed together in the store.
 
 - **Buffered Channels:** Events are published to a buffered channel to prevent blocking the main execution thread.
 - **Worker Pool:** A pool of background workers dispatches events to registered subscribers.
@@ -136,11 +134,11 @@ A high-performance, asynchronous pub/sub system facilitates decoupling between c
 Provides endpoints for workflow management, execution triggering, and system configuration.
 
 ### 9.2 Real-time Synchronization (WebSockets)
-A WebSocket hub subscribes to the `EventBus` and broadcasts events to connected UI clients. This allows the Workflow Builder to show live status updates (e.g., a node turning green when a task completes) without polling.
+Each WebSocket receives a bounded live stream with heartbeat and write deadlines. The execution monitor uses a commit-ordered audit cursor to recover dropped events and deduplicates live and stored copies by event ID.
 
 ### 9.3 Observer Package
-- **Metrics:** Tracks token usage, latency, and success rates using Prometheus-compatible collectors.
-- **Audit Logging:** Records every significant action and state change into a structured log for compliance and debugging.
+- **Metrics** are available through REST and the browser. CLI execution and run trace views use the same recorded usage events. Model token totals update with the audit write, and run analytics calculate usage, latency and configured cost estimates from the trace.
+- **Extensions** use `executor.Worker` for in-process tasks and `providers.Provider` for LLM calls. CLI YAML and REST definitions use the same provider registry. Embedded workers and plugins can access tools and memory through the execution context. Stock agent execution assembles provider requests from task inputs and artifacts. Tool-call execution, memory connectors and tracing exporters require additional integration.
 
 ---
 

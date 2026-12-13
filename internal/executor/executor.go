@@ -2,9 +2,14 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
@@ -12,20 +17,22 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/dag"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/plugin"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
+const maxStageWorkers = 100
+
 type Executor struct {
-	registry         *WorkerRegistry
-	agentRegistry    *agents.AgentRegistry
-	artifactRegistry *core.ArtifactRegistry
-	memoryRegistry   *core.MemoryRegistry
-	toolRegistry     *core.ToolRegistry
-	toolPolicy       *core.ToolPolicy
-	pluginRegistry   plugin.Registry
-	eventBus         *events.EventBus
-	store            store.Store
-	router           Router
+	registry       *WorkerRegistry
+	agentRegistry  *agents.AgentRegistry
+	memoryRegistry *core.MemoryRegistry
+	toolRegistry   *core.ToolRegistry
+	toolPolicy     *core.ToolPolicy
+	pluginRegistry plugin.Registry
+	eventBus       *events.EventBus
+	store          store.Store
+	router         Router
 
 	taskMiddlewares     []TaskMiddleware
 	workflowMiddlewares []WorkflowMiddleware
@@ -35,13 +42,15 @@ type Executor struct {
 
 	// workflowCancels tracks cancel functions for all in flight workflows.
 	workflowCancels map[string]context.CancelFunc
-	wg              sync.WaitGroup
+	reservations    map[string]*Reservation
+	approvals       map[string]*pendingApproval
+	drained         chan struct{}
+	stopping        bool
 }
 
 func NewExecutor(
 	registry *WorkerRegistry,
 	agentRegistry *agents.AgentRegistry,
-	artifactRegistry *core.ArtifactRegistry,
 	memoryRegistry *core.MemoryRegistry,
 	toolRegistry *core.ToolRegistry,
 	toolPolicy *core.ToolPolicy,
@@ -51,7 +60,6 @@ func NewExecutor(
 	return &Executor{
 		registry:            registry,
 		agentRegistry:       agentRegistry,
-		artifactRegistry:    artifactRegistry,
 		memoryRegistry:      memoryRegistry,
 		toolRegistry:        toolRegistry,
 		toolPolicy:          toolPolicy,
@@ -63,6 +71,8 @@ func NewExecutor(
 		workflowMiddlewares: make([]WorkflowMiddleware, 0),
 		concurrencyLimiter:  NewConcurrencyLimiter(100), // Default limit
 		workflowCancels:     make(map[string]context.CancelFunc),
+		reservations:        make(map[string]*Reservation),
+		approvals:           make(map[string]*pendingApproval),
 	}
 }
 
@@ -116,574 +126,603 @@ func (e *Executor) GetAgentRegistry() *agents.AgentRegistry {
 	return e.agentRegistry
 }
 
-func (e *Executor) GetArtifactRegistry() *core.ArtifactRegistry {
-	return e.artifactRegistry
-}
-
-func (e *Executor) Execute(
-	ctx context.Context,
-	workflow *core.Workflow,
-) error {
-	e.wg.Add(1)
-	defer e.wg.Done()
-	e.mu.RLock()
-	middlewares := e.workflowMiddlewares
-	e.mu.RUnlock()
-	handler := ApplyWorkflowMiddleware(e.execute, middlewares...)
-	return handler(ctx, workflow)
-}
-
-func (e *Executor) execute(
-	ctx context.Context,
-	workflow *core.Workflow,
-) error {
-	// Build a workflow-level context that is cancelled when:
-	//   - the caller cancels (e.g. server shutdown)
-	//   - the workflow timeout expires
-	//   - the Supervisor calls CancelWorkflow()
-	var (
-		workflowCtx    context.Context
-		workflowCancel context.CancelFunc
-	)
-
-	if workflow.Timeout > 0 {
-		workflowCtx, workflowCancel = context.WithTimeout(ctx, workflow.Timeout)
-	} else {
-		workflowCtx, workflowCancel = context.WithCancel(ctx)
-	}
-	defer workflowCancel()
-
-	// Register the cancel func so the Supervisor can abort this workflow.
-	e.mu.Lock()
-	e.workflowCancels[workflow.ID] = workflowCancel
-	e.mu.Unlock()
-	defer func() {
-		e.mu.Lock()
-		delete(e.workflowCancels, workflow.ID)
-		e.mu.Unlock()
-	}()
-
-	if err := e.store.SaveWorkflow(
-		store.WorkflowToRecord(workflow),
-	); err != nil {
-		return err
-	}
-
-	for _, task := range workflow.GetTasks() {
-		if err := e.store.SaveTask(
-			store.TaskToRecord(workflow.ID, task),
-		); err != nil {
-			return err
-		}
-	}
-
-	if err := workflow.Start(); err != nil {
-		return err
-	}
-
-	if err := e.store.UpdateWorkflow(
-		store.WorkflowToRecord(workflow),
-	); err != nil {
-		return err
-	}
-
-	e.eventBus.Publish(events.Event{
-		Type:       events.WorkflowStarted,
-		WorkflowID: workflow.ID,
-		Timestamp:  time.Now(),
-	})
-
-	planner := dag.NewTopologicalPlanner()
-	plan, err := planner.BuildExecutionPlan(workflow)
-	if err != nil {
-		return err
-	}
-
-	execCtx := NewExecutionContext(workflow.ID, e.artifactRegistry, e.memoryRegistry, e.toolRegistry, e.toolPolicy)
-
-	for _, stage := range plan.Stages {
-		// Check if workflow was cancelled by a previous stage failure
-		select {
-		case <-workflowCtx.Done():
-			return workflowCtx.Err()
-		default:
-		}
-
-		e.eventBus.Publish(events.Event{
-			Type:       events.StageStarted,
-			WorkflowID: workflow.ID,
-			Timestamp:  time.Now(),
-			Payload: map[string]any{
-				"level":   stage.Level,
-				"taskIds": stage.TaskIDs,
-			},
-		})
-
-		var wg sync.WaitGroup
-		errChan := make(chan error, len(stage.TaskIDs))
-
-		for _, taskID := range stage.TaskIDs {
-			task, err := workflow.GetTask(taskID)
-			if err != nil {
-				workflowCancel()
-				return err
-			}
-
-			if task.Status == core.TaskCompleted {
-				continue
-			}
-
-			wg.Add(1)
-			go func(t *core.Task) {
-				defer wg.Done()
-
-				// Apply task-specific timeout if set
-				taskCtx := workflowCtx
-				var taskCancel context.CancelFunc
-				if t.Timeout > 0 {
-					taskCtx, taskCancel = context.WithTimeout(workflowCtx, t.Timeout)
-					defer taskCancel()
-				}
-
-				if err := e.executeTask(taskCtx, execCtx, workflow, t); err != nil {
-					errChan <- err
-					// If we should fail fast, cancel the entire workflow
-					if workflow.GetFailurePolicy() != core.FailurePolicyContinueOnFailure {
-						workflowCancel()
-					}
-				}
-			}(task)
-		}
-
-		wg.Wait()
-		close(errChan)
-
-		var stageErr error
-		for err := range errChan {
-			if err != nil {
-				stageErr = err
-				break // We just need the first error to decide what to do
-			}
-		}
-
-		if stageErr != nil {
-			wfFailurePolicy := workflow.GetFailurePolicy()
-			if wfFailurePolicy == core.FailurePolicyContinueOnFailure {
-				e.eventBus.Publish(events.Event{
-					Type:       events.StageFailed,
-					WorkflowID: workflow.ID,
-					Timestamp:  time.Now(),
-					Payload: map[string]any{
-						"level":   stage.Level,
-						"taskIds": stage.TaskIDs,
-						"error":   stageErr.Error(),
-					},
-				})
-				continue
-			}
-
-			if failErr := workflow.Fail(); failErr != nil {
-				return fmt.Errorf("failed to fail workflow: %v (original error: %v)", failErr, stageErr)
-			}
-
-			_ = e.store.UpdateWorkflow(
-				store.WorkflowToRecord(workflow),
-			)
-
-			e.eventBus.Publish(events.Event{
-				Type:       events.StageFailed,
-				WorkflowID: workflow.ID,
-				Timestamp:  time.Now(),
-				Payload: map[string]any{
-					"level":   stage.Level,
-					"taskIds": stage.TaskIDs,
-					"error":   stageErr.Error(),
-				},
-			})
-
-			e.eventBus.Publish(events.Event{
-				Type:       events.WorkflowFailed,
-				WorkflowID: workflow.ID,
-				Timestamp:  time.Now(),
-				Payload: map[string]any{
-					"error": stageErr.Error(),
-				},
-			})
-
-			return stageErr
-		}
-
-		e.eventBus.Publish(events.Event{
-			Type:       events.StageCompleted,
-			WorkflowID: workflow.ID,
-			Timestamp:  time.Now(),
-			Payload: map[string]any{
-				"level":   stage.Level,
-				"taskIds": stage.TaskIDs,
-			},
-		})
-
-		// Create a checkpoint after each successful stage
-		if cpData, err := workflow.CreateCheckpoint(); err == nil {
-			_ = e.store.SaveCheckpoint(store.CheckpointRecord{
-				WorkflowID: workflow.ID,
-				StateData:  cpData,
-				Timestamp:  time.Now(),
-			})
-		}
-	}
-
-	if err := workflow.Complete(); err != nil {
-		return err
-	}
-
-	if err := e.store.UpdateWorkflow(
-		store.WorkflowToRecord(workflow),
-	); err != nil {
-		return err
-	}
-
-	e.eventBus.Publish(events.Event{
-		Type:       events.WorkflowCompleted,
-		WorkflowID: workflow.ID,
-		Timestamp:  time.Now(),
-	})
-
-	return nil
-}
-
-func (e *Executor) Resume(
-	ctx context.Context,
-	workflowID string,
-) error {
-	record, err := e.store.GetWorkflow(workflowID)
-	if err != nil {
-		return err
-	}
-
-	taskRecords, err := e.store.GetWorkflowTasks(workflowID)
-	if err != nil {
-		return err
-	}
-
-	workflow := store.RecordToWorkflow(record, taskRecords)
-
-	checkpoint, err := e.store.GetLatestCheckpoint(workflowID)
-	if err == nil {
-		if err := workflow.RestoreFromCheckpoint(checkpoint.StateData); err != nil {
-			return fmt.Errorf("failed to restore from checkpoint: %w", err)
-		}
-	}
-
-	return e.Execute(ctx, workflow)
-}
-
-func (e *Executor) executeTask(
-	ctx context.Context,
-	execCtx *ExecutionContext,
-	workflow *core.Workflow,
-	task *core.Task,
-) error {
-	// Snapshot all mutable configuration under one read lock so concurrent
-	// reconfiguration (WithConcurrencyLimit/WithRouter/WithPluginRegistry/
-	// UseTaskMiddleware) cannot race with this execution.
-	e.mu.RLock()
-	limiter := e.concurrencyLimiter
-	router := e.router
-	pluginRegistry := e.pluginRegistry
-	middlewares := e.taskMiddlewares
-	e.mu.RUnlock()
-
-	if err := limiter.Acquire(ctx); err != nil {
-		return err
-	}
-	defer limiter.Release()
-
-	// Inject outputs from all dependency tasks into this task's Input.
-	// This gives the downstream agent structured access to upstream results
-	// under the key "dep_outputs" (a map of taskID -> output) as well as
-	// individual keys "dep_<taskID>_<field>" for flat access.
-	//
-	// SetInput acquires the task lock so this is safe when other
-	// components (e.g. the Supervisor or the API layer) read the task's
-	// input map concurrently.
-	if len(task.Dependencies) > 0 {
-		depOutputs := make(map[string]any, len(task.Dependencies))
-		for _, depID := range task.Dependencies {
-			depTask, err := workflow.GetTask(depID)
-			if err != nil {
-				continue
-			}
-			depOut := depTask.GetOutput()
-			if len(depOut) == 0 {
-				continue
-			}
-			depOutputs[depID] = depOut
-			// Also inject a human-readable label using task name if available
-			depOutputs[depTask.Name] = depOut
-		}
-		if len(depOutputs) > 0 {
-			task.SetInput("dep_outputs", depOutputs)
-		}
-	}
-
-	var handler TaskHandler
-
-	agentIDs := []string{}
-	if task.AgentID != "" {
-		agentIDs = append(agentIDs, task.AgentID)
-	} else {
-		// Use router to select agent
-		var err error
-		agentIDs, err = router.Route(ctx, task, e.agentRegistry.List())
-		if err != nil {
-			return fmt.Errorf("failed to route task: %w", err)
-		}
-	}
-
-	if len(agentIDs) > 0 {
-		// Agent-based execution with fallback
-		agentExec := agents.NewAgentExecutor(e.agentRegistry, e.artifactRegistry, e.eventBus)
-		handler = func(ctx context.Context, execCtx *ExecutionContext, t *core.Task) (map[string]any, error) {
-			var lastErr error
-			for _, id := range agentIDs {
-				output, err := agentExec.Execute(ctx, id, t)
-				if err == nil {
-					return output, nil
-				}
-				lastErr = err
-				slog.Warn("agent fallback", "agent_id", id, "error", err)
-			}
-			return nil, fmt.Errorf("all agents failed: %w", lastErr)
-		}
-	} else {
-		// Worker-based execution
-		worker, exists := e.registry.Get(task.Name)
-		if !exists {
-			err := fmt.Errorf("worker not found: %s", task.Name)
-			_ = task.Fail(err)
-			_ = e.store.UpdateTask(store.TaskToRecord(workflow.ID, task))
-			return err
-		}
-		handler = worker.Execute
-	}
-
-	if err := task.Start(); err != nil {
-		return err
-	}
-
-	if err := e.store.UpdateTask(
-		store.TaskToRecord(workflow.ID, task),
-	); err != nil {
-		return err
-	}
-
-	if task.RequiresApproval {
-		if err := task.WaitForApproval(); err != nil {
-			return err
-		}
-		if err := e.store.UpdateTask(store.TaskToRecord(workflow.ID, task)); err != nil {
-			return err
-		}
-
-		slog.Info("task waiting for approval", "task_id", task.ID, "workflow_id", workflow.ID)
-
-		e.eventBus.Publish(events.Event{
-			Type:       events.TaskWaitingForApproval,
-			TaskID:     task.ID,
-			WorkflowID: workflow.ID,
-			Timestamp:  time.Now(),
-		})
-
-		// Wait for approval via store update (e.g., from API)
-		// Using a ticker so ctx.Done() is checked immediately on every
-		// iteration rather than only after a blocking time.Sleep
-		pollInterval := 1 * time.Second
-		ticker := time.NewTicker(pollInterval)
-		defer ticker.Stop()
-
-	approvalLoop:
-		for {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-ticker.C:
-				rec, err := e.store.GetTask(workflow.ID, task.ID)
-				if err != nil {
-					slog.Warn("approval poll: failed to get task",
-						"task_id", task.ID,
-						"workflow_id", workflow.ID,
-						"error", err,
-					)
-					continue
-				}
-				if rec.Status == string(core.TaskRunning) {
-					// Approved externally so update local state
-					_ = task.Approve()
-					break approvalLoop
-				}
-			}
-		}
-	}
-
-	e.eventBus.Publish(events.Event{
-		Type:       events.TaskStarted,
-		TaskID:     task.ID,
-		WorkflowID: workflow.ID,
-		Timestamp:  time.Now(),
-	})
-
-	// Execution Interceptors (Before)
-	for _, p := range pluginRegistry.List(plugin.PluginTypeObserver) {
-		if interceptor, ok := p.(plugin.ExecutionInterceptor); ok {
-			if err := interceptor.BeforeTask(ctx, task); err != nil {
-				return err
-			}
-		}
-	}
-
-	finalHandler := ApplyTaskMiddleware(handler, middlewares...)
-	output, err := e.executeWithRetry(ctx, execCtx, workflow.ID, task, finalHandler)
-
-	// Execution Interceptors (After)
-	for _, p := range pluginRegistry.List(plugin.PluginTypeObserver) {
-		if interceptor, ok := p.(plugin.ExecutionInterceptor); ok {
-			_ = interceptor.AfterTask(ctx, task, output, err)
-		}
-	}
-
-	if err != nil {
-		_ = task.Fail(err)
-		_ = e.store.UpdateTask(
-			store.TaskToRecord(workflow.ID, task),
-		)
-
-		e.eventBus.Publish(events.Event{
-			Type:       events.TaskFailed,
-			TaskID:     task.ID,
-			WorkflowID: workflow.ID,
-			Timestamp:  time.Now(),
-			Payload: map[string]any{
-				"error": err.Error(),
-			},
-		})
-
-		failurePolicy := task.GetFailurePolicy()
-
-		if failurePolicy == core.FailurePolicyContinueOnFailure {
-			return nil // Pretend it succeeded to continue workflow
-		}
-		return err
-	}
-
-	if err := task.Complete(output); err != nil {
-		return err
-	}
-
-	// Save output as an artifact automatically
-	artifactID := fmt.Sprintf("art-%s", task.ID)
-	artifact := &core.Artifact{
-		ID:         artifactID,
-		WorkflowID: workflow.ID,
-		TaskID:     task.ID,
-		Name:       fmt.Sprintf("%s Output", task.Name),
-		Type:       core.ArtifactTypeJSON,
-		Data:       output,
-		CreatedAt:  time.Now(),
-	}
-	_ = e.artifactRegistry.Register(artifact)
-	_ = e.store.SaveArtifact(store.ArtifactToRecord(artifact))
-
-	if err := e.store.UpdateTask(
-		store.TaskToRecord(workflow.ID, task),
-	); err != nil {
-		return err
-	}
-
-	e.eventBus.Publish(events.Event{
-		Type:       events.TaskCompleted,
-		TaskID:     task.ID,
-		WorkflowID: workflow.ID,
-		Timestamp:  time.Now(),
-	})
-
-	return nil
-}
-
 func (e *Executor) executeWithRetry(
-	ctx context.Context,
-	execCtx *ExecutionContext,
-	workflowID string,
-	task *core.Task,
-	handler TaskHandler,
+	ctx context.Context, execCtx *ExecutionContext, workflowID string, task *core.Task,
+	handler TaskHandler, inputs map[string]any, iteration *int,
 ) (map[string]any, error) {
-	policy := task.RetryPolicy
-	if policy == nil {
-		policy = &core.RetryPolicy{
-			MaxRetries: 0,
-			Strategy:   core.RetryStrategyImmediate,
-		}
+	policy := core.RetryPolicy{Strategy: core.RetryStrategyImmediate}
+	if task.RetryPolicy != nil {
+		policy = *task.RetryPolicy
 	}
 
+	// A task item shares one provider-call budget across its retries and fallbacks.
+	budget := &agentCallBudget{remaining: policy.MaxRetries + 1 + maxFallbackCalls}
+	ctx = context.WithValue(ctx, agentCallBudgetKey{}, budget)
 	var lastErr error
 	for attempt := 1; attempt <= policy.MaxRetries+1; attempt++ {
-		task.SetAttempt(attempt)
-		_ = e.store.UpdateTask(store.TaskToRecord(workflowID, task))
-
-		output, err := handler(ctx, execCtx, task)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		task.SetAttempt(task.Attempt + 1)
+		record := store.TaskToRecord(workflowID, task)
+		if iteration != nil {
+			record.Iteration, record.ItemAttempt = iteration, attempt
+		}
+		if err := e.store.UpdateTask(ctx, record); err != nil {
+			return nil, err
+		}
+		attemptTask := store.RecordToTask(record)
+		for key, value := range inputs {
+			attemptTask.SetInput(key, core.DeepCopyValue(value))
+		}
+		output, err := handler(ctx, execCtx, attemptTask)
+		if task.RunID != "" && (err != nil || iteration != nil) {
+			now := time.Now()
+			record.Status, record.Output, record.FinishedAt = string(core.TaskCompleted), output, &now
+			if err != nil {
+				record.Status, record.Error, record.Output = string(core.TaskFailed), err.Error(), nil
+			}
+			persist, cancel := persistenceContext(ctx)
+			saveErr := e.store.SaveAttempt(persist, record)
+			cancel()
+			if saveErr != nil {
+				return nil, errors.Join(err, saveErr)
+			}
+		}
 		if err == nil {
 			return output, nil
 		}
 		lastErr = err
-
-		if attempt > policy.MaxRetries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if attempt > policy.MaxRetries || budget.remaining == 0 || !providers.CanRetry(err) {
 			break
 		}
-
-		delay := policy.CalculateDelay(attempt)
-		e.eventBus.Publish(events.Event{
-			Type:       events.TaskRetried,
-			TaskID:     task.ID,
-			WorkflowID: workflowID,
-			Timestamp:  time.Now(),
-			Payload: map[string]any{
-				"attempt":     attempt,
-				"nextAttempt": attempt + 1,
-				"maxRetries":  policy.MaxRetries,
-				"error":       err.Error(),
-				"delay":       delay.String(),
-			},
-		})
-
-		slog.Warn("task retry scheduled",
-			"workflow_id", workflowID,
-			"task_id", task.ID,
-			"attempt", attempt,
-			"max_retries", policy.MaxRetries,
-			"delay", delay.String(),
-			"error", err,
-		)
-
+		delay := max(0, min(time.Minute, policy.CalculateDelay(attempt)))
+		if delay > 0 {
+			delay = min(time.Minute, delay+rand.N(delay/10+1))
+		}
+		delay = max(delay, providers.RetryDelay(err))
+		payload := map[string]any{
+			"attempt": record.Attempt, "nextAttempt": record.Attempt + 1, "maxRetries": policy.MaxRetries,
+			"error": err.Error(), "delay": delay.String(),
+		}
+		if iteration != nil {
+			payload["iteration"], payload["itemAttempt"] = *iteration, attempt
+		}
+		e.publish(ctx, events.TaskRetried, workflowID, task.ID, payload)
+		slog.Warn("task retry scheduled", "workflow_id", workflowID, "task_id", task.ID, "attempt", record.Attempt, "delay", delay, "error", err)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-time.After(delay):
 		}
 	}
-
 	return nil, lastErr
 }
 
-func (e *Executor) Wait(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
-		e.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-done:
-		return nil
+func (e *Executor) Execute(ctx context.Context, workflow *core.Workflow) error {
+	reservation, err := e.Reserve(ctx, workflow.ID)
+	if err != nil {
+		return err
 	}
+	defer reservation.Release()
+	return reservation.Execute(workflow)
+}
+
+// Resume continues the current execution of a workflow.
+func (e *Executor) Resume(ctx context.Context, id string) error {
+	reservation, err := e.Reserve(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer reservation.Release()
+	record, err := e.store.GetWorkflow(ctx, id)
+	if err != nil {
+		return err
+	}
+	if record.RunID == "" {
+		return fmt.Errorf("%w: workflow has no durable execution", store.ErrConflict)
+	}
+	parent, err := e.store.GetRun(ctx, record.RunID)
+	if err != nil {
+		return err
+	}
+	workflow, _, err := reservation.PrepareResume(ctx, "", parent)
+	if err != nil {
+		return err
+	}
+	return reservation.Execute(workflow)
+}
+
+func (e *Executor) execute(ctx context.Context, workflow *core.Workflow, run store.RunRecord, inherited []store.ArtifactRecord) error {
+	if err := dag.ValidateDefinition(workflow); err != nil {
+		return err
+	}
+	plan, err := dag.NewTopologicalPlanner().BuildExecutionPlan(workflow)
+	if err != nil {
+		return err
+	}
+	if len(plan.Stages) == 0 {
+		return errors.New("workflow has no tasks")
+	}
+	execCtx := NewExecutionContext(workflow.ID, core.NewArtifactRegistry(), e.memoryRegistry, e.toolRegistry, e.toolPolicy)
+	if err := configureRunAgents(execCtx, run.Definition); err != nil {
+		return err
+	}
+	for _, artifact := range inherited {
+		if err := execCtx.Artifacts.Register(store.RecordToArtifact(artifact)); err != nil {
+			return err
+		}
+	}
+
+	records := make([]store.TaskRecord, 0, len(workflow.Tasks))
+	for _, task := range workflow.GetTasks() {
+		records = append(records, store.TaskToRecord(workflow.ID, task))
+	}
+	if err := workflow.Start(); err != nil {
+		return err
+	}
+	// Materialize an accepted run even if shutdown canceled it before its goroutine started.
+	prepareCtx, prepareCancel := persistenceContext(ctx)
+	defer prepareCancel()
+	if err := e.store.StartRun(prepareCtx, store.WorkflowToRecord(workflow), records); err != nil {
+		return fmt.Errorf("prepare execution: %w", err)
+	}
+	prepareCancel()
+
+	caller := ctx
+	var cancel context.CancelFunc
+	if workflow.Timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, workflow.Timeout)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+
+	e.broadcastEvent(store.RunTransition(store.WorkflowToRecord(workflow), store.RunRunning, ""))
+	checkpoint, err := workflow.NewRunCheckpoint()
+	if err != nil {
+		return e.finishWorkflow(ctx, workflow, err, caller.Err() != nil)
+	}
+	var runErr error
+	for _, stage := range plan.Stages {
+		if err := ctx.Err(); err != nil {
+			runErr = errors.Join(runErr, err)
+			break
+		}
+		stageErr, stopErr := e.runStage(ctx, cancel, execCtx, workflow, stage)
+		runErr = errors.Join(runErr, stageErr)
+		if stopErr != nil {
+			runErr = errors.Join(runErr, stopErr)
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if err := e.checkpoint(ctx, workflow, checkpoint, stage.Level); err != nil {
+			runErr = errors.Join(runErr, err)
+			break
+		}
+	}
+	runErr = errors.Join(runErr, ctx.Err())
+	return e.finishWorkflow(ctx, workflow, runErr, caller.Err() != nil)
+}
+
+func (e *Executor) runStage(ctx context.Context, cancel context.CancelFunc, execCtx *ExecutionContext, workflow *core.Workflow, stage dag.ExecutionStage) (error, error) {
+	// Tasks in a stage see the artifacts committed by earlier stages.
+	stageArtifacts := execCtx.Artifacts.View(workflow.ID, workflow.RunID)
+	payload := map[string]any{"level": stage.Level, "taskIds": stage.TaskIDs}
+	e.publish(ctx, events.StageStarted, workflow.ID, "", payload)
+
+	type outcome struct {
+		err      error
+		stop     error
+		required bool
+	}
+	outcomes := make([]outcome, len(stage.TaskIDs))
+	run := func(index int) {
+		task, err := workflow.GetTask(stage.TaskIDs[index])
+		if err != nil {
+			outcomes[index].stop = err
+			cancel()
+			return
+		}
+		if task.GetStatus() == core.TaskCompleted {
+			return
+		}
+		taskCtx, taskCancel := context.WithCancel(ctx)
+		if task.Timeout > 0 {
+			taskCancel()
+			taskCtx, taskCancel = context.WithTimeout(ctx, task.Timeout)
+		}
+		defer taskCancel()
+		skipReason, err := taskGate(workflow, task)
+		if skipReason != "" {
+			task.SkipReason = skipReason
+			outcomes[index].stop = e.finishTask(taskCtx, workflow.ID, task, core.TaskSkipped, err)
+			if outcomes[index].stop != nil {
+				cancel()
+			}
+			return
+		}
+		if err == nil {
+			err = e.runTask(taskCtx, execCtx, stageArtifacts, workflow, task)
+		}
+		if err == nil {
+			return
+		}
+		status := core.TaskFailed
+		if errors.Is(err, context.Canceled) {
+			status = core.TaskCanceled
+		}
+		persistErr := e.finishTask(taskCtx, workflow.ID, task, status, err)
+		policy := task.GetFailurePolicy()
+		failFast := policy == core.FailurePolicyFailFast ||
+			(policy == "" && workflow.GetFailurePolicy() != core.FailurePolicyContinueOnFailure)
+		outcomes[index] = outcome{err: err, required: policy != core.FailurePolicyContinueOnFailure, stop: persistErr}
+		if failFast || persistErr != nil {
+			cancel()
+		}
+	}
+	var group sync.WaitGroup
+	var next atomic.Int64
+	for range min(maxStageWorkers, len(stage.TaskIDs)) {
+		group.Go(func() {
+			for index := int(next.Add(1) - 1); index < len(stage.TaskIDs) && ctx.Err() == nil; index = int(next.Add(1) - 1) {
+				run(index)
+			}
+		})
+	}
+	group.Wait()
+
+	var requiredErr, persistErr, anyErr error
+	for _, result := range outcomes {
+		persistErr = errors.Join(persistErr, result.stop)
+		anyErr = errors.Join(anyErr, result.err)
+		if result.required {
+			requiredErr = errors.Join(requiredErr, result.err)
+		}
+	}
+	if err := errors.Join(anyErr, persistErr); err != nil {
+		e.publish(ctx, events.StageFailed, workflow.ID, "", map[string]any{"level": stage.Level, "taskIds": stage.TaskIDs, "error": err.Error()})
+	} else {
+		e.publish(ctx, events.StageCompleted, workflow.ID, "", payload)
+	}
+	return requiredErr, persistErr
+}
+
+func (e *Executor) checkpoint(ctx context.Context, workflow *core.Workflow, checkpoint core.CheckpointData, stage int) error {
+	checkpoint.Stage = &stage
+	data, err := json.Marshal(checkpoint)
+	if err != nil {
+		return fmt.Errorf("encode checkpoint: %w", err)
+	}
+	if err := e.store.SaveCheckpoint(ctx, store.CheckpointRecord{RunID: workflow.RunID, WorkflowID: workflow.ID, StateData: data, Timestamp: time.Now()}); err != nil {
+		return fmt.Errorf("save checkpoint: %w", err)
+	}
+	return nil
+}
+
+func (e *Executor) finishWorkflow(ctx context.Context, workflow *core.Workflow, runErr error, canceled bool) error {
+	if runErr != nil {
+		cause := runErr
+		taskCtx, cancel := persistenceContext(ctx)
+		for _, task := range workflow.GetTasks() {
+			if !task.IsFinished() {
+				runErr = errors.Join(runErr, e.persistTaskEnd(taskCtx, workflow.ID, task, core.TaskCanceled, cause))
+			}
+		}
+		cancel()
+		if err := workflow.Fail(); err != nil {
+			return errors.Join(runErr, err)
+		}
+	} else if err := workflow.Complete(); err != nil {
+		return err
+	}
+	persistCtx, cancel := persistenceContext(ctx)
+	defer cancel()
+	status, message := store.RunCompleted, ""
+	if runErr != nil {
+		status, message = store.RunFailed, runErr.Error()
+	}
+	if canceled {
+		status = store.RunCanceled
+	}
+	if err := e.store.FinishRun(persistCtx, store.WorkflowToRecord(workflow), status, message); err != nil {
+		return errors.Join(runErr, fmt.Errorf("persist terminal workflow status: %w", err))
+	}
+	e.broadcastEvent(store.RunTransition(store.WorkflowToRecord(workflow), status, message))
+	return runErr
+}
+
+func persistenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+}
+
+func (e *Executor) finishTask(ctx context.Context, workflowID string, task *core.Task, status core.TaskStatus, cause error) error {
+	persistCtx, cancel := persistenceContext(ctx)
+	defer cancel()
+	return e.persistTaskEnd(persistCtx, workflowID, task, status, cause)
+}
+
+func (e *Executor) persistTaskEnd(ctx context.Context, workflowID string, task *core.Task, status core.TaskStatus, cause error) error {
+	if err := task.EndUnsuccessfully(status, cause); err != nil {
+		return err
+	}
+	record := store.TaskToRecord(workflowID, task)
+	if err := e.store.UpdateTask(ctx, record); err != nil {
+		return fmt.Errorf("persist terminal status for task %s: %w", task.ID, err)
+	}
+	event, _ := store.TaskTransition(record)
+	e.broadcastEvent(event)
+	return nil
+}
+
+func (e *Executor) publish(ctx context.Context, kind events.EventType, workflowID, taskID string, payload map[string]any) {
+	event := events.NewEvent(kind, workflowID, taskID, payload)
+	e.mu.RLock()
+	if reservation := e.reservations[workflowID]; reservation != nil {
+		event.RunID = reservation.run.ID
+	}
+	e.mu.RUnlock()
+	e.publishEvent(ctx, event)
+}
+
+func (e *Executor) publishEvent(ctx context.Context, event events.Event) {
+	if event.ID == "" {
+		event.ID = core.NewID()
+	}
+	if event.RunID != "" {
+		if ctx.Err() != nil {
+			var cancel context.CancelFunc
+			ctx, cancel = persistenceContext(ctx)
+			defer cancel()
+		}
+		if err := e.store.SaveEvent(ctx, store.EventToRecord(event)); err != nil {
+			slog.Error("persist execution event", "run_id", event.RunID, "event", event.Type, "error", err)
+		}
+	}
+	e.broadcastEvent(event)
+}
+
+func (e *Executor) broadcastEvent(event events.Event) {
+	if e.eventBus != nil {
+		e.eventBus.Publish(event)
+	}
+}
+
+// executeTask is also used by the in-process executor tests.
+func (e *Executor) executeTask(ctx context.Context, execCtx *ExecutionContext, workflow *core.Workflow, task *core.Task) error {
+	return e.runTask(ctx, execCtx, execCtx.Artifacts.View(workflow.ID, workflow.RunID), workflow, task)
+}
+
+func (e *Executor) runTask(ctx context.Context, execCtx *ExecutionContext, stageArtifacts *core.ArtifactView, workflow *core.Workflow, task *core.Task) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			slog.Error("task panicked", "task_id", task.ID, "panic", recovered, "stack", string(debug.Stack()))
+			err = errors.New("task execution panicked")
+		}
+	}()
+	e.mu.RLock()
+	limiter, router, plugins := e.concurrencyLimiter, e.router, e.pluginRegistry
+	middleware := append([]TaskMiddleware(nil), e.taskMiddlewares...)
+	e.mu.RUnlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := task.Start(); err != nil {
+		return err
+	}
+	record := store.TaskToRecord(workflow.ID, task)
+	if err := e.store.UpdateTask(ctx, record); err != nil {
+		return err
+	}
+	started, _ := store.TaskTransition(record)
+	e.broadcastEvent(started)
+	if task.RequiresApproval {
+		if err := e.waitForApproval(ctx, workflow.ID, task); err != nil {
+			return err
+		}
+	}
+
+	inputs := make(map[string]any)
+	if len(task.Dependencies) > 0 {
+		outputs := make(map[string]any)
+		names := make(map[string]string)
+		ambiguous := make(map[string]bool)
+		for _, id := range task.Dependencies {
+			dependency, err := workflow.GetTask(id)
+			if err != nil {
+				return err
+			}
+			if dependency.GetStatus() != core.TaskCompleted {
+				continue
+			}
+			outputs[id] = dependency.GetOutput()
+			if _, exists := names[dependency.Name]; exists {
+				ambiguous[dependency.Name] = true
+			}
+			names[dependency.Name] = id
+		}
+		for name, id := range names {
+			if _, exists := outputs[name]; !exists && !ambiguous[name] {
+				outputs[name] = outputs[id]
+			}
+		}
+		inputs["dep_outputs"] = outputs
+	}
+	handler, err := e.taskHandler(ctx, task, execCtx, stageArtifacts, router)
+	if err != nil {
+		return err
+	}
+	runAttempt := func(ctx context.Context, ec *ExecutionContext, attempt *core.Task) (map[string]any, error) {
+		if err := limiter.Acquire(ctx); err != nil {
+			return nil, err
+		}
+		defer limiter.Release()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for _, registered := range plugins.List(plugin.PluginTypeObserver) {
+			if interceptor, ok := registered.(plugin.ExecutionInterceptor); ok {
+				if err := interceptor.BeforeTask(ctx, attempt); err != nil {
+					return nil, err
+				}
+			}
+		}
+		output, err := handler(ctx, ec, attempt)
+		for _, registered := range plugins.List(plugin.PluginTypeObserver) {
+			if interceptor, ok := registered.(plugin.ExecutionInterceptor); ok {
+				err = errors.Join(err, interceptor.AfterTask(ctx, attempt, output, err))
+			}
+		}
+		return output, errors.Join(err, ctx.Err())
+	}
+	output, err := e.executeTaskBody(ctx, execCtx, workflow, task, ApplyTaskMiddleware(runAttempt, middleware...), inputs)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	artifact := &core.Artifact{
+		ID: core.NewID(), WorkflowID: workflow.ID, TaskID: task.ID, RunID: workflow.RunID,
+		Name: task.Name + " Output", Type: core.ArtifactTypeJSON,
+		Data: core.DeepCopyMap(output), CreatedAt: time.Now(),
+	}
+	record = store.TaskToRecord(workflow.ID, task)
+	record.Status, record.Output, record.FinishedAt = string(core.TaskCompleted), output, &artifact.CreatedAt
+	if err := e.store.CompleteTask(ctx, record, store.ArtifactToRecord(artifact)); err != nil {
+		return fmt.Errorf("commit task output: %w", err)
+	}
+	if err := task.Complete(output); err != nil {
+		return err
+	}
+	if err := execCtx.Artifacts.Register(artifact); err != nil {
+		return err
+	}
+	event, _ := store.TaskTransition(record)
+	e.broadcastEvent(event)
+	return nil
+}
+
+const maxFallbackCalls = 2
+
+type agentCallBudgetKey struct{}
+
+type agentCallBudget struct{ remaining int }
+
+func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *ExecutionContext, artifacts *core.ArtifactView, router Router) (TaskHandler, error) {
+	registry := e.agentRegistry
+	if execCtx.routingAgents != nil {
+		registry = execCtx.routingAgents
+	}
+	var ids []string
+	switch {
+	case task.AgentID != "":
+		selected, loaded := execCtx.configuredAgents[task.AgentID]
+		if !loaded && execCtx.configuredAgents == nil {
+			selected = e.snapshotAgents(ctx, map[string]*core.Task{task.ID: task})[task.AgentID]
+		}
+		if selected.registry == nil && selected.err == nil {
+			return nil, fmt.Errorf("%w: agent %s was unavailable at admission", store.ErrNotFound, task.AgentID)
+		}
+		if selected.err != nil {
+			return nil, selected.err
+		}
+		registry, ids = selected.registry, []string{task.AgentID}
+	case task.Provider != "":
+		if _, err := providers.Get(task.Provider); err != nil {
+			return nil, err
+		}
+		configured := agents.NewAgentRegistry()
+		agent := &agents.Agent{ID: task.ID, Name: task.Name, Provider: task.Provider, Model: task.Model, Role: agents.RoleExecutor}
+		agent.SystemPrompt, _ = task.Input["system_prompt"].(string)
+		if err := configured.Register(agent); err != nil {
+			return nil, err
+		}
+		registry, ids = configured, []string{task.ID}
+	default:
+		if worker, ok := e.registry.Get(task.Name); ok {
+			return worker.Execute, nil
+		}
+		var err error
+		ids, err = router.Route(ctx, task, registry.List())
+		if err != nil {
+			return nil, fmt.Errorf("route task: %w", err)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("no worker or agent for task %s", task.ID)
+	}
+	agentExecutor := agents.NewAgentExecutor(registry, nil, e.eventBus).WithArtifactView(artifacts).WithEventSink(e.publishEvent)
+	return func(ctx context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
+		var last error
+		budget, _ := ctx.Value(agentCallBudgetKey{}).(*agentCallBudget)
+		if budget == nil {
+			budget = &agentCallBudget{remaining: 1 + maxFallbackCalls}
+		}
+		for _, id := range ids[:min(len(ids), 1+maxFallbackCalls)] {
+			if budget.remaining == 0 {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			budget.remaining--
+			output, err := agentExecutor.Execute(ctx, id, task)
+			if err == nil {
+				return output, nil
+			}
+			last = err
+			if !providers.CanFallback(err) {
+				break
+			}
+		}
+		return nil, fmt.Errorf("all agents failed: %w", last)
+	}, nil
+}
+
+type agentSelection struct {
+	registry *agents.AgentRegistry
+	err      error
+}
+
+func (e *Executor) snapshotAgents(ctx context.Context, tasks map[string]*core.Task) map[string]agentSelection {
+	selection := make(map[string]agentSelection)
+	for _, task := range tasks {
+		if task.AgentID != "" {
+			selection[task.AgentID] = agentSelection{}
+		}
+	}
+	if len(selection) == 0 {
+		return selection
+	}
+	persisted, err := e.store.ListAgents(ctx)
+	catalog := make(map[string]store.AgentRecord, len(persisted))
+	for _, record := range persisted {
+		catalog[record.ID] = record
+	}
+	for id := range selection {
+		record, found := catalog[id]
+		if !found && err == nil {
+			if registered, ok := e.agentRegistry.Get(id); ok {
+				record, found = store.AgentToRecord(registered), true
+			}
+		}
+		switch {
+		case err != nil:
+			selection[id] = agentSelection{err: fmt.Errorf("load agents: %w", err)}
+		case !found:
+			selection[id] = agentSelection{err: fmt.Errorf("%w: agent %s", store.ErrNotFound, id)}
+		default:
+			registry := agents.NewAgentRegistry()
+			selection[id] = agentSelection{registry: registry, err: registry.Register(store.RecordToAgent(record))}
+		}
+	}
+	return selection
 }

@@ -9,7 +9,7 @@ type openaiGenerateRequest struct {
 
 type openaiMessage struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content any    `json:"content"`
 }
 
 type openaiGenerateResponse struct {

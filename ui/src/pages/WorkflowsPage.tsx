@@ -1,3 +1,6 @@
+import { usePagedResource } from '@/hooks/usePagedResource';
+import { Pagination } from '@/components/Pagination';
+import { useWsContext } from '@/context/WsContext';
 import { useEffect, useState, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -7,7 +10,7 @@ import {
 import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { cn } from '@/lib/utils';
 import api from '@/api/client';
-import type { Task } from '@/types';
+import type { Task, Workflow } from '@/types';
 
 // ─── Task status helpers ──────────────────────────────────────────────────────
 function TaskStatusIcon({ status }: { status: string }) {
@@ -36,17 +39,23 @@ function WorkflowResultsRow({ workflowId }: { workflowId: string }) {
   const [expandedTask, setExpandedTask] = useState<string | null>(null);
 
   useEffect(() => {
-    setLoading(true);
-    api.get(`/workflows/${workflowId}`)
+    const controller = new AbortController();
+    api.get(`/workflows/${workflowId}`, { signal: controller.signal })
       .then((res) => {
+        if (controller.signal.aborted) return;
         const taskMap: Record<string, Task> = res.data?.tasks ?? {};
         setTasks(Object.values(taskMap));
         setError(null);
       })
       .catch((err) => {
-        setError(err?.response?.data?.error ?? err.message ?? 'Failed to load tasks');
+        if (!controller.signal.aborted) {
+          setError(err?.response?.data?.error ?? err.message ?? 'Failed to load tasks');
+        }
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
   }, [workflowId]);
 
   if (loading) {
@@ -163,15 +172,20 @@ function WorkflowResultsRow({ workflowId }: { workflowId: string }) {
 
 // ─── Main Page ────────────────────────────────────────────────────────────────
 export default function WorkflowsPage() {
-  const { workflows, fetchWorkflows, deleteWorkflow, executeWorkflow } = useWorkflowStore();
+  const { deleteWorkflow, executeWorkflow } = useWorkflowStore();
   const navigate = useNavigate();
   const [search, setSearch] = useState('');
   const [actionInProgress, setActionInProgress] = useState<string | null>(null);
   const [expandedResults, setExpandedResults] = useState<string | null>(null);
 
-  useEffect(() => {
-    fetchWorkflows();
-  }, [fetchWorkflows]);
+  const workflows = usePagedResource<Workflow>('/workflows', search);
+  const { refresh } = workflows;
+  const { addListener, isConnected } = useWsContext();
+
+  useEffect(() => addListener((event) => {
+    if (event.type.startsWith('WORKFLOW_')) refresh();
+  }), [addListener, refresh]);
+  useEffect(() => { if (isConnected) refresh(); }, [isConnected, refresh]);
 
   const getStatusBadge = useCallback((status?: string) => {
     switch ((status || '').toUpperCase()) {
@@ -182,17 +196,11 @@ export default function WorkflowsPage() {
     }
   }, []);
 
-  const filteredWorkflows = workflows.data.filter((wf) => {
-    const s = (search || '').toLowerCase();
-    return (wf.name || '').toLowerCase().includes(s) || (wf.description || '').toLowerCase().includes(s);
-  });
-
   const handleRun = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     setActionInProgress(id + '-run');
     await executeWorkflow(id);
-    // Refresh after a moment so status updates
-    setTimeout(() => fetchWorkflows(), 1500);
+    refresh();
     setActionInProgress(null);
   };
 
@@ -201,7 +209,7 @@ export default function WorkflowsPage() {
     if (!confirm(`Delete workflow "${name}"? This cannot be undone.`)) return;
     if (expandedResults === id) setExpandedResults(null);
     setActionInProgress(id + '-delete');
-    await deleteWorkflow(id);
+    if (await deleteWorkflow(id)) refresh();
     setActionInProgress(null);
   };
 
@@ -216,7 +224,7 @@ export default function WorkflowsPage() {
         <div className="bg-red-500/10 border border-red-500/20 text-red-500 p-4 rounded-lg">
           <h2 className="font-bold mb-1">Failed to Load Workflows</h2>
           <p className="text-sm font-mono">{workflows.error}</p>
-          <button onClick={fetchWorkflows} className="mt-3 text-xs font-medium text-red-600 hover:underline">
+          <button onClick={refresh} className="mt-3 text-xs font-medium text-red-600 hover:underline">
             Retry →
           </button>
         </div>
@@ -255,7 +263,7 @@ export default function WorkflowsPage() {
             />
           </div>
           <button
-            onClick={() => fetchWorkflows()}
+            onClick={refresh}
             disabled={workflows.isLoading}
             className="text-xs text-muted-foreground hover:text-foreground border border-border px-2.5 py-1.5 rounded-md hover:bg-secondary transition-colors disabled:opacity-50"
           >
@@ -263,12 +271,12 @@ export default function WorkflowsPage() {
           </button>
         </div>
 
-        {workflows.isLoading ? (
+        {workflows.isLoading && workflows.data.length === 0 ? (
           <div className="flex justify-center items-center py-20 text-muted-foreground">
             <Loader2 size={20} className="animate-spin mr-3" />
             <span className="text-sm font-medium">Loading workflows...</span>
           </div>
-        ) : filteredWorkflows.length === 0 ? (
+        ) : workflows.data.length === 0 ? (
           <div className="text-center py-20 bg-background/50">
             <GitBranch size={32} className="mx-auto text-muted-foreground mb-3 opacity-20" />
             <h3 className="text-sm font-semibold text-foreground mb-1">
@@ -296,7 +304,7 @@ export default function WorkflowsPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border text-sm">
-                {filteredWorkflows.map((workflow) => {
+                {workflows.data.map((workflow) => {
                   const taskCount = workflow.taskCount ?? (workflow.tasks ? Object.keys(workflow.tasks).length : 0);
                   const isExpanded = expandedResults === workflow.id;
                   const hasResults = ['COMPLETED', 'FAILED', 'RUNNING'].includes((workflow.status || '').toUpperCase());
@@ -400,6 +408,7 @@ export default function WorkflowsPage() {
             </table>
           </div>
         )}
+        <Pagination {...workflows} />
       </div>
     </div>
   );

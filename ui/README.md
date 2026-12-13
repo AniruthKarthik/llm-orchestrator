@@ -30,13 +30,13 @@ The frontend for LLM Orchestrator is a modern, reactive web application designed
 ## Development
 
 ### Prerequisites
-- **Node.js:** 18+
-- **npm:** 9+
+- **Node.js:** 22.18+ on the Node 22 release line
+- **npm:** Use the version bundled with Node.js.
 
 ### Setup
 1.  **Install Dependencies:**
     ```bash
-    npm install
+    npm ci
     ```
 
 2.  **Start Development Server:**
@@ -52,6 +52,8 @@ npm run build
 The build artifacts will be located in the `dist/` directory, which can be served by the Go backend or any static web server.
 
 ---
+
+The standalone UI image proxies API and WebSocket requests to `orchestrator:8080`. Run it on a container network where the Go server has the DNS name or alias `orchestrator`.
 
 ## Real-time Updates
 

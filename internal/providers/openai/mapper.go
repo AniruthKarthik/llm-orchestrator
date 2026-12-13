@@ -9,7 +9,7 @@ func mapGenerateRequest(req providers.GenerateRequest) openaiGenerateRequest {
 	for i, m := range req.Messages {
 		msgs[i] = openaiMessage{
 			Role:    m.Role,
-			Content: m.Content,
+			Content: providers.ChatContent(m),
 		}
 	}
 	return openaiGenerateRequest{
