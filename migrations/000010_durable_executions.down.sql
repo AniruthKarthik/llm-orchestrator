@@ -1,0 +1,10 @@
+DROP TABLE legacy_execution_artifacts;
+ALTER TABLE artifacts DROP COLUMN run_id;
+ALTER TABLE event_logs DROP COLUMN run_id;
+ALTER TABLE workflows DROP COLUMN run_id;
+DROP TABLE execution_approvals;
+DROP TABLE execution_checkpoints;
+DROP TABLE execution_artifacts;
+DROP TABLE execution_attempts;
+DROP TABLE execution_tasks;
+DROP TABLE execution_runs;

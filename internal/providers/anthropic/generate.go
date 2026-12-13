@@ -28,19 +28,22 @@ func (p *AnthropicProvider) Generate(
 	)
 
 	if err != nil {
-		return nil, fmt.Errorf("anthropic request failed: %w", err)
+		return nil, providers.RequestFailure(ctx, fmt.Errorf("anthropic request failed: %w", err))
 	}
 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("anthropic api error: %d", resp.StatusCode)
+		return nil, providers.GenerationError(p.Name(), resp)
 	}
 
 	var anthropicResp anthropicGenerateResponse
 	if err := json.NewDecoder(resp.Body).Decode(&anthropicResp); err != nil {
-		return nil, fmt.Errorf("failed to decode anthropic response: %w", err)
+		return nil, providers.DecodeFailure(ctx, fmt.Errorf("failed to decode anthropic response: %w", err))
 	}
 
-	return mapGenerateResponse(anthropicResp), nil
+	if len(anthropicResp.Content) == 0 {
+		return nil, providers.GenerationError(p.Name(), resp)
+	}
+	return providers.TextResult(p.Name(), mapGenerateResponse(anthropicResp))
 }

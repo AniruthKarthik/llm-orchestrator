@@ -1,7 +1,9 @@
 package store
 
 import (
+	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 
@@ -9,18 +11,31 @@ import (
 )
 
 type MemoryStore struct {
-	workflows   map[string]WorkflowRecord
-	tasks       map[string]map[string]TaskRecord
-	checkpoints map[string][]CheckpointRecord
-	agents      map[string]AgentRecord
-	artifacts   map[string]ArtifactRecord
-	events      []EventRecord
+	eventSequence int64
+	tokenTotals   map[string]TokenTotals
+	eventIDs      map[string]struct{}
+	runs          map[string]*memoryRun
+	workflows     map[string]WorkflowRecord
+	tasks         map[string]map[string]TaskRecord
+	checkpoints   map[string][]CheckpointRecord
+	agents        map[string]AgentRecord
+	artifacts     map[string]ArtifactRecord
+	events        []EventRecord
 
 	mutex sync.RWMutex
 }
 
+func copyWorkflow(workflow WorkflowRecord) WorkflowRecord {
+	workflow.StartedAt = copyTime(workflow.StartedAt)
+	workflow.FinishedAt = copyTime(workflow.FinishedAt)
+	return workflow
+}
+
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
+		tokenTotals: make(map[string]TokenTotals),
+		eventIDs:    make(map[string]struct{}),
+		runs:        make(map[string]*memoryRun),
 		workflows:   make(map[string]WorkflowRecord),
 		tasks:       make(map[string]map[string]TaskRecord),
 		checkpoints: make(map[string][]CheckpointRecord),
@@ -31,12 +46,16 @@ func NewMemoryStore() *MemoryStore {
 }
 
 func (m *MemoryStore) SaveWorkflow(
+	ctx context.Context,
 	workflow WorkflowRecord,
 ) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	m.workflows[workflow.ID] = workflow
+	m.workflows[workflow.ID] = copyWorkflow(workflow)
 
 	if _, exists := m.tasks[workflow.ID]; !exists {
 		m.tasks[workflow.ID] = make(map[string]TaskRecord)
@@ -46,50 +65,63 @@ func (m *MemoryStore) SaveWorkflow(
 }
 
 func (m *MemoryStore) UpdateWorkflow(
+	ctx context.Context,
 	workflow WorkflowRecord,
 ) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if _, exists := m.workflows[workflow.ID]; !exists {
 		return fmt.Errorf(
-			"workflow not found: %s",
-			workflow.ID,
+			"%w: workflow %s", ErrNotFound, workflow.ID,
 		)
 	}
 
-	m.workflows[workflow.ID] = workflow
+	m.workflows[workflow.ID] = copyWorkflow(workflow)
 
 	return nil
 }
 
 func (m *MemoryStore) GetWorkflow(
+	ctx context.Context,
 	workflowID string,
 ) (WorkflowRecord, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return WorkflowRecord{}, err
+	}
 
 	workflow, exists := m.workflows[workflowID]
 	if !exists {
 		return WorkflowRecord{}, fmt.Errorf(
-			"workflow not found: %s",
-			workflowID,
+			"%w: workflow %s",
+			ErrNotFound, workflowID,
 		)
 	}
 
-	return workflow, nil
+	return copyWorkflow(workflow), nil
 }
 
 func (m *MemoryStore) SaveTask(
+	ctx context.Context,
 	task TaskRecord,
 ) error {
+	if _, err := encodeJSONFields(task); err != nil {
+		return err
+	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if _, exists := m.workflows[task.WorkflowID]; !exists {
 		return fmt.Errorf(
-			"workflow not found: %s",
-			task.WorkflowID,
+			"%w: workflow %s", ErrNotFound, task.WorkflowID,
 		)
 	}
 
@@ -102,24 +134,29 @@ func (m *MemoryStore) SaveTask(
 	return nil
 }
 
-func (m *MemoryStore) UpdateTask(
+func (m *MemoryStore) updateTaskProjection(
+	ctx context.Context,
 	task TaskRecord,
 ) error {
+	if _, err := encodeJSONFields(task); err != nil {
+		return err
+	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	workflowTasks, exists := m.tasks[task.WorkflowID]
 	if !exists {
 		return fmt.Errorf(
-			"workflow tasks not found: %s",
-			task.WorkflowID,
+			"%w: workflow tasks %s", ErrNotFound, task.WorkflowID,
 		)
 	}
 
 	if _, exists := workflowTasks[task.ID]; !exists {
 		return fmt.Errorf(
-			"task not found: %s",
-			task.ID,
+			"%w: task %s", ErrNotFound, task.ID,
 		)
 	}
 
@@ -129,25 +166,27 @@ func (m *MemoryStore) UpdateTask(
 }
 
 func (m *MemoryStore) GetTask(
+	ctx context.Context,
 	workflowID string,
 	taskID string,
 ) (TaskRecord, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return TaskRecord{}, err
+	}
 
 	workflowTasks, exists := m.tasks[workflowID]
 	if !exists {
 		return TaskRecord{}, fmt.Errorf(
-			"workflow tasks not found: %s",
-			workflowID,
+			"%w: workflow tasks %s", ErrNotFound, workflowID,
 		)
 	}
 
 	task, exists := workflowTasks[taskID]
 	if !exists {
 		return TaskRecord{}, fmt.Errorf(
-			"task not found: %s",
-			taskID,
+			"%w: task %s", ErrNotFound, taskID,
 		)
 	}
 
@@ -155,10 +194,14 @@ func (m *MemoryStore) GetTask(
 }
 
 func (m *MemoryStore) GetWorkflowTasks(
+	ctx context.Context,
 	workflowID string,
 ) ([]TaskRecord, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	workflowTasks, exists := m.tasks[workflowID]
 	if !exists {
@@ -175,16 +218,17 @@ func (m *MemoryStore) GetWorkflowTasks(
 	return tasks, nil
 }
 
-func (m *MemoryStore) ListTasksByStatus(
-	status string,
-) ([]TaskRecord, error) {
+func (m *MemoryStore) ListTasksByStatus(ctx context.Context, statuses ...string) ([]TaskRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 
 	list := make([]TaskRecord, 0)
 	for _, workflowTasks := range m.tasks {
 		for _, task := range workflowTasks {
-			if task.Status == status {
+			if slices.Contains(statuses, task.Status) {
 				list = append(list, deepCopyTask(task))
 			}
 		}
@@ -193,17 +237,20 @@ func (m *MemoryStore) ListTasksByStatus(
 	return list, nil
 }
 
-func (m *MemoryStore) DeleteTask(workflowID string, taskID string) error {
+func (m *MemoryStore) DeleteTask(ctx context.Context, workflowID string, taskID string) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	workflowTasks, exists := m.tasks[workflowID]
 	if !exists {
-		return fmt.Errorf("workflow tasks not found: %s", workflowID)
+		return fmt.Errorf("%w: workflow tasks %s", ErrNotFound, workflowID)
 	}
 
 	if _, exists := workflowTasks[taskID]; !exists {
-		return fmt.Errorf("task not found: %s", taskID)
+		return fmt.Errorf("%w: task %s", ErrNotFound, taskID)
 	}
 
 	delete(workflowTasks, taskID)
@@ -212,16 +259,32 @@ func (m *MemoryStore) DeleteTask(workflowID string, taskID string) error {
 
 func deepCopyTask(t TaskRecord) TaskRecord {
 	cp := t
+	cp.Options = t.Options.Clone()
+	if t.Iteration != nil {
+		value := *t.Iteration
+		cp.Iteration = &value
+	}
+	cp.StartedAt, cp.FinishedAt = copyTime(t.StartedAt), copyTime(t.FinishedAt)
 	cp.Input = core.DeepCopyMap(t.Input)
 	cp.Output = core.DeepCopyMap(t.Output)
 	cp.Dependencies = core.DeepCopyStringSlice(t.Dependencies)
 	cp.OutputSchema = core.DeepCopyStringMap(t.OutputSchema)
+	if t.RetryPolicy != nil {
+		policy := *t.RetryPolicy
+		cp.RetryPolicy = &policy
+	}
 	return cp
 }
 
-func (m *MemoryStore) SaveAgent(agent AgentRecord) error {
+func (m *MemoryStore) SaveAgent(ctx context.Context, agent AgentRecord) error {
+	if _, err := encodeJSONFields(agent.Config); err != nil {
+		return err
+	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	cp := agent
 	cp.Tools = core.DeepCopyStringSlice(agent.Tools)
@@ -231,13 +294,16 @@ func (m *MemoryStore) SaveAgent(agent AgentRecord) error {
 	return nil
 }
 
-func (m *MemoryStore) GetAgent(agentID string) (AgentRecord, error) {
+func (m *MemoryStore) GetAgent(ctx context.Context, agentID string) (AgentRecord, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return AgentRecord{}, err
+	}
 
 	agent, exists := m.agents[agentID]
 	if !exists {
-		return AgentRecord{}, fmt.Errorf("agent not found: %s", agentID)
+		return AgentRecord{}, fmt.Errorf("%w: agent %s", ErrNotFound, agentID)
 	}
 
 	cp := agent
@@ -247,9 +313,12 @@ func (m *MemoryStore) GetAgent(agentID string) (AgentRecord, error) {
 	return cp, nil
 }
 
-func (m *MemoryStore) ListAgents() ([]AgentRecord, error) {
+func (m *MemoryStore) ListAgents(ctx context.Context) ([]AgentRecord, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	list := make([]AgentRecord, 0, len(m.agents))
 	for _, agent := range m.agents {
@@ -262,9 +331,15 @@ func (m *MemoryStore) ListAgents() ([]AgentRecord, error) {
 	return list, nil
 }
 
-func (m *MemoryStore) SaveArtifact(artifact ArtifactRecord) error {
+func (m *MemoryStore) SaveArtifact(ctx context.Context, artifact ArtifactRecord) error {
+	if _, err := encodeJSONFields(artifact.Data, artifact.Metadata); err != nil {
+		return err
+	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	cp := artifact
 	cp.Data = core.DeepCopyValue(artifact.Data)
@@ -274,13 +349,16 @@ func (m *MemoryStore) SaveArtifact(artifact ArtifactRecord) error {
 	return nil
 }
 
-func (m *MemoryStore) GetArtifact(artifactID string) (ArtifactRecord, error) {
+func (m *MemoryStore) GetArtifact(ctx context.Context, artifactID string) (ArtifactRecord, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return ArtifactRecord{}, err
+	}
 
 	artifact, exists := m.artifacts[artifactID]
 	if !exists {
-		return ArtifactRecord{}, fmt.Errorf("artifact not found: %s", artifactID)
+		return ArtifactRecord{}, fmt.Errorf("%w: artifact %s", ErrNotFound, artifactID)
 	}
 
 	cp := artifact
@@ -290,9 +368,12 @@ func (m *MemoryStore) GetArtifact(artifactID string) (ArtifactRecord, error) {
 	return cp, nil
 }
 
-func (m *MemoryStore) ListArtifactsByWorkflow(workflowID string) ([]ArtifactRecord, error) {
+func (m *MemoryStore) ListArtifactsByWorkflow(ctx context.Context, workflowID string) ([]ArtifactRecord, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	list := make([]ArtifactRecord, 0)
 	for _, artifact := range m.artifacts {
@@ -307,9 +388,12 @@ func (m *MemoryStore) ListArtifactsByWorkflow(workflowID string) ([]ArtifactReco
 	return list, nil
 }
 
-func (m *MemoryStore) SaveCheckpoint(checkpoint CheckpointRecord) error {
+func (m *MemoryStore) SaveCheckpoint(ctx context.Context, checkpoint CheckpointRecord) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	cp := checkpoint
 	if checkpoint.StateData != nil {
@@ -317,17 +401,30 @@ func (m *MemoryStore) SaveCheckpoint(checkpoint CheckpointRecord) error {
 		copy(cp.StateData, checkpoint.StateData)
 	}
 
+	if checkpoint.RunID != "" {
+		run := m.runs[checkpoint.RunID]
+		if run == nil || run.record.WorkflowID != checkpoint.WorkflowID || run.record.Status != RunRunning {
+			return ErrConflict
+		}
+		run.checkpoints = append(run.checkpoints, cp)
+		if !run.record.Projected {
+			return nil
+		}
+	}
 	m.checkpoints[checkpoint.WorkflowID] = append(m.checkpoints[checkpoint.WorkflowID], cp)
 	return nil
 }
 
-func (m *MemoryStore) GetLatestCheckpoint(workflowID string) (CheckpointRecord, error) {
+func (m *MemoryStore) GetLatestCheckpoint(ctx context.Context, workflowID string) (CheckpointRecord, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return CheckpointRecord{}, err
+	}
 
 	checkpoints, exists := m.checkpoints[workflowID]
 	if !exists || len(checkpoints) == 0 {
-		return CheckpointRecord{}, fmt.Errorf("no checkpoints found for workflow: %s", workflowID)
+		return CheckpointRecord{}, fmt.Errorf("%w: checkpoint for workflow %s", ErrNotFound, workflowID)
 	}
 
 	cp := checkpoints[len(checkpoints)-1]
@@ -340,21 +437,29 @@ func (m *MemoryStore) GetLatestCheckpoint(workflowID string) (CheckpointRecord, 
 	return cp, nil
 }
 
-func (m *MemoryStore) ListWorkflows() ([]WorkflowRecord, error) {
+func (m *MemoryStore) ListWorkflows(ctx context.Context) ([]WorkflowRecord, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	workflows := make([]WorkflowRecord, 0, len(m.workflows))
 	for _, w := range m.workflows {
+		w = copyWorkflow(w)
+		w.TaskCount = len(m.tasks[w.ID])
 		workflows = append(workflows, w)
 	}
 
 	return workflows, nil
 }
 
-func (m *MemoryStore) ListAllArtifacts() ([]ArtifactRecord, error) {
+func (m *MemoryStore) ListAllArtifacts(ctx context.Context) ([]ArtifactRecord, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	list := make([]ArtifactRecord, 0, len(m.artifacts))
 	for _, artifact := range m.artifacts {
@@ -366,20 +471,23 @@ func (m *MemoryStore) ListAllArtifacts() ([]ArtifactRecord, error) {
 	return list, nil
 }
 
-func (m *MemoryStore) DeleteWorkflow(workflowID string) error {
+func (m *MemoryStore) DeleteWorkflow(ctx context.Context, workflowID string) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if _, exists := m.workflows[workflowID]; !exists {
-		return fmt.Errorf("workflow not found: %s", workflowID)
+		return fmt.Errorf("%w: workflow %s", ErrNotFound, workflowID)
 	}
 
 	delete(m.workflows, workflowID)
 	delete(m.tasks, workflowID)
-	delete(m.checkpoints, workflowID)
+	m.clearExecutionLocked(workflowID)
 	filteredEvents := m.events[:0]
 	for _, event := range m.events {
-		if event.WorkflowID != workflowID {
+		if event.WorkflowID != workflowID || event.RunID != "" {
 			filteredEvents = append(filteredEvents, event)
 		}
 	}
@@ -387,19 +495,44 @@ func (m *MemoryStore) DeleteWorkflow(workflowID string) error {
 	return nil
 }
 
-func (m *MemoryStore) SaveEvent(event EventRecord) error {
+func (m *MemoryStore) SaveEvent(ctx context.Context, event EventRecord) error {
+	if _, err := encodeJSONFields(event.Payload); err != nil {
+		return err
+	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
-
-	cp := event
-	cp.Payload = core.DeepCopyMap(event.Payload)
-	m.events = append(m.events, cp)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if event.RunID != "" {
+		if r := m.runs[event.RunID]; r == nil || r.record.WorkflowID != event.WorkflowID {
+			return ErrConflict
+		}
+	}
+	m.appendEventLocked(event)
 	return nil
 }
 
-func (m *MemoryStore) ListEvents(workflowID string, limit int) ([]EventRecord, error) {
+func (m *MemoryStore) appendEventLocked(event EventRecord) {
+	if _, exists := m.eventIDs[event.ID]; event.ID != "" && exists {
+		return
+	}
+	if event.ID != "" {
+		m.eventIDs[event.ID] = struct{}{}
+	}
+	m.eventSequence++
+	event.Sequence = m.eventSequence
+	event.Payload = core.DeepCopyMap(event.Payload)
+	m.events = append(m.events, event)
+	m.countTokensLocked(event)
+}
+
+func (m *MemoryStore) ListEvents(ctx context.Context, workflowID string, limit int) ([]EventRecord, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if limit <= 0 {
 		limit = 200

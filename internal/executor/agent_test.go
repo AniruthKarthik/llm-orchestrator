@@ -21,7 +21,7 @@ func (m *mockProvider) Generate(_ context.Context, _ providers.GenerateRequest) 
 func (m *mockProvider) Stream(_ context.Context, _ providers.GenerateRequest) (<-chan providers.StreamChunk, <-chan error) {
 	return nil, nil
 }
-func (m *mockProvider) Capabilities() providers.Capabilities { return providers.Capabilities{} }
+func (m *mockProvider) Capabilities() providers.Capabilities           { return providers.Capabilities{} }
 func (m *mockProvider) ListModels(_ context.Context) ([]string, error) { return []string{}, nil }
 
 func TestExecutor_AgentExecution(t *testing.T) {
@@ -46,7 +46,7 @@ func TestExecutor_AgentExecution(t *testing.T) {
 	mem := core.NewMemoryRegistry()
 	tr := core.NewToolRegistry()
 	tp := core.NewToolPolicy()
-	e := NewExecutor(wr, ar, art, mem, tr, tp, eb, s)
+	e := NewExecutor(wr, ar, mem, tr, tp, eb, s)
 
 	// 2. Create a task assigned to the agent
 	task := core.NewTask("t1", "wf-1", "agent-task", "desc", nil, nil).WithAgentID("agent-1")
@@ -57,8 +57,8 @@ func TestExecutor_AgentExecution(t *testing.T) {
 	}
 
 	// Save to store to avoid "workflow tasks not found" error
-	s.SaveWorkflow(store.WorkflowToRecord(workflow))
-	s.SaveTask(store.TaskToRecord(workflow.ID, task))
+	s.SaveWorkflow(t.Context(), store.WorkflowToRecord(workflow))
+	s.SaveTask(t.Context(), store.TaskToRecord(workflow.ID, task))
 
 	// 3. Execute
 	execCtx := NewExecutionContext("wf-1", art, mem, tr, tp)

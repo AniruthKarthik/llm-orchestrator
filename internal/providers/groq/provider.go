@@ -34,7 +34,7 @@ func (p *GroqProvider) Capabilities() providers.Capabilities {
 	return providers.Capabilities{
 		SupportsTools:     true,
 		SupportsStreaming: false,
-		SupportsVision:    false,
+		SupportsVision:    true,
 	}
 }
 
@@ -64,4 +64,3 @@ func (p *GroqProvider) ListModels(ctx context.Context) ([]string, error) {
 	}
 	return models, nil
 }
-

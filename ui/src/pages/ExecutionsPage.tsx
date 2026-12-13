@@ -1,6 +1,7 @@
 import { useWsContext } from '@/context/WsContext';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Activity,
   CheckCircle2,
@@ -15,39 +16,99 @@ import {
 } from 'lucide-react';
 import api from '@/api/client';
 import { cn } from '@/lib/utils';
+import { getExecutionEvents } from '@/lib/executionEvents';
+import { ExecutionHistory } from './ExecutionHistory';
 import type { WsEvent } from '@/hooks/useWebSocket';
 
+interface Approval {
+  id: string;
+  runId: string;
+  workflowId: string;
+  taskId: string;
+  taskName: string;
+}
+
 export default function ExecutionsPage() {
+  const [params] = useSearchParams();
+  const runId = params.get('run');
   const { events, isConnected } = useWsContext();
   const { providers, fetchProviders } = useWorkflowStore();
   const [approving, setApproving] = useState<string | null>(null);
+  const [approvals, setApprovals] = useState<Approval[]>([]);
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
   const [historyEvents, setHistoryEvents] = useState<WsEvent[]>([]);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const cursor = useRef<number | 'latest'>('latest');
 
   useEffect(() => {
-    fetchProviders();
-    api.get('/events')
-      .then((response) => setHistoryEvents(response.data ?? []))
-      .catch(() => setHistoryEvents([]));
+    void fetchProviders();
   }, [fetchProviders]);
 
-  const handleApprove = async (workflowId: string, taskId: string) => {
-    setApproving(taskId);
-    setApprovalError(null);
-    try {
-      await api.post(`/workflows/${workflowId}/tasks/${taskId}/approve`);
-    } catch (error: unknown) {
-      let msg = 'Approval failed. Task may have already been processed.';
-      const err = error as Record<string, unknown>;
-      if (err.response && typeof err.response === 'object') {
-        const resp = err.response as Record<string, unknown>;
-        if (resp.data && typeof resp.data === 'object') {
-          const data = resp.data as Record<string, string>;
-          if (data.error) msg = data.error;
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const backfill = async () => {
+      try {
+        let more: boolean;
+        do {
+          const { data } = await api.get<{ events: WsEvent[]; cursor: number; more: boolean; reset?: boolean }>('/events', {
+            params: { cursor: cursor.current },
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) return;
+          cursor.current = data.cursor;
+          more = data.more;
+          setHistoryEvents((current) => [...(data.reset ? [] : current), ...data.events].slice(-500));
+        } while (more);
+        setHistoryError(null);
+      } catch {
+        if (!controller.signal.aborted) setHistoryError('Could not refresh execution history.');
+      }
+      if (!controller.signal.aborted) timer = setTimeout(backfill, 5_000);
+    };
+    void backfill();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [isConnected]);
+
+  const refreshApprovals = useCallback(async (signal?: AbortSignal) => {
+    const { data } = await api.get<Approval[]>('/approvals', { signal });
+    if (!signal?.aborted) setApprovals(data);
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        await refreshApprovals(controller.signal);
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setApprovalError(error instanceof Error ? error.message : 'Could not load pending approvals');
         }
       }
-      setApprovalError(msg);
+      if (!controller.signal.aborted) timer = setTimeout(poll, 2_000);
+    };
+    void poll();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [isConnected, refreshApprovals, runId]);
+
+  const decide = async (approval: Approval, decision: 'approve' | 'reject') => {
+    setApproving(approval.id);
+    setApprovalError(null);
+    try {
+      const workflowId = encodeURIComponent(approval.workflowId);
+      const taskId = encodeURIComponent(approval.taskId);
+      await api.post(`/workflows/${workflowId}/tasks/${taskId}/${decision}`, { approvalId: approval.id });
+      setApprovals((current) => current.filter((item) => item.id !== approval.id));
+    } catch (error) {
+      setApprovalError(error instanceof Error ? error.message : 'Approval decision failed');
     } finally {
       setApproving(null);
     }
@@ -69,20 +130,8 @@ export default function ExecutionsPage() {
     return 'border-border bg-transparent';
   };
 
-  const eventMap = new Map<string, WsEvent>();
-  [...historyEvents, ...events].forEach((event) => {
-    const key = event.id ?? `${event.timestamp}-${event.type}-${event.workflowId}-${event.taskId ?? ''}`;
-    eventMap.set(key, event);
-  });
-  const combinedEvents = Array.from(eventMap.values());
-
-  const reversedEvents = [...combinedEvents]
-    .reverse()
-    .filter(
-      (e) =>
-        e.type.toLowerCase().includes(filter.toLowerCase()) ||
-        JSON.stringify(e.payload).toLowerCase().includes(filter.toLowerCase())
-    );
+  const visibleApprovals = runId ? approvals.filter((approval) => approval.runId === runId) : approvals;
+  const { totalEvents, visibleEvents } = getExecutionEvents(historyEvents, events, filter);
 
   const getPayload = (payload: unknown): Record<string, unknown> => {
     if (!payload || typeof payload !== 'object') return {};
@@ -118,11 +167,32 @@ export default function ExecutionsPage() {
         </div>
       </div>
 
+      <ExecutionHistory />
+
+      {historyError && <p role="alert" className="text-xs text-red-600">{historyError}</p>}
+
       {approvalError && (
         <div className="bg-red-500/10 border border-red-500/20 text-red-600 px-4 py-2 rounded text-xs flex items-center gap-2">
           <XCircle size={14} />
           {approvalError}
         </div>
+      )}
+
+      {visibleApprovals.length > 0 && (
+        <section className="rounded-lg border border-amber-500/30 bg-card p-4">
+          <h2 className="flex items-center gap-2 text-sm font-semibold">
+            <ShieldCheck size={16} /> Pending approvals
+          </h2>
+          {visibleApprovals.map((approval) => (
+            <div key={approval.id} className="mt-3 flex items-center justify-between gap-4 text-sm">
+              <span>{approval.taskName} <span className="text-muted-foreground">{approval.workflowId}</span></span>
+              <div className="flex gap-2">
+                <button disabled={approving !== null} onClick={() => decide(approval, 'reject')} className="rounded border px-2 py-1">Reject</button>
+                <button disabled={approving !== null} onClick={() => decide(approval, 'approve')} className="rounded bg-amber-500 px-2 py-1 text-amber-950">Approve</button>
+              </div>
+            </div>
+          ))}
+        </section>
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
@@ -146,7 +216,7 @@ export default function ExecutionsPage() {
           </div>
 
           <div className="flex-1 overflow-y-auto font-mono text-xs bg-[#0d1117] text-[#e6edf3]">
-            {reversedEvents.length === 0 ? (
+            {visibleEvents.length === 0 ? (
               <div className="p-8 text-center text-muted-foreground flex flex-col items-center gap-2 h-full justify-center opacity-50">
                 <Clock size={24} />
                 <span>
@@ -157,7 +227,7 @@ export default function ExecutionsPage() {
               </div>
             ) : (
               <div className="divide-y divide-white/5">
-                {reversedEvents.map((event, i) => {
+                {visibleEvents.map((event, i) => {
                   const payload = getPayload(event.payload);
                   return (
                     <div key={i} className={cn('p-2 hover:bg-white/5 transition-colors border-l-2', getEventColor(event.type))}>
@@ -181,31 +251,6 @@ export default function ExecutionsPage() {
                             {JSON.stringify(payload, null, 2)}
                           </div>
 
-                          {/* Approval Action */}
-                          {event.type === 'TASK_WAITING_FOR_APPROVAL' && (
-                            <div className="mt-2 p-2 bg-amber-500/10 border border-amber-500/20 rounded flex items-center justify-between text-amber-200">
-                              <div className="flex items-center gap-2 font-medium">
-                                <ShieldCheck size={14} />
-                                Manual execution approval required
-                              </div>
-                              <button
-                                onClick={() =>
-                                  handleApprove(
-                                    event.workflowId,
-                                    event.taskId ?? ''
-                                  )
-                                }
-                                disabled={!event.taskId || approving === event.taskId}
-                                className="bg-amber-500 text-amber-950 px-2 py-1 rounded font-bold hover:bg-amber-400 transition-colors disabled:opacity-50 flex items-center gap-1.5"
-                              >
-                                {approving === event.taskId ? (
-                                  <><Loader2 size={12} className="animate-spin" /> Approving...</>
-                                ) : (
-                                  'Approve'
-                                )}
-                              </button>
-                            </div>
-                          )}
                         </div>
                       </div>
                     </div>
@@ -231,11 +276,11 @@ export default function ExecutionsPage() {
               </div>
               <div>
                 <div className="text-xs text-muted-foreground mb-1">Total Session Events</div>
-                <div className="text-xl font-bold text-foreground">{combinedEvents.length}</div>
+                <div className="text-xl font-bold text-foreground">{totalEvents}</div>
               </div>
               <div>
                 <div className="text-xs text-muted-foreground mb-1">Filtered</div>
-                <div className="text-xl font-bold text-foreground">{reversedEvents.length}</div>
+                <div className="text-xl font-bold text-foreground">{visibleEvents.length}</div>
               </div>
             </div>
           </div>

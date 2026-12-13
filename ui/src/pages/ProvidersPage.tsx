@@ -36,7 +36,7 @@ export default function ProvidersPage() {
       <div>
         <h1 className="text-xl font-bold text-foreground">AI Infrastructure Providers</h1>
         <p className="text-sm text-muted-foreground">
-          Providers with a configured API key are shown here. Models are fetched live from each provider's API.
+          Configured providers and their most recent model catalogs.
         </p>
       </div>
 
@@ -71,10 +71,11 @@ export default function ProvidersPage() {
                   <div className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-2 flex items-center gap-1.5">
                     <Cpu size={12} /> Available Models ({p.models.length})
                   </div>
+                  {p.catalogError && <p role="status" className="mb-2 text-xs text-amber-600">{p.catalogError}</p>}
                   {p.models.length === 0 ? (
                     <div className="flex items-center gap-2 text-xs text-amber-600 bg-amber-500/10 border border-amber-500/20 rounded p-2">
                       <AlertCircle size={12} />
-                      Could not retrieve models from this provider.
+                      No models are available.
                     </div>
                   ) : (
                     <div className="flex flex-wrap gap-2">

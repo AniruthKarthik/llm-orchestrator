@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 type mockProvider struct {
@@ -61,5 +62,71 @@ func TestRegistry(t *testing.T) {
 	Clear()
 	if len(List(context.Background())) != 0 {
 		t.Error("expected empty registry after clear")
+	}
+}
+
+type blockedCatalog struct {
+	mockProvider
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p *blockedCatalog) ListModels(ctx context.Context) ([]string, error) {
+	p.started <- struct{}{}
+	select {
+	case <-p.release:
+		return []string{"fresh-model"}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestCatalogSharesRefreshWithoutLockingRegistry(t *testing.T) {
+	Clear()
+	t.Cleanup(Clear)
+	provider := &blockedCatalog{
+		mockProvider: mockProvider{name: "blocked"},
+		started:      make(chan struct{}, 2),
+		release:      make(chan struct{}),
+	}
+	Register(provider)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	first := make(chan []ProviderInfo, 1)
+	go func() { first <- List(ctx) }()
+	select {
+	case <-provider.started:
+	case <-ctx.Done():
+		t.Fatal("provider discovery never started")
+	}
+	second := make(chan []ProviderInfo, 1)
+	go func() { second <- List(ctx) }()
+	get := make(chan error, 1)
+	go func() {
+		_, err := Get("blocked")
+		get <- err
+	}()
+	select {
+	case err := <-get:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("provider discovery held the registry lock")
+	}
+	close(provider.release)
+	for _, pending := range []chan []ProviderInfo{first, second} {
+		select {
+		case result := <-pending:
+			if len(result) != 1 || len(result[0].Models) != 1 || result[0].Models[0] != "fresh-model" {
+				t.Fatalf("catalog: %+v", result)
+			}
+			result[0].Models[0] = "mutated"
+		case <-ctx.Done():
+			t.Fatal("model catalog request did not finish")
+		}
+	}
+	if len(provider.started) != 0 || CachedCatalog()[0].Models[0] != "fresh-model" {
+		t.Fatal("unexpected second refresh or shared mutable result")
 	}
 }

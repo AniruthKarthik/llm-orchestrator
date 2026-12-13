@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"log/slog"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -17,21 +18,17 @@ type Supervisor struct {
 	store    store.Store
 	executor *Executor
 	interval time.Duration
-	ctx      context.Context
 	cancel   context.CancelFunc
 	mu       sync.Mutex
-	running  bool
+	done     chan struct{}
 }
 
 // NewSupervisor creates a new supervisor instance.
 func NewSupervisor(s store.Store, e *Executor, interval time.Duration) *Supervisor {
-	ctx, cancel := context.WithCancel(context.Background())
 	return &Supervisor{
 		store:    s,
 		executor: e,
 		interval: interval,
-		ctx:      ctx,
-		cancel:   cancel,
 	}
 }
 
@@ -39,77 +36,57 @@ func NewSupervisor(s store.Store, e *Executor, interval time.Duration) *Supervis
 func (s *Supervisor) Start() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.running {
+	if s.done != nil {
 		return
 	}
-	s.running = true
-	go s.loop()
+	ctx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.done = make(chan struct{})
+	go func(done chan struct{}) {
+		defer close(done)
+		s.loop(ctx)
+	}(s.done)
 }
 
 // Stop halts the supervisor.
 func (s *Supervisor) Stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.running {
-		return
+	if s.done != nil {
+		s.cancel()
+		<-s.done
+		s.done = nil
 	}
-	s.cancel()
-	s.running = false
 }
 
-func (s *Supervisor) loop() {
-	ticker := time.NewTicker(s.interval)
+func (s *Supervisor) loop(ctx context.Context) {
+	ticker := time.NewTicker(max(time.Millisecond, s.interval))
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := s.checkStuckTasks(); err != nil {
+			if err := s.checkStuckTasks(ctx); err != nil {
 				log.Printf("Supervisor error checking stuck tasks: %v", err)
 			}
 		}
 	}
 }
 
-func (s *Supervisor) checkStuckTasks() error {
-	workflows, err := s.store.ListWorkflows()
+func (s *Supervisor) checkStuckTasks(ctx context.Context) error {
+	workflows, err := s.store.ListOverdueWorkflows(ctx, time.Now().Add(-5*time.Second))
 	if err != nil {
-		return fmt.Errorf("failed to list workflows: %w", err)
+		return fmt.Errorf("find workflows with overdue tasks: %w", err)
 	}
-
-	for _, wfRecord := range workflows {
-		if wfRecord.Status != string(core.WorkflowRunning) {
-			continue
-		}
-
-		tasks, err := s.store.GetWorkflowTasks(wfRecord.ID)
-		if err != nil {
-			log.Printf("Failed to get tasks for workflow %s: %v", wfRecord.ID, err)
-			continue
-		}
-
-		for _, taskRecord := range tasks {
-			if taskRecord.Status != string(core.TaskRunning) {
-				continue
-			}
-
-			if taskRecord.Timeout > 0 && taskRecord.StartedAt != nil {
-				if time.Since(*taskRecord.StartedAt) > taskRecord.Timeout+(5*time.Second) { // 5s grace period
-					log.Printf("Task %s in workflow %s is stuck (timed out), cancelling workflow", taskRecord.ID, wfRecord.ID)
-
-					// Cancel the workflow context rather than writing FAILED directly
-					// to the store. The executor goroutine will detect the cancellation
-					// via ctx.Done() and fail the task through the normal error path,
-					// which guarantees a single writer for terminal-status transitions.
-					s.executor.CancelWorkflow(wfRecord.ID)
-					break // one stuck task is enough to cancel the entire workflow
-				}
-			}
+	for _, workflow := range workflows {
+		if workflow.RunID == "" {
+			s.executor.CancelWorkflow(workflow.WorkflowID)
+		} else {
+			_ = s.executor.CancelRun(workflow.WorkflowID, workflow.RunID)
 		}
 	}
-
 	return nil
 }
 
@@ -118,8 +95,8 @@ func PanicRecoveryMiddleware(next TaskHandler) TaskHandler {
 	return func(ctx context.Context, execCtx *ExecutionContext, task *core.Task) (output map[string]any, err error) {
 		defer func() {
 			if r := recover(); r != nil {
-				stack := debug.Stack()
-				err = fmt.Errorf("task panicked: %v\nstack trace:\n%s", r, string(stack))
+				slog.Error("task handler panicked", "panic", r, "stack", string(debug.Stack()))
+				err = fmt.Errorf("task panicked: %v", r)
 			}
 		}()
 

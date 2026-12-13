@@ -22,10 +22,14 @@ func mapGenerateRequest(req providers.GenerateRequest) geminiGenerateRequest {
 				role = "model"
 			}
 
-			contents = append(contents, geminiContent{
-				Role:  role,
-				Parts: []geminiPart{{Text: m.Content}},
-			})
+			parts := make([]geminiPart, 0, len(m.Images)+1)
+			if m.Content != "" || len(m.Images) == 0 {
+				parts = append(parts, geminiPart{Text: m.Content})
+			}
+			for _, image := range m.Images {
+				parts = append(parts, geminiPart{InlineData: &geminiInlineData{MIMEType: image.MIMEType, Data: image.Base64}})
+			}
+			contents = append(contents, geminiContent{Role: role, Parts: parts})
 		}
 	}
 

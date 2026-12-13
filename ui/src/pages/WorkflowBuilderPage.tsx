@@ -26,6 +26,7 @@ import api from '@/api/client';
 import { cn } from '@/lib/utils';
 import { useWsContext } from '@/context/WsContext';
 import type { WsEvent } from '@/hooks/useWebSocket';
+import type { Artifact, Workflow } from '@/types';
 
 const nodeTypes = {
   task: TaskNode,
@@ -47,10 +48,87 @@ interface ExecutionPlan {
   edges: Array<{ id: string; source: string; target: string }>;
 }
 
+function canConnect(source: string, target: string, edges: Edge[]) {
+  if (source === target || edges.some((edge) => edge.source === source && edge.target === target)) return false;
+  const visited = new Set<string>();
+  const pending = [target];
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (id === source) return false;
+    if (visited.has(id)) continue;
+    visited.add(id);
+    for (const edge of edges) {
+      if (edge.source === id) pending.push(edge.target);
+    }
+  }
+  return true;
+}
+
+function executionOptions(data: Node['data']) {
+  if (typeof data.optionsText !== 'string') return data.options;
+  if (!data.optionsText.trim()) return undefined;
+  try {
+    const value: unknown = JSON.parse(data.optionsText);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
+    return value;
+  } catch {
+    throw new Error(`Execution options for ${String(data.label)} must be a JSON object.`);
+  }
+}
+
+function workflowPayload(
+  id: string | undefined, name: string, description: string,
+  settings: { timeoutMs: number; failurePolicy?: string }, nodes: Node[], edges: Edge[],
+) {
+  const dependencies = new Map<string, string[]>();
+  for (const { source, target } of edges) {
+    const parents = dependencies.get(target) ?? [];
+    parents.push(source);
+    dependencies.set(target, parents);
+  }
+  return {
+    id,
+    name: name.trim(),
+    description,
+    ...settings,
+    tasks: nodes.map(({ id, data }) => ({
+      id,
+      name: data.label as string,
+      description: (data.description as string) ?? '',
+      input: (data.config as Record<string, unknown>) ?? {},
+      dependencies: dependencies.get(id) ?? [],
+      provider: (data.provider as string) ?? '',
+      model: (data.model as string) ?? '',
+      systemPrompt: (data.systemPrompt as string) ?? '',
+      requiresApproval: Boolean(data.requiresApproval),
+      outputSchema: data.outputSchema,
+      options: executionOptions(data),
+      failurePolicy: data.failurePolicy,
+      maxRetries: (data.maxRetries as number) ?? 0,
+      timeoutMs: (data.timeoutMs as number) ?? 0,
+    })),
+  };
+}
+
+function newTaskData() {
+  return {
+    label: 'New Task',
+    status: 'PENDING',
+    config: {},
+    provider: '',
+    model: '',
+    systemPrompt: '',
+    maxRetries: 3,
+    timeoutMs: 30000,
+    requiresApproval: false,
+  };
+}
+
 export default function WorkflowBuilderPage() {
+  const { id } = useParams();
   return (
     <ReactFlowProvider>
-      <WorkflowBuilderPageInner />
+      <WorkflowBuilderPageInner key={id ?? "new"} />
     </ReactFlowProvider>
   );
 }
@@ -71,10 +149,15 @@ function WorkflowBuilderPageInner() {
   const [activeTab, setActiveTab] = useState<'config' | 'prompt' | 'result' | 'advanced'>('config');
   const [saveError, setSaveError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [savedWorkflowId, setSavedWorkflowId] = useState<string | null>(id !== 'new' ? id ?? null : null);
+  const savedWorkflowId = id ?? null;
+  const savedDefinition = useRef<string | null>(null);
+  const workflowRequest = useRef<AbortController | null>(null);
+  const planRequest = useRef<AbortController | null>(null);
+  const resultRequest = useRef<AbortController | null>(null);
   const [executionPlan, setExecutionPlan] = useState<ExecutionPlan | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
-  const [selectedTaskResult, setSelectedTaskResult] = useState<Record<string, unknown> | null>(null);
+  const [selectedTaskResult, setSelectedTaskResult] = useState<unknown>(null);
+  const [workflowSettings, setWorkflowSettings] = useState({ timeoutMs: 0, failurePolicy: undefined as string | undefined });
 
   // Live execution log
   interface ExecLog { type: string; taskId?: string; msg: string; time: string }
@@ -83,86 +166,20 @@ function WorkflowBuilderPageInner() {
   const logsEndRef = useRef<HTMLDivElement>(null);
 
   const loadExecutionPlan = useCallback(async (wfId: string) => {
+    planRequest.current?.abort();
+    const request = new AbortController();
+    planRequest.current = request;
     setPlanError(null);
     try {
-      const response = await api.get(`/workflows/${wfId}/plan`);
-      setExecutionPlan(response.data as ExecutionPlan);
+      const { data } = await api.get<ExecutionPlan>(`/workflows/${encodeURIComponent(wfId)}/plan`, { signal: request.signal });
+      if (!request.signal.aborted) setExecutionPlan(data);
     } catch (error: unknown) {
+      if (request.signal.aborted) return;
       const msg = error instanceof Error ? error.message : 'Failed to load execution plan';
       setPlanError(msg);
       setExecutionPlan(null);
     }
   }, []);
-
-  const loadWorkflow = useCallback(async (wfId: string) => {
-    setLoadError(null);
-    try {
-      const response = await api.get(`/workflows/${wfId}`);
-      const wf = response.data;
-      setWorkflowName(wf.name);
-      setWorkflowDesc(wf.description);
-
-      const taskMap = wf.tasks || {};
-      const taskArray = Object.values(taskMap) as Array<Record<string, unknown>>;
-
-      // Simple auto-layout: horizontal flow
-      const newNodes: Node[] = taskArray.map((task, index) => ({
-        id: task.id as string,
-        type: 'task',
-        position: { x: (index % 4) * 300 + 50, y: Math.floor(index / 4) * 200 + 50 },
-        data: {
-          label: task.name,
-          description: task.description,
-          status: task.status || 'PENDING',
-          config: (task.input as Record<string, unknown>) || {},
-          provider: task.provider || '',
-          model: task.model || '',
-          systemPrompt: ((task.input as Record<string, unknown>)?.system_prompt as string) || '',
-          maxRetries: Number(
-            (task.retryPolicy as Record<string, unknown> | undefined)?.maxRetries ??
-            (task.retryPolicy as Record<string, unknown> | undefined)?.MaxRetries ??
-            0
-          ),
-          timeoutMs: task.timeout ? Math.max(1000, Math.round(Number(task.timeout) / 1_000_000)) : 30000,
-          requiresApproval: Boolean(task.requiresApproval),
-          onDelete: deleteTask,
-          onAddChild: (parentId: string) => addChildNode(parentId),
-        },
-      }));
-
-      const newEdges: Edge[] = [];
-      taskArray.forEach((task) => {
-        const deps = (task.dependencies as string[]) || [];
-        deps.forEach((depId) => {
-          newEdges.push({
-            id: `e-${depId}-${task.id}`,
-            source: depId,
-            target: task.id as string,
-            type: 'smoothstep',
-            animated: true,
-            markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--color-primary)' },
-            style: { stroke: 'var(--color-primary)', strokeWidth: 2 },
-          });
-        });
-      });
-
-      setNodes(newNodes);
-      setEdges(newEdges);
-      void loadExecutionPlan(wfId);
-    } catch (error: unknown) {
-      const msg =
-        error instanceof Error ? error.message : 'Failed to load workflow';
-      setLoadError(msg);
-      console.error('Failed to load workflow:', error);
-    }
-  }, [loadExecutionPlan, setEdges, setNodes]);
-
-  useEffect(() => {
-    fetchProviders();
-    if (id && id !== 'new') {
-      queueMicrotask(() => void loadWorkflow(id));
-    }
-  }, [id, fetchProviders, loadWorkflow]);
 
   // Subscribe to WS events for this workflow
   useEffect(() => {
@@ -176,11 +193,23 @@ function WorkflowBuilderPageInner() {
       let msg = '';
 
       switch (e.type) {
-        case 'WORKFLOW_STARTED':   msg = 'Workflow execution started'; break;
-        case 'WORKFLOW_COMPLETED': msg = '✓ Workflow completed successfully'; break;
-        case 'WORKFLOW_FAILED':    msg = `✗ Workflow failed: ${(e.payload?.error as string) ?? 'unknown error'}`; break;
+        case 'WORKFLOW_STARTED':
+          resultRequest.current?.abort();
+          setSelectedTaskResult(null);
+          msg = 'Workflow execution started';
+          break;
+        case 'WORKFLOW_COMPLETED':
+          void loadExecutionPlan(currentWfId);
+          msg = '✓ Workflow completed successfully';
+          break;
+        case 'WORKFLOW_FAILED':
+          void loadExecutionPlan(currentWfId);
+          msg = `✗ Workflow failed: ${(e.payload?.error as string) ?? 'unknown error'}`;
+          break;
         case 'TASK_STARTED':       msg = `Task started: ${e.taskId}`; break;
         case 'TASK_COMPLETED':     msg = `✓ Task completed: ${e.taskId}`; break;
+        case 'TASK_SKIPPED':       msg = `Task skipped: ${e.taskId}`; break;
+        case 'TASK_CANCELED':      msg = `Task canceled: ${e.taskId}`; break;
         case 'TASK_FAILED': {
           const errMsg = (e.payload?.error as string) ?? 'unknown error';
           msg = `✗ Task failed: ${e.taskId} — ${errMsg}`;
@@ -190,13 +219,15 @@ function WorkflowBuilderPageInner() {
         default: msg = `${e.type} — task: ${e.taskId ?? 'n/a'}`;
       }
 
-      setExecLogs((prev) => [...prev, { type: e.type, taskId: e.taskId, msg, time }]);
+      setExecLogs((prev) => [...prev.slice(-199), { type: e.type, taskId: e.taskId, msg, time }]);
 
       if (e.taskId) {
         const statusMap: Record<string, string> = {
           TASK_STARTED: 'RUNNING',
           TASK_COMPLETED: 'COMPLETED',
           TASK_FAILED: 'FAILED',
+          TASK_SKIPPED: 'SKIPPED',
+          TASK_CANCELED: 'CANCELED',
           TASK_WAITING_FOR_APPROVAL: 'WAITING_FOR_APPROVAL',
         };
         const newStatus = statusMap[e.type];
@@ -230,19 +261,20 @@ function WorkflowBuilderPageInner() {
         }
       }
 
-      setTimeout(() => logsEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 50);
     });
 
     return unsubscribe;
-  }, [savedWorkflowId, addListener, setNodes]);
+  }, [savedWorkflowId, addListener, setNodes, loadExecutionPlan]);
+
+  useEffect(() => {
+    logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [execLogs]);
 
   const deleteTask = useCallback((id: string) => {
     setNodes((nds) => nds.filter((node) => node.id !== id));
     setEdges((eds) => eds.filter((edge) => edge.source !== id && edge.target !== id));
-    if (selectedNode?.id === id) {
-      setSelectedNode(null);
-    }
-  }, [setNodes, setEdges, selectedNode]);
+    setSelectedNode((node) => node?.id === id ? null : node);
+  }, [setNodes, setEdges]);
 
   const onConnect = useCallback((params: Connection) => {
     setEdges((eds) =>
@@ -319,43 +351,7 @@ function WorkflowBuilderPageInner() {
     [getViewport, screenToFlowPosition, isFreeSpace]
   );
 
-  const makeNodeData = useCallback(
-    (overrides: Partial<Record<string, unknown>> = {}) => ({
-      label: 'New Task',
-      status: 'PENDING',
-      config: {},
-      provider: '',
-      model: '',
-      systemPrompt: '',
-      maxRetries: 3,
-      timeoutMs: 30000,
-      requiresApproval: false,
-      onDelete: deleteTask,
-      onAddChild: (parentId: string) => addChildNode(parentId),
-      ...overrides,
-    }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [deleteTask]
-  );
-
-  // Forward-declare so makeNodeData can reference it
-  // eslint-disable-next-line prefer-const
-  let addChildNode: (parentId: string) => void;
-
-  const addNode = () => {
-    setNodes((nds) => {
-      const pos = findSpawnPosition(nds);
-      const newNode: Node = {
-        id: `task-${Date.now()}`,
-        type: 'task',
-        position: pos,
-        data: makeNodeData(),
-      };
-      return nds.concat(newNode);
-    });
-  };
-
-  addChildNode = (parentId: string) => {
+  const addChildNode = useCallback(function addChild(parentId: string) {
     setNodes((nds) => {
       const parent = nds.find((n) => n.id === parentId);
       // Default: 180px below parent, same X
@@ -364,7 +360,7 @@ function WorkflowBuilderPageInner() {
 
       // Shift right until there's free space
       let cx = baseX;
-      let cy = baseY;
+      const cy = baseY;
       const STEP = 290;
       for (let attempt = 0; attempt < 8; attempt++) {
         if (isFreeSpace(cx, cy, nds)) break;
@@ -376,7 +372,7 @@ function WorkflowBuilderPageInner() {
         id: childId,
         type: 'task',
         position: { x: cx, y: cy },
-        data: makeNodeData(),
+        data: { ...newTaskData(), onDelete: deleteTask, onAddChild: addChild },
       };
 
       // Create the edge
@@ -397,24 +393,121 @@ function WorkflowBuilderPageInner() {
 
       return nds.concat(newNode);
     });
+  }, [deleteTask, isFreeSpace, setEdges, setNodes]);
+
+  const addNode = () => {
+    setNodes((nds) => {
+      const pos = findSpawnPosition(nds);
+      const newNode: Node = {
+        id: `task-${Date.now()}`,
+        type: 'task',
+        position: pos,
+        data: { ...newTaskData(), onDelete: deleteTask, onAddChild: addChildNode },
+      };
+      return nds.concat(newNode);
+    });
   };
 
+  const loadWorkflow = useCallback(async (wfId: string) => {
+    workflowRequest.current?.abort();
+    const request = new AbortController();
+    workflowRequest.current = request;
+    setLoadError(null);
+    try {
+      const { data: wf } = await api.get<Workflow>(`/workflows/${encodeURIComponent(wfId)}`, { signal: request.signal });
+      if (request.signal.aborted) return;
+      const settings = { timeoutMs: (wf.timeout ?? 0) / 1_000_000, failurePolicy: wf.failurePolicy };
+      setWorkflowSettings(settings);
+      setWorkflowName(wf.name);
+      setWorkflowDesc(wf.description);
+
+      const taskMap = wf.tasks || {};
+      const taskArray = Object.values(taskMap);
+
+      // Simple auto-layout: horizontal flow
+      const newNodes: Node[] = taskArray.map((task, index) => ({
+        id: task.id as string,
+        type: 'task',
+        position: { x: (index % 4) * 300 + 50, y: Math.floor(index / 4) * 200 + 50 },
+        data: {
+          label: task.name,
+          description: task.description,
+          status: task.status || 'PENDING',
+          config: task.input ?? {},
+          provider: task.provider || '',
+          model: task.model || '',
+          systemPrompt: ((task.input as Record<string, unknown>)?.system_prompt as string) || '',
+          maxRetries: Number(
+            (task.retryPolicy as Record<string, unknown> | undefined)?.maxRetries ??
+            (task.retryPolicy as Record<string, unknown> | undefined)?.MaxRetries ??
+            0
+          ),
+          timeoutMs: (task.timeout ?? 0) / 1_000_000,
+          failurePolicy: task.failurePolicy,
+          outputSchema: task.outputSchema,
+          options: task.options,
+          requiresApproval: Boolean(task.requiresApproval),
+          onDelete: deleteTask,
+          onAddChild: addChildNode,
+        },
+      }));
+
+      const newEdges: Edge[] = [];
+      taskArray.forEach((task) => {
+        const deps = (task.dependencies as string[]) || [];
+        deps.forEach((depId) => {
+          newEdges.push({
+            id: `e-${depId}-${task.id}`,
+            source: depId,
+            target: task.id as string,
+            type: 'smoothstep',
+            animated: true,
+            markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--color-primary)' },
+            style: { stroke: 'var(--color-primary)', strokeWidth: 2 },
+          });
+        });
+      });
+
+      savedDefinition.current = JSON.stringify(workflowPayload(wf.id, wf.name, wf.description, settings, newNodes, newEdges));
+      setNodes(newNodes);
+      setEdges(newEdges);
+      void loadExecutionPlan(wfId);
+    } catch (error: unknown) {
+      if (request.signal.aborted) return;
+      const msg =
+        error instanceof Error ? error.message : 'Failed to load workflow';
+      setLoadError(msg);
+      console.error('Failed to load workflow:', error);
+    }
+  }, [addChildNode, deleteTask, loadExecutionPlan, setEdges, setNodes]);
+
+  useEffect(() => {
+    fetchProviders();
+    if (savedWorkflowId) void loadWorkflow(savedWorkflowId);
+    return () => {
+      workflowRequest.current?.abort();
+      planRequest.current?.abort();
+      resultRequest.current?.abort();
+    };
+  }, [savedWorkflowId, fetchProviders, loadWorkflow]);
+
   const onNodeClick = async (_: React.MouseEvent, node: Node) => {
+    resultRequest.current?.abort();
+    const request = new AbortController();
+    resultRequest.current = request;
     setSelectedNode(node);
     setActiveTab('config');
     setSelectedTaskResult(null);
 
-    // Fetch result if available
-    if (savedWorkflowId) {
-      try {
-        const artifactsRes = await api.get(`/artifacts?workflowId=${savedWorkflowId}`);
-        const artifact = (artifactsRes.data as any[]).find(a => a.taskId === node.id);
-        if (artifact) {
-          setSelectedTaskResult(artifact.data);
-        }
-      } catch (e) {
-        console.error('Failed to fetch task result', e);
-      }
+    if (!savedWorkflowId) return;
+    try {
+      const { data } = await api.get<Artifact[]>('/artifacts', {
+        params: { workflowId: savedWorkflowId, taskId: node.id },
+        signal: request.signal,
+      });
+      if (!request.signal.aborted) setSelectedTaskResult(data[0]?.data ?? null);
+    } catch (error) {
+      if (!request.signal.aborted) console.error('Failed to fetch task result', error);
     }
   };
 
@@ -433,30 +526,9 @@ function WorkflowBuilderPageInner() {
     });
   };
 
-  const buildPayload = (overrideId?: string) => {
-    const wfId = overrideId || savedWorkflowId || `wf-${Date.now()}`;
-    return {
-      id: wfId,
-      name: workflowName.trim() || 'Untitled Workflow',
-      description: workflowDesc,
-      tasks: nodes.map((node) => {
-        const deps = edges.filter((e) => e.target === node.id).map((e) => e.source);
-        return {
-          id: node.id,
-          name: (node.data.label as string) || 'Unnamed Task',
-          description: (node.data.description as string) || '',
-          input: (node.data.config as Record<string, unknown>) || {},
-          dependencies: deps,
-          provider: (node.data.provider as string) || '',
-          model: (node.data.model as string) || '',
-          systemPrompt: (node.data.systemPrompt as string) || '',
-          requiresApproval: Boolean(node.data.requiresApproval),
-          maxRetries: (node.data.maxRetries as number) ?? 3,
-          timeoutMs: (node.data.timeoutMs as number) ?? 30000,
-        };
-      }),
-    };
-  };
+  const buildPayload = () => workflowPayload(
+    savedWorkflowId ?? undefined, workflowName, workflowDesc, workflowSettings, nodes, edges
+  );
 
   const saveWorkflow = async () => {
     if (workflowName.trim() === '') {
@@ -466,16 +538,13 @@ function WorkflowBuilderPageInner() {
     setIsSaving(true);
     setSaveError(null);
     try {
-      const isNew = !savedWorkflowId || id === 'new';
       const payload = buildPayload();
-
-      if (isNew) {
-        await api.post('/workflows', payload);
-        setSavedWorkflowId(payload.id);
-        await loadExecutionPlan(payload.id);
-        navigate(`/workflows/${payload.id}`, { replace: true });
+      if (!savedWorkflowId) {
+        const { data } = await api.post<Workflow>('/workflows', payload);
+        navigate(`/workflows/${encodeURIComponent(data.id)}`, { replace: true });
       } else {
-        await api.put(`/workflows/${savedWorkflowId}`, payload);
+        await api.put(`/workflows/${encodeURIComponent(savedWorkflowId)}`, payload);
+        savedDefinition.current = JSON.stringify(payload);
         await loadExecutionPlan(savedWorkflowId);
       }
     } catch (error: unknown) {
@@ -500,14 +569,13 @@ function WorkflowBuilderPageInner() {
       setSaveError('Save the workflow first before executing.');
       return;
     }
-    // Validate tasks have provider+model set
-    const unconfigured = nodes.filter(
-      (n) => !(n.data.provider as string) || !(n.data.model as string)
-    );
-    if (unconfigured.length > 0) {
-      setSaveError(
-        `${unconfigured.length} task(s) have no provider/model configured. Click each node and set Provider and Model in the Config tab.`
-      );
+    try {
+      if (savedDefinition.current !== JSON.stringify(buildPayload())) {
+        setSaveError('Save your changes before executing.');
+        return;
+      }
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : 'Invalid execution options.');
       return;
     }
     setIsExecuting(true);
@@ -518,7 +586,7 @@ function WorkflowBuilderPageInner() {
     const ok = await executeWorkflow(savedWorkflowId);
     await loadExecutionPlan(savedWorkflowId);
     if (!ok) {
-      setSaveError('Failed to start execution. Check that at least one LLM provider API key is set on the server.');
+      setSaveError('The server could not start this workflow.');
     }
     setIsExecuting(false);
   };
@@ -556,7 +624,7 @@ function WorkflowBuilderPageInner() {
           )}
           <button
             onClick={saveWorkflow}
-            disabled={isSaving}
+            disabled={isSaving || isExecuting}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border text-xs font-medium hover:bg-secondary transition-colors disabled:opacity-50"
           >
             {isSaving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
@@ -595,6 +663,7 @@ function WorkflowBuilderPageInner() {
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
+            isValidConnection={(connection) => canConnect(connection.source, connection.target, edges)}
             onNodeClick={onNodeClick}
             onPaneClick={() => setSelectedNode(null)}
             nodeTypes={nodeTypes as never}
@@ -841,7 +910,7 @@ function WorkflowBuilderPageInner() {
                 <div className="space-y-4">
                   <div className="space-y-1.5">
                     <label className="text-xs font-semibold text-foreground">Task Output</label>
-                    {selectedTaskResult ? (
+                    {selectedTaskResult !== null ? (
                       <div className="bg-secondary/30 rounded-md p-3 font-mono text-xs border border-border overflow-auto max-h-[400px]">
                         <pre>{JSON.stringify(selectedTaskResult, null, 2)}</pre>
                       </div>
@@ -876,8 +945,8 @@ function WorkflowBuilderPageInner() {
                           type="number"
                           min={1000}
                           step={1000}
-                          value={(selectedNode.data.timeoutMs as number) ?? 30000}
-                          onChange={(e) => updateNodeData(selectedNode.id, { timeoutMs: parseInt(e.target.value, 10) || 30000 })}
+                          value={(selectedNode.data.timeoutMs as number) ?? 0}
+                          onChange={(e) => updateNodeData(selectedNode.id, { timeoutMs: Number(e.target.value) })}
                           className="w-full bg-background border border-border rounded-md px-2.5 py-1 text-xs"
                         />
                       </div>
@@ -895,6 +964,20 @@ function WorkflowBuilderPageInner() {
                       onChange={(e) => updateNodeData(selectedNode.id, { requiresApproval: e.target.checked })}
                       className="h-4 w-4 accent-primary"
                     />
+                  </label>
+
+                  <label className="block space-y-1.5">
+                    <span className="text-xs font-semibold">Execution options (JSON)</span>
+                    <textarea
+                      className="w-full rounded border border-border bg-background px-2.5 py-2 font-mono text-xs"
+                      rows={6}
+                      spellCheck={false}
+                      placeholder='{"join":"any"}'
+                      value={(selectedNode.data.optionsText as string | undefined) ??
+                        (selectedNode.data.options ? JSON.stringify(selectedNode.data.options, null, 2) : '')}
+                      onChange={(event) => updateNodeData(selectedNode.id, { optionsText: event.target.value })}
+                    />
+                    <span className="block text-[10px] text-muted-foreground">Set branch conditions, iteration, context limits, or inline images.</span>
                   </label>
 
                   <div className="pt-8">

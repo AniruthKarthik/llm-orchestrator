@@ -1,0 +1,2 @@
+ALTER TABLE tasks ADD COLUMN execution_options JSONB;
+ALTER TABLE tasks ADD COLUMN skip_reason TEXT NOT NULL DEFAULT '';

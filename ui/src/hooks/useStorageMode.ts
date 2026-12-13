@@ -9,10 +9,7 @@ export function useStorageMode(): StorageMode {
   const [mode, setMode] = useState<StorageMode>(cachedMode);
 
   useEffect(() => {
-    if (cachedMode !== null) {
-      setMode(cachedMode);
-      return;
-    }
+    if (mode !== null) return;
     api.get('/health').then((res) => {
       const m: StorageMode = res.data?.storageMode === 'postgres' ? 'postgres' : 'memory';
       cachedMode = m;
@@ -20,7 +17,7 @@ export function useStorageMode(): StorageMode {
     }).catch(() => {
       setMode('memory'); // assume worst case
     });
-  }, []);
+  }, [mode]);
 
   return mode;
 }

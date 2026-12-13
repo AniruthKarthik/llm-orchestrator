@@ -10,10 +10,9 @@ const api = axios.create({
   },
 });
 
-// Attach API key if configured at build-time (optional — for self-hosted deployments).
-const apiKey = import.meta.env.VITE_API_KEY;
-if (apiKey) {
-  api.defaults.headers.common['X-API-Key'] = apiKey;
+export function setCSRFToken(token: string) {
+  if (token) api.defaults.headers.common['X-CSRF-Token'] = token;
+  else delete api.defaults.headers.common['X-CSRF-Token'];
 }
 
 // Response interceptor: normalise error messages so every catch block
@@ -21,6 +20,9 @@ if (apiKey) {
 api.interceptors.response.use(
   (res) => res,
   (error: AxiosError) => {
+    if (error.response?.status === 401 && error.config?.url !== '/session') {
+      window.dispatchEvent(new Event('orchestrator:session-expired'));
+    }
     const data = error.response?.data as Record<string, unknown> | undefined;
     // Backend always returns { "error": "..." } — extract that first.
     const serverMsg = typeof data?.error === 'string' ? data.error : null;

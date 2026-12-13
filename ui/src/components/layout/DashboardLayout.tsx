@@ -23,7 +23,7 @@ import { useStorageMode } from '@/hooks/useStorageMode';
 import { useTheme } from '@/hooks/useTheme';
 import { InMemoryBanner } from '@/components/ui/InMemoryBanner';
 import { toast } from '@/store/useToastStore';
-import api from '@/api/client';
+import { useWorkflowStore } from '@/store/useWorkflowStore';
 
 interface SidebarItemProps {
   icon: React.ReactNode;
@@ -47,35 +47,23 @@ const SidebarItem = ({ icon, label, to, active }: SidebarItemProps) => (
   </Link>
 );
 
-interface ModelTokenStats {
-  model: string;
-  promptTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-}
-
-interface TokenUsage {
-  totalPromptTokens: number;
-  totalCompletionTokens: number;
-  totalTokens: number;
-  byModel: ModelTokenStats[];
-}
-
 function useTokenUsage() {
-  const [usage, setUsage] = useState<TokenUsage | null>(null);
+  const usage = useWorkflowStore((state) => state.metrics?.tokenUsage);
+  const fetchMetrics = useWorkflowStore((state) => state.fetchMetrics);
 
   useEffect(() => {
-    const fetch = async () => {
-      try {
-        const res = await api.get('/metrics');
-        const data = res.data as { tokenUsage?: TokenUsage };
-        if (data.tokenUsage) setUsage(data.tokenUsage);
-      } catch { /* silent */ }
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      await fetchMetrics(controller.signal);
+      if (!controller.signal.aborted) timer = setTimeout(refresh, 10_000);
+    }
+    void refresh();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
     };
-    fetch();
-    const id = setInterval(fetch, 10_000);
-    return () => clearInterval(id);
-  }, []);
+  }, [fetchMetrics]);
 
   return usage;
 }
@@ -176,14 +164,16 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
         case 'WORKFLOW_COMPLETED':
           toast.success(`Workflow completed successfully`);
           break;
-        case 'WORKFLOW_FAILED':
-          const err = (e.payload as any)?.error || 'Unknown error';
-          toast.error(`Workflow failed: ${err}`);
+        case 'WORKFLOW_FAILED': {
+          const error = e.payload?.error;
+          toast.error(`Workflow failed: ${typeof error === 'string' ? error : 'Unknown error'}`);
           break;
-        case 'TASK_FAILED':
-          const terr = (e.payload as any)?.error || 'Unknown error';
-          toast.error(`Task ${e.taskId} failed: ${terr}`);
+        }
+        case 'TASK_FAILED': {
+          const error = e.payload?.error;
+          toast.error(`Task ${e.taskId} failed: ${typeof error === 'string' ? error : 'Unknown error'}`);
           break;
+        }
         case 'TASK_WAITING_FOR_APPROVAL':
           toast.warning(`Task ${e.taskId} requires manual approval`);
           break;

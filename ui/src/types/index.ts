@@ -6,11 +6,17 @@ export interface Workflow {
   createdAt: string;
   startedAt?: string;
   finishedAt?: string;
+  timeout?: number;
+  failurePolicy?: string;
   taskCount?: number;            // populated on list endpoint
   tasks?: Record<string, Task>;  // populated on GET /workflows/:id
 }
 
 export interface Task {
+  options?: Record<string, unknown>;
+  skipReason?: string;
+  iteration?: number;
+  itemAttempt?: number;
   id: string;
   workflowId: string;
   name: string;
@@ -21,6 +27,8 @@ export interface Task {
   output?: Record<string, unknown>;
   dependencies: string[];
   timeout?: number;
+  failurePolicy?: string;
+  outputSchema?: Record<string, string>;
   retryPolicy?: {
     MaxRetries?: number;
     maxRetries?: number;
@@ -38,6 +46,7 @@ export interface Task {
 export interface Provider {
   name: string;
   models: string[];
+  catalogError?: string;
 }
 
 // Agent as returned by GET /agents (store.AgentRecord shape — camelCase)
@@ -76,6 +85,8 @@ export type TaskStatus =
   | 'RUNNING'
   | 'COMPLETED'
   | 'FAILED'
+  | 'CANCELED'
+  | 'SKIPPED'
   | 'WAITING_FOR_APPROVAL';
 
 export type WorkflowStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED';

@@ -4,6 +4,7 @@ export interface WsEvent {
   id?: string;
   type: string;
   workflowId: string;
+  runId?: string;
   taskId?: string;
   timestamp: string;
   payload?: Record<string, unknown>;

@@ -9,12 +9,12 @@ type groqGenerateRequest struct {
 
 type groqMessage struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content any    `json:"content"`
 }
 
 type groqGenerateResponse struct {
-	ID    string `json:"id"`
-	Model string `json:"model"`
+	ID      string `json:"id"`
+	Model   string `json:"model"`
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"`
