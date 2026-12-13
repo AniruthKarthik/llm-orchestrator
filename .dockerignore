@@ -1,0 +1,14 @@
+.git
+.agents
+.aws
+.codex
+**/node_modules
+ui/dist
+ui/dist-ssr
+ui/*.tsbuildinfo
+orch
+server
+coverage.out
+**/.env
+**/.env.*
+!**/.env.example

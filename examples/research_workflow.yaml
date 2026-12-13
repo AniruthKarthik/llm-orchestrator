@@ -1,0 +1,23 @@
+id: research-example
+name: Research summary
+description: Summarize a topic and turn the findings into an outline.
+tasks:
+  - id: research
+    name: Research
+    provider: groq
+    model: llama-3.1-8b-instant
+    input:
+      system_prompt: Return valid JSON with a string field named response.
+      prompt: Explain three practical benefits of using Go contexts in HTTP services.
+    output_schema:
+      response: string
+  - id: outline
+    name: Outline
+    provider: groq
+    model: llama-3.1-8b-instant
+    dependencies: [research]
+    input:
+      system_prompt: Return valid JSON with a string field named response.
+      prompt: "Turn these findings into a short outline: {{Research.response}}"
+    output_schema:
+      response: string

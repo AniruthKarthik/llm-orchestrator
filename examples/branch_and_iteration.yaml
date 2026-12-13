@@ -1,0 +1,51 @@
+id: branch-and-iteration
+name: Classify and summarize topics
+tasks:
+  - id: classify
+    name: Classify topics
+    provider: openai
+    model: gpt-4.1-mini
+    input:
+      system_prompt: 'Return valid JSON with a boolean "review" and an array of strings "topics".'
+      prompt: 'Set review to true and suggest two topics about using Go in background workers.'
+    output_schema:
+      review: bool
+  - id: review
+    name: Review classification
+    provider: openai
+    model: gpt-4.1-mini
+    dependencies: [classify]
+    options:
+      when:
+        source: {task_id: classify, path: [review]}
+        operator: equals
+        value: true
+    input:
+      prompt: 'Suggest one concern about the topics in {{classify.topics}}.'
+  - id: skip_review
+    name: Record automatic classification
+    provider: openai
+    model: gpt-4.1-mini
+    dependencies: [classify]
+    options:
+      when:
+        source: {task_id: classify, path: [review]}
+        operator: equals
+        value: false
+    input:
+      prompt: 'Give one sentence describing the automatically selected topics.'
+  - id: summaries
+    name: Summarize topics
+    provider: openai
+    model: gpt-4.1-mini
+    dependencies: [classify, review, skip_review]
+    options:
+      join: any
+      for_each:
+        source: {task_id: classify, path: [topics]}
+        limit: 5
+      context:
+        window_tokens: 8192
+        max_output_tokens: 1024
+    input:
+      prompt: 'Give a short practical explanation of topic {{index}}: {{item}}.'
