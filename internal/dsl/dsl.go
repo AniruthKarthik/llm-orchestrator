@@ -1,31 +1,43 @@
 package dsl
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/dag"
 	"gopkg.in/yaml.v3"
 )
 
 // WorkflowDefinition represents the declarative structure of a workflow.
 type WorkflowDefinition struct {
-	ID          string           `json:"id" yaml:"id"`
-	Name        string           `json:"name" yaml:"name"`
-	Description string           `json:"description" yaml:"description"`
-	Tasks       []TaskDefinition `json:"tasks" yaml:"tasks"`
+	ID            string             `json:"id" yaml:"id"`
+	Name          string             `json:"name" yaml:"name"`
+	Description   string             `json:"description" yaml:"description,omitempty"`
+	TimeoutMs     int64              `json:"timeout_ms" yaml:"timeout_ms,omitempty"`
+	FailurePolicy core.FailurePolicy `json:"failure_policy" yaml:"failure_policy,omitempty"`
+	Tasks         []TaskDefinition   `json:"tasks" yaml:"tasks"`
 }
 
 // TaskDefinition represents the declarative structure of a task.
 type TaskDefinition struct {
-	ID           string            `json:"id" yaml:"id"`
-	Name         string            `json:"name" yaml:"name"`
-	Description  string            `json:"description" yaml:"description"`
-	Input        map[string]any    `json:"input" yaml:"input"`
-	Dependencies []string          `json:"dependencies" yaml:"dependencies"`
-	AgentID          string            `json:"agent_id" yaml:"agent_id"`
-	OutputSchema     map[string]string `json:"output_schema" yaml:"output_schema"`
-	RequiresApproval bool              `json:"requires_approval" yaml:"requires_approval"`
+	Options          *core.ExecutionOptions `json:"options,omitempty" yaml:"options,omitempty"`
+	ID               string                 `json:"id" yaml:"id"`
+	Name             string                 `json:"name" yaml:"name"`
+	Description      string                 `json:"description" yaml:"description,omitempty"`
+	Input            map[string]any         `json:"input" yaml:"input,omitempty"`
+	Dependencies     []string               `json:"dependencies" yaml:"dependencies,omitempty"`
+	AgentID          string                 `json:"agent_id" yaml:"agent_id,omitempty"`
+	OutputSchema     map[string]string      `json:"output_schema" yaml:"output_schema,omitempty"`
+	Provider         string                 `json:"provider" yaml:"provider,omitempty"`
+	Model            string                 `json:"model" yaml:"model,omitempty"`
+	TimeoutMs        int64                  `json:"timeout_ms" yaml:"timeout_ms,omitempty"`
+	MaxRetries       int                    `json:"max_retries" yaml:"max_retries,omitempty"`
+	FailurePolicy    core.FailurePolicy     `json:"failure_policy" yaml:"failure_policy,omitempty"`
+	RequiresApproval bool                   `json:"requires_approval" yaml:"requires_approval,omitempty"`
 }
 
 // Parser defines the interface for parsing workflow definitions.
@@ -38,8 +50,13 @@ type JSONParser struct{}
 
 func (p *JSONParser) Parse(data []byte) (*WorkflowDefinition, error) {
 	var def WorkflowDefinition
-	if err := json.Unmarshal(data, &def); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&def); err != nil {
 		return nil, err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return nil, fmt.Errorf("expected a single workflow document")
 	}
 	return &def, nil
 }
@@ -49,8 +66,13 @@ type YAMLParser struct{}
 
 func (p *YAMLParser) Parse(data []byte) (*WorkflowDefinition, error) {
 	var def WorkflowDefinition
-	if err := yaml.Unmarshal(data, &def); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&def); err != nil {
 		return nil, err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return nil, fmt.Errorf("expected a single workflow document")
 	}
 	return &def, nil
 }
@@ -59,81 +81,47 @@ func (p *YAMLParser) Parse(data []byte) (*WorkflowDefinition, error) {
 type Compiler struct{}
 
 func (c *Compiler) Validate(def *WorkflowDefinition) error {
-	// 1. Check for cycles
-	adj := make(map[string][]string)
-	for _, td := range def.Tasks {
-		adj[td.ID] = td.Dependencies
-	}
-
-	visited := make(map[string]bool)
-	recStack := make(map[string]bool)
-
-	var hasCycle func(string) bool
-	hasCycle = func(node string) bool {
-		visited[node] = true
-		recStack[node] = true
-
-		for _, neighbor := range adj[node] {
-			if !visited[neighbor] {
-				if hasCycle(neighbor) {
-					return true
-				}
-			} else if recStack[neighbor] {
-				return true
-			}
-		}
-
-		recStack[node] = false
-		return false
-	}
-
-	for _, td := range def.Tasks {
-		if !visited[td.ID] {
-			if hasCycle(td.ID) {
-				return fmt.Errorf("workflow contains a cycle involving task %s", td.ID)
-			}
-		}
-	}
-
-	// 2. Check for missing dependencies
-	taskIDs := make(map[string]bool)
-	for _, td := range def.Tasks {
-		taskIDs[td.ID] = true
-	}
-
-	for _, td := range def.Tasks {
-		for _, dep := range td.Dependencies {
-			if !taskIDs[dep] {
-				return fmt.Errorf("task %s has unknown dependency: %s", td.ID, dep)
-			}
-		}
-	}
-
-	return nil
+	_, err := c.Compile(def)
+	return err
 }
 
 func (c *Compiler) Compile(def *WorkflowDefinition) (*core.Workflow, error) {
-	if err := c.Validate(def); err != nil {
-		return nil, fmt.Errorf("validation failed: %w", err)
+	if def == nil || len(def.Tasks) == 0 || len(def.Tasks) > dag.MaxTasks {
+		return nil, fmt.Errorf("workflow must define between 1 and %d tasks", dag.MaxTasks)
 	}
-
+	if def.TimeoutMs < 0 || def.TimeoutMs > dag.MaxTimeout.Milliseconds() {
+		return nil, fmt.Errorf("workflow exceeds timeout limits")
+	}
 	workflow := core.NewWorkflow(def.ID, def.Name, def.Description)
+	if def.FailurePolicy != "" {
+		workflow.WithFailurePolicy(def.FailurePolicy)
+	}
+	workflow.Timeout = time.Duration(def.TimeoutMs) * time.Millisecond
 
 	for _, td := range def.Tasks {
+		if td.TimeoutMs < 0 || td.TimeoutMs > dag.MaxTimeout.Milliseconds() || td.MaxRetries < 0 || td.MaxRetries > dag.MaxRetries {
+			return nil, fmt.Errorf("task %s exceeds retry or timeout limits", td.ID)
+		}
+		if (td.Provider == "") != (td.Model == "") {
+			return nil, fmt.Errorf("task %s must configure both provider and model", td.ID)
+		}
+		if td.AgentID != "" && td.Provider != "" {
+			return nil, fmt.Errorf("task %s must choose either an explicit agent or provider and model", td.ID)
+		}
 		task := core.NewTask(td.ID, workflow.ID, td.Name, td.Description, td.Input, td.Dependencies)
-		if td.AgentID != "" {
-			task.WithAgentID(td.AgentID)
-		}
-		if len(td.OutputSchema) > 0 {
-			task.WithOutputSchema(td.OutputSchema)
-		}
-		if td.RequiresApproval {
-			task.WithApproval(true)
+		task.Provider, task.Model = td.Provider, td.Model
+		task.Options = td.Options.Clone()
+		task.Timeout = time.Duration(td.TimeoutMs) * time.Millisecond
+		task.WithAgentID(td.AgentID).WithOutputSchema(td.OutputSchema).WithApproval(td.RequiresApproval).WithFailurePolicy(td.FailurePolicy)
+		if td.MaxRetries > 0 {
+			task.WithRetryPolicy(core.RetryPolicy{MaxRetries: td.MaxRetries, Strategy: core.RetryStrategyImmediate})
 		}
 		if err := workflow.AddTask(task); err != nil {
-			return nil, fmt.Errorf("failed to add task %s: %w", td.ID, err)
+			return nil, fmt.Errorf("task %s: %w", td.ID, err)
 		}
 	}
-
+	if err := dag.ValidateDefinition(workflow); err != nil {
+		return nil, err
+	}
 	return workflow, nil
 }

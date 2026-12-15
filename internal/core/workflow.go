@@ -16,6 +16,7 @@ const (
 )
 
 type Workflow struct {
+	RunID       string
 	ID          string
 	Name        string
 	Description string
@@ -198,4 +199,34 @@ func (w *Workflow) GetTasks() map[string]*Task {
 	}
 
 	return tasks
+}
+
+// ResetForRun initializes a fresh run or retains completed tasks for explicit resume.
+func (w *Workflow) ResetForRun(resume bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.Status, w.StartedAt, w.FinishedAt = WorkflowPending, nil, nil
+	w.RunID = ""
+	for _, task := range w.Tasks {
+		task.mu.Lock()
+		task.RunID = ""
+		if !resume || task.Status != TaskCompleted {
+			task.Status, task.StartedAt, task.FinishedAt = TaskPending, nil, nil
+			task.Output, task.Error, task.Attempt, task.SkipReason = nil, "", 0, ""
+		}
+		// Older executions persisted injected dependency outputs in the definition.
+		delete(task.Input, "dep_outputs")
+		task.mu.Unlock()
+	}
+}
+
+// SnapshotMetadata copies workflow state without pulling in task outputs.
+func (w *Workflow) SnapshotMetadata() *Workflow {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return &Workflow{
+		ID: w.ID, RunID: w.RunID, Name: w.Name, Description: w.Description, Status: w.Status,
+		CreatedAt: w.CreatedAt, StartedAt: cloneTime(w.StartedAt), FinishedAt: cloneTime(w.FinishedAt),
+		Timeout: w.Timeout, FailurePolicy: w.FailurePolicy,
+	}
 }

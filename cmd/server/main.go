@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,17 +20,24 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
-	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
-	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/anthropic"
-	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/gemini"
-	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/groq"
-	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/openai"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/secrets"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
 func main() {
-	// -- Structured logging (JSON in production, text in dev) --
+	if err := run(); err != nil {
+		slog.Error("server stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg := config.Load()
+	triggerKeys, err := api.ParseWorkflowTriggerKeys(os.Getenv("WORKFLOW_TRIGGER_KEYS_JSON"), os.Getenv("API_KEY"))
+	if err != nil {
+		return err
+	}
+	// Configure structured logging after loading the environment.
 	logLevel := slog.LevelInfo
 	if os.Getenv("LOG_LEVEL") == "debug" {
 		logLevel = slog.LevelDebug
@@ -36,8 +47,6 @@ func main() {
 
 	slog.Info("llm-orchestrator starting")
 
-	// 1. Load Configuration
-	cfg := config.Load()
 	sm := secrets.NewEnvSecretManager()
 
 	// 2. Initialize Store
@@ -45,14 +54,24 @@ func main() {
 	storageMode := "memory"
 	if cfg.Database.URL != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-
 		pgStore, err := store.NewPostgresStore(ctx, cfg.Database.URL, cfg.Database.MigrationsPath)
+		cancel()
 		if err != nil {
-			slog.Warn("failed to connect to PostgreSQL, falling back to MemoryStore", "error", err)
+			if !cfg.Database.AllowMemoryFallback {
+				return fmt.Errorf("initialize configured PostgreSQL store: %w", err)
+			}
+			slog.Warn("PostgreSQL initialization failed, using explicitly enabled memory fallback", "error", err)
 			s = store.NewMemoryStore()
 		} else {
 			slog.Info("connected to PostgreSQL")
+			defer pgStore.Close()
+			ownerCtx, stopOwner := context.WithTimeout(context.Background(), 5*time.Second)
+			releaseOwner, ownerErr := pgStore.AcquireExecutionOwner(ownerCtx)
+			stopOwner()
+			if ownerErr != nil {
+				return fmt.Errorf("claim PostgreSQL execution ownership: %w", ownerErr)
+			}
+			defer releaseOwner()
 			s = pgStore
 			storageMode = "postgres"
 		}
@@ -61,8 +80,18 @@ func main() {
 		s = store.NewMemoryStore()
 	}
 
+	reconcileCtx, stopReconciliation := context.WithTimeout(context.Background(), 15*time.Second)
+	interrupted, err := s.InterruptRuns(reconcileCtx)
+	stopReconciliation()
+	if err != nil {
+		return fmt.Errorf("reconcile interrupted executions: %w", err)
+	}
+	if interrupted > 0 {
+		slog.Info("reconciled interrupted executions", "count", interrupted)
+	}
+
 	// 3. Register LLM Providers
-	registered := registerProviders(sm)
+	registered := config.RegisterProviders(sm)
 	if registered == 0 {
 		slog.Warn("no LLM providers registered — set GROQ_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, or GEMINI_API_KEY")
 	}
@@ -71,23 +100,23 @@ func main() {
 	eb := events.NewEventBus(1)
 	wr := executor.NewWorkerRegistry()
 	ar := agents.NewAgentRegistry()
-	art := core.NewArtifactRegistry()
+
 	mem := core.NewMemoryRegistry()
 	tr := core.NewToolRegistry()
 	tp := core.NewToolPolicy()
 
-	exec := executor.NewExecutor(wr, ar, art, mem, tr, tp, eb, s)
+	exec := executor.NewExecutor(wr, ar, mem, tr, tp, eb, s)
 	exec.UseTaskMiddleware(executor.PanicRecoveryMiddleware)
 	exec.UseTaskMiddleware(executor.OutputValidationMiddleware)
 
-	// 5. Start Supervisor (recovers interrupted workflows after restart)
+	// 5. Start the supervisor for active workflows
 	sup := executor.NewSupervisor(s, exec, 30*time.Second)
 	sup.Start()
 	defer sup.Stop()
 
 	// 6. Wire Audit Logger to EventBus
 	al := observer.NewAuditLogger(s)
-	for _, eventType := range []events.EventType{
+	eb.SubscribeBuffered([]events.EventType{
 		events.WorkflowStarted,
 		events.WorkflowCompleted,
 		events.WorkflowFailed,
@@ -96,20 +125,21 @@ func main() {
 		events.TaskRetried,
 		events.TaskCompleted,
 		events.TaskFailed,
+		events.TaskSkipped,
+		events.TaskCanceled,
 		events.TaskTokenUsage,
 		events.StageStarted,
 		events.StageCompleted,
 		events.StageFailed,
-	} {
-		eb.Subscribe(eventType, al.Handle)
-	}
+	}, al.Handle)
 
 	// 7. Build HTTP Server
 	srv := api.NewServer(exec, s, eb, storageMode)
+	srv.SetWorkflowTriggerKeys(triggerKeys)
 	handler := srv.Routes()
 
 	httpServer := &http.Server{
-		Addr:         cfg.Server.Port,
+		Addr:         net.JoinHostPort(cfg.Server.Host, strings.TrimPrefix(cfg.Server.Port, ":")),
 		Handler:      handler,
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 60 * time.Second, // longer for streaming responses
@@ -119,7 +149,7 @@ func main() {
 	// 8. Start HTTP server in background
 	serverErr := make(chan error, 1)
 	go func() {
-		slog.Info("HTTP server listening", "addr", cfg.Server.Port)
+		slog.Info("HTTP server listening", "addr", httpServer.Addr)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			serverErr <- err
 		}
@@ -128,11 +158,12 @@ func main() {
 	// 9. Graceful shutdown on SIGINT / SIGTERM
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(quit)
 
+	var serveErr error
 	select {
 	case err := <-serverErr:
-		slog.Error("server error", "error", err)
-		os.Exit(1)
+		serveErr = fmt.Errorf("serve HTTP: %w", err)
 	case sig := <-quit:
 		slog.Info("shutdown signal received", "signal", sig.String())
 	}
@@ -142,46 +173,13 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// 1. Stop HTTP server first (stops accepting new incoming requests)
-	if err := httpServer.Shutdown(ctx); err != nil {
-		slog.Error("http server shutdown error", "error", err)
+	srv.BeginShutdown()
+	sup.Stop()
+	httpErr := httpServer.Shutdown(ctx)
+	if httpErr != nil {
+		httpErr = errors.Join(httpErr, httpServer.Close())
 	}
-
-	// 2. Cancel running workflows and wait for goroutines to complete cleanup
-	if err := srv.Shutdown(ctx); err != nil {
-		slog.Warn("workflow executor shutdown timed out or completed with error", "error", err)
-	} else {
-		slog.Info("server stopped cleanly")
-	}
-}
-
-func registerProviders(sm secrets.SecretManager) int {
-	registered := 0
-
-	if key, err := sm.Get("GROQ_API_KEY"); err == nil {
-		providers.Register(groq.NewGroqProvider(key))
-		slog.Info("provider registered", "provider", "groq")
-		registered++
-	}
-
-	if key, err := sm.Get("OPENAI_API_KEY"); err == nil {
-		providers.Register(openai.NewOpenAIProvider(key))
-		slog.Info("provider registered", "provider", "openai")
-		registered++
-	}
-
-	if key, err := sm.Get("ANTHROPIC_API_KEY"); err == nil {
-		providers.Register(anthropic.NewAnthropicProvider(key))
-		slog.Info("provider registered", "provider", "anthropic")
-		registered++
-	}
-
-	if key, err := sm.Get("GEMINI_API_KEY"); err == nil {
-		providers.Register(gemini.NewGeminiProvider(key))
-		slog.Info("provider registered", "provider", "gemini")
-		registered++
-	}
-
-	slog.Info("providers registration complete", "count", registered)
-	return registered
+	executorErr := srv.Shutdown(ctx)
+	eventsErr := eb.Shutdown(ctx)
+	return errors.Join(serveErr, httpErr, executorErr, eventsErr)
 }

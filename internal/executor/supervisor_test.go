@@ -1,22 +1,23 @@
 package executor
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
-	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
 )
 
 func TestSupervisor_CheckStuckTasks(t *testing.T) {
 	s := store.NewMemoryStore()
 	ar := agents.NewAgentRegistry()
-	art := core.NewArtifactRegistry()
+
 	mem := core.NewMemoryRegistry()
 	tr := core.NewToolRegistry()
 	tp := core.NewToolPolicy()
-	e := NewExecutor(NewWorkerRegistry(), ar, art, mem, tr, tp, nil, s)
+	e := NewExecutor(NewWorkerRegistry(), ar, mem, tr, tp, nil, s)
 	supervisor := NewSupervisor(s, e, 100*time.Millisecond)
 
 	// 1. Setup a "stuck" workflow with a task past its timeout.
@@ -32,7 +33,7 @@ func TestSupervisor_CheckStuckTasks(t *testing.T) {
 	}
 	e.mu.Unlock()
 
-	err := s.SaveWorkflow(store.WorkflowRecord{
+	err := s.SaveWorkflow(t.Context(), store.WorkflowRecord{
 		ID:        workflowID,
 		Status:    string(core.WorkflowRunning),
 		StartedAt: &startedAt,
@@ -42,7 +43,7 @@ func TestSupervisor_CheckStuckTasks(t *testing.T) {
 		t.Fatalf("failed to save workflow: %v", err)
 	}
 
-	err = s.SaveTask(store.TaskRecord{
+	err = s.SaveTask(t.Context(), store.TaskRecord{
 		ID:         taskID,
 		WorkflowID: workflowID,
 		Status:     string(core.TaskRunning),
@@ -54,7 +55,7 @@ func TestSupervisor_CheckStuckTasks(t *testing.T) {
 	}
 
 	// 2. Run supervisor check.
-	err = supervisor.checkStuckTasks()
+	err = supervisor.checkStuckTasks(context.Background())
 	if err != nil {
 		t.Fatalf("checkStuckTasks failed: %v", err)
 	}

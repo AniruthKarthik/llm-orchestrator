@@ -1,7 +1,7 @@
 # =============================================================================
 # Stage 1: Build the Go backend binary
 # =============================================================================
-FROM golang:1.25-alpine AS go-builder
+FROM golang:1.25.9-alpine AS go-builder
 
 WORKDIR /app
 
@@ -14,7 +14,7 @@ RUN go mod download
 COPY . .
 
 # Statically-linked binary, no CGO
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+RUN CGO_ENABLED=0 GOOS=linux \
     go build -ldflags="-s -w -extldflags '-static'" \
     -o /app/server ./cmd/server
 
@@ -58,6 +58,7 @@ COPY --from=ui-builder /ui/dist /app/ui/dist
 RUN chown -R app:app /app
 USER app
 
+ENV SERVER_HOST=0.0.0.0
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

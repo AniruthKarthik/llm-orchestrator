@@ -19,7 +19,7 @@ func TestConcurrencyStress(t *testing.T) {
 	eb := events.NewEventBus(100)
 	wr := NewWorkerRegistry()
 	ar := agents.NewAgentRegistry()
-	art := core.NewArtifactRegistry()
+
 	mem := core.NewMemoryRegistry()
 	tr := core.NewToolRegistry()
 	tp := core.NewToolPolicy()
@@ -27,7 +27,7 @@ func TestConcurrencyStress(t *testing.T) {
 	// Register a simple worker
 	wr.Register("test-task", &dummyWorker{})
 
-	exec := NewExecutor(wr, ar, art, mem, tr, tp, eb, s)
+	exec := NewExecutor(wr, ar, mem, tr, tp, eb, s)
 	exec.WithConcurrencyLimit(50)
 
 	var wg sync.WaitGroup
@@ -38,10 +38,10 @@ func TestConcurrencyStress(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			
+
 			wfID := fmt.Sprintf("wf-%d", id)
 			workflow := core.NewWorkflow(wfID, "Stress Workflow", "Testing concurrency")
-			
+
 			// Add 5 tasks to each workflow
 			for j := 0; j < 5; j++ {
 				taskID := fmt.Sprintf("t-%d-%d", id, j)
@@ -75,4 +75,34 @@ func (w *dummyWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 	// Simulate some work
 	time.Sleep(10 * time.Millisecond)
 	return map[string]any{"status": "ok"}, nil
+}
+
+func TestWideStageCompletesWithBoundedWorkers(t *testing.T) {
+	db := store.NewMemoryStore()
+	bus := events.NewEventBus(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	defer bus.Shutdown(ctx)
+	workers := NewWorkerRegistry()
+	workers.Register("constant", constantWorkflowWorker{})
+	exec := NewExecutor(workers, agents.NewAgentRegistry(), core.NewMemoryRegistry(),
+		core.NewToolRegistry(), core.NewToolPolicy(), bus, db).WithConcurrencyLimit(4)
+	wf := core.NewWorkflow("wide", "Wide", "")
+	for i := range maxStageWorkers*2 + 3 {
+		id := fmt.Sprintf("task-%03d", i)
+		wf.AddTask(core.NewTask(id, wf.ID, "constant", "", nil, nil))
+	}
+	if err := exec.Execute(ctx, wf); err != nil {
+		t.Fatal(err)
+	}
+	run, err := db.GetRun(ctx, wf.RunID)
+	if err != nil || run.Status != store.RunCompleted || len(run.Artifacts) != maxStageWorkers*2+3 {
+		t.Fatalf("wide run status %q, artifact count %d, error %v", run.Status, len(run.Artifacts), err)
+	}
+}
+
+type constantWorkflowWorker struct{}
+
+func (constantWorkflowWorker) Execute(context.Context, *ExecutionContext, *core.Task) (map[string]any, error) {
+	return map[string]any{"output": "ok"}, nil
 }

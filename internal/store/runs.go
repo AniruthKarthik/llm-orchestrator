@@ -1,0 +1,268 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"time"
+
+	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
+)
+
+const (
+	RunQueued      = "QUEUED"
+	RunRunning     = "RUNNING"
+	RunCompleted   = "COMPLETED"
+	RunFailed      = "FAILED"
+	RunCanceled    = "CANCELED"
+	RunInterrupted = "INTERRUPTED"
+)
+
+type RunRecord struct {
+	ID         string     `json:"id"`
+	WorkflowID string     `json:"workflowId"`
+	ParentID   string     `json:"parentId,omitempty"`
+	Status     string     `json:"status"`
+	Error      string     `json:"error,omitempty"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	StartedAt  *time.Time `json:"startedAt,omitempty"`
+	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+	Definition Definition `json:"-"`
+	Projected  bool       `json:"-"`
+}
+
+type RunDetail struct {
+	RunRecord
+	Tasks     []TaskRecord     `json:"tasks"`
+	Attempts  []TaskRecord     `json:"attempts"`
+	Artifacts []ArtifactRecord `json:"artifacts"`
+	Approvals []ApprovalRecord `json:"approvals"`
+}
+
+type ApprovalRecord struct {
+	ID         string     `json:"id"`
+	RunID      string     `json:"runId"`
+	WorkflowID string     `json:"workflowId"`
+	TaskID     string     `json:"taskId"`
+	TaskName   string     `json:"taskName"`
+	Status     string     `json:"status"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	DecidedAt  *time.Time `json:"decidedAt,omitempty"`
+}
+
+const (
+	ApprovalPending  = "PENDING"
+	ApprovalApproved = "APPROVED"
+	ApprovalRejected = "REJECTED"
+	ApprovalExpired  = "EXPIRED"
+)
+
+type RunStore interface {
+	CreateRun(context.Context, RunRecord, []TaskRecord, []ArtifactRecord) error
+	GetRun(context.Context, string) (RunDetail, error)
+	GetRunSummary(context.Context, string) (RunRecord, error)
+	GetRunCheckpoint(context.Context, string) (CheckpointRecord, error)
+	ListRuns(context.Context, string, string, int) ([]RunRecord, error)
+	StartRun(context.Context, WorkflowRecord, []TaskRecord) error
+	FinishRun(context.Context, WorkflowRecord, string, string) error
+	InterruptRuns(context.Context) (int, error)
+	SaveAttempt(context.Context, TaskRecord) error
+	SaveApproval(context.Context, ApprovalRecord, TaskRecord) error
+	DecideRunApproval(context.Context, ApprovalRecord) error
+	ListRunEvents(context.Context, string, int) ([]EventRecord, error)
+	ReadTrace(ctx context.Context, runID, after string, limit int, usageOnly bool) ([]EventRecord, error)
+	ListLegacyArtifacts(context.Context, string) ([]ArtifactRecord, error)
+}
+
+func copyRun(run RunRecord) RunRecord {
+	run.StartedAt, run.FinishedAt = copyTime(run.StartedAt), copyTime(run.FinishedAt)
+	def := run.Definition
+	def.Workflow = copyWorkflow(def.Workflow)
+	def.RoutingAgentIDs = append([]string(nil), def.RoutingAgentIDs...)
+	def.Tasks = append([]TaskRecord{}, def.Tasks...)
+	for i, task := range def.Tasks {
+		def.Tasks[i] = deepCopyTask(task)
+	}
+	def.Agents = append([]AgentRecord{}, def.Agents...)
+	for i, agent := range def.Agents {
+		def.Agents[i] = AgentToRecord(RecordToAgent(agent))
+	}
+	run.Definition = def
+	return run
+}
+
+func normalizeRunLimit(limit int) int {
+	if limit <= 0 || limit > 200 {
+		return 100
+	}
+	return limit
+}
+
+const interruptionMessage = "server stopped before the execution finished"
+
+func terminalTaskStatus(status string) bool {
+	switch status {
+	case "COMPLETED", "FAILED", "CANCELED", "SKIPPED":
+		return true
+	default:
+		return false
+	}
+}
+
+func interruptionEvent(run RunRecord, now time.Time) EventRecord {
+	return EventRecord{ID: "interrupted-" + run.ID, RunID: run.ID, WorkflowID: run.WorkflowID,
+		Type: "WORKFLOW_INTERRUPTED", Severity: "warn", Message: interruptionMessage, Timestamp: now}
+}
+
+func validateNewRun(run RunRecord, tasks []TaskRecord, artifacts []ArtifactRecord) error {
+	if run.ID == "" || run.WorkflowID == "" || run.Status != RunQueued || run.Definition.Workflow.ID != run.WorkflowID {
+		return ErrConflict
+	}
+	if err := run.Definition.validate(); err != nil {
+		return err
+	}
+	if len(tasks) != len(run.Definition.Tasks) {
+		return ErrConflict
+	}
+	definitionIDs := make(map[string]bool, len(run.Definition.Tasks))
+	for _, task := range run.Definition.Tasks {
+		definitionIDs[task.ID] = true
+	}
+	ids := make(map[string]bool, len(tasks))
+	for _, task := range tasks {
+		if task.RunID != run.ID || task.WorkflowID != run.WorkflowID || !definitionIDs[task.ID] || ids[task.ID] {
+			return ErrConflict
+		}
+		if _, err := encodeJSONField(task); err != nil {
+			return err
+		}
+		ids[task.ID] = true
+	}
+	artifactIDs := make(map[string]bool, len(artifacts))
+	for _, artifact := range artifacts {
+		if artifact.RunID != run.ID || artifact.WorkflowID != run.WorkflowID || !ids[artifact.TaskID] ||
+			artifact.ID == "" || artifactIDs[artifact.ID] {
+			return ErrConflict
+		}
+		if _, err := encodeJSONField(artifact); err != nil {
+			return err
+		}
+		artifactIDs[artifact.ID] = true
+	}
+	return nil
+}
+
+func validateApprovalOwner(approval ApprovalRecord, task TaskRecord) error {
+	if approval.RunID != task.RunID || approval.WorkflowID != task.WorkflowID || approval.TaskID != task.ID {
+		return ErrConflict
+	}
+	return nil
+}
+
+func EventToRecord(event events.Event) EventRecord {
+	severity := "info"
+	switch event.Type {
+	case events.WorkflowFailed, events.TaskFailed, events.StageFailed:
+		severity = "error"
+	case events.TaskRetried, events.TaskWaitingForApproval:
+		severity = "warn"
+	}
+
+	message := string(event.Type)
+	if errMsg, ok := event.Payload["error"].(string); ok && errMsg != "" {
+		message = errMsg
+	}
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now()
+	}
+	id := event.ID
+	if id == "" {
+		id = event.Timestamp.Format("20060102150405.000000000") + "-" + string(event.Type) + "-" + event.WorkflowID + "-" + event.TaskID
+	}
+
+	return EventRecord{
+		RunID:      event.RunID,
+		ID:         id,
+		Type:       string(event.Type),
+		WorkflowID: event.WorkflowID,
+		TaskID:     event.TaskID,
+		Severity:   severity,
+		Message:    message,
+		Payload:    event.Payload,
+		Timestamp:  event.Timestamp,
+	}
+}
+
+func copyTime(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	value := *t
+	return &value
+}
+
+// RunTransition is shared by transactional history and live fan-out.
+func RunTransition(record WorkflowRecord, status, message string) events.Event {
+	kind, when := events.WorkflowStarted, record.StartedAt
+	switch status {
+	case RunCompleted:
+		kind, when = events.WorkflowCompleted, record.FinishedAt
+	case RunFailed, RunCanceled:
+		kind, when = events.WorkflowFailed, record.FinishedAt
+	}
+	event := events.NewEvent(kind, record.ID, "", nil)
+	event.ID, event.RunID = transitionID(record.RunID, "", kind), record.RunID
+	if when != nil {
+		event.Timestamp = *when
+	}
+	if message != "" {
+		event.Payload["error"] = message
+	}
+	return event
+}
+
+// TaskTransition describes the start and terminal states of a task.
+func TaskTransition(record TaskRecord) (events.Event, bool) {
+	var kind events.EventType
+	when := record.FinishedAt
+	switch record.Status {
+	case "RUNNING":
+		if record.Attempt != 0 {
+			return events.Event{}, false
+		}
+		kind, when = events.TaskStarted, record.StartedAt
+	case "COMPLETED":
+		kind = events.TaskCompleted
+	case "FAILED":
+		kind = events.TaskFailed
+	case "CANCELED":
+		kind = events.TaskCanceled
+	case "SKIPPED":
+		kind = events.TaskSkipped
+	default:
+		return events.Event{}, false
+	}
+	event := events.NewEvent(kind, record.WorkflowID, record.ID, nil)
+	event.ID, event.RunID = transitionID(record.RunID, record.ID, kind), record.RunID
+	if when != nil {
+		event.Timestamp = *when
+	}
+	if record.Error != "" {
+		event.Payload["error"] = record.Error
+	}
+	if record.SkipReason != "" {
+		event.Payload["skipReason"] = record.SkipReason
+	}
+	return event, true
+}
+
+func ApprovalTransition(record ApprovalRecord) events.Event {
+	event := events.NewEvent(events.TaskWaitingForApproval, record.WorkflowID, record.TaskID,
+		map[string]any{"approvalId": record.ID})
+	event.ID, event.RunID, event.Timestamp = record.ID, record.RunID, record.CreatedAt
+	return event
+}
+
+func transitionID(runID, taskID string, kind events.EventType) string {
+	return fmt.Sprintf("transition-%x", sha256.Sum256([]byte(runID+"\x00"+taskID+"\x00"+string(kind))))
+}

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"sort"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
@@ -38,11 +39,18 @@ func (r *CapabilityAwareRouter) Route(ctx context.Context, task *core.Task, avai
 	}
 
 	if len(ids) > 0 {
+		sort.Strings(ids)
 		return ids, nil
 	}
 
 	if len(availableAgents) > 0 {
-		return []string{availableAgents[0].ID}, nil
+		first := availableAgents[0].ID
+		for _, agent := range availableAgents[1:] {
+			if agent.ID < first {
+				first = agent.ID
+			}
+		}
+		return []string{first}, nil
 	}
 
 	return nil, nil
@@ -101,4 +109,3 @@ func (r *CostAwareRouter) Route(ctx context.Context, task *core.Task, availableA
 
 	return ids, nil
 }
-

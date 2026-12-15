@@ -7,28 +7,36 @@ import (
 )
 
 type WorkflowRecord struct {
-	ID          string        `json:"id"`
-	Name        string        `json:"name"`
-	Description string        `json:"description"`
-	Status      string        `json:"status"`
-	CreatedAt   time.Time     `json:"createdAt"`
-	StartedAt   *time.Time    `json:"startedAt,omitempty"`
-	FinishedAt  *time.Time    `json:"finishedAt,omitempty"`
-	Timeout     time.Duration `json:"timeout,omitempty"`
+	RunID         string             `json:"runId,omitempty"`
+	ID            string             `json:"id"`
+	Name          string             `json:"name"`
+	Description   string             `json:"description"`
+	Status        string             `json:"status"`
+	FailurePolicy core.FailurePolicy `json:"failurePolicy,omitempty"`
+	CreatedAt     time.Time          `json:"createdAt"`
+	StartedAt     *time.Time         `json:"startedAt,omitempty"`
+	FinishedAt    *time.Time         `json:"finishedAt,omitempty"`
+	Timeout       time.Duration      `json:"timeout,omitempty"`
 
 	// TaskCount is populated only on list responses (not stored in DB).
 	TaskCount int `json:"taskCount,omitempty"`
 }
 
 type TaskRecord struct {
-	ID         string `json:"id"`
-	WorkflowID string `json:"workflowId"`
+	Options     *core.ExecutionOptions `json:"options,omitempty"`
+	SkipReason  string                 `json:"skipReason,omitempty"`
+	Iteration   *int                   `json:"iteration,omitempty"`
+	ItemAttempt int                    `json:"itemAttempt,omitempty"`
+	RunID       string                 `json:"runId,omitempty"`
+	ID          string                 `json:"id"`
+	WorkflowID  string                 `json:"workflowId"`
 
 	Name        string `json:"name"`
 	Description string `json:"description"`
 
-	Status string `json:"status"`
-	Error  string `json:"error,omitempty"`
+	Status        string             `json:"status"`
+	FailurePolicy core.FailurePolicy `json:"failurePolicy,omitempty"`
+	Error         string             `json:"error,omitempty"`
 
 	Input  map[string]any `json:"input,omitempty"`
 	Output map[string]any `json:"output,omitempty"`
@@ -62,6 +70,7 @@ type AgentRecord struct {
 }
 
 type ArtifactRecord struct {
+	RunID      string         `json:"runId,omitempty"`
 	ID         string         `json:"id"`
 	WorkflowID string         `json:"workflowId"`
 	TaskID     string         `json:"taskId"`
@@ -74,12 +83,15 @@ type ArtifactRecord struct {
 
 // CheckpointRecord represents a saved state of a workflow execution for recovery.
 type CheckpointRecord struct {
+	RunID      string    `json:"runId,omitempty"`
 	WorkflowID string    `json:"workflowId"`
 	StateData  []byte    `json:"stateData"` // JSON serialized workflow and task states
 	Timestamp  time.Time `json:"timestamp"`
 }
 
 type EventRecord struct {
+	Sequence   int64          `json:"sequence,omitempty"`
+	RunID      string         `json:"runId,omitempty"`
 	ID         string         `json:"id"`
 	Type       string         `json:"type"`
 	WorkflowID string         `json:"workflowId"`

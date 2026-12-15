@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
-import { useWebSocket } from '@/hooks/useWebSocket';
+import { useWsContext } from '@/context/WsContext';
 import { GitBranch, Activity, Box, ShieldCheck, Cpu, Loader2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { cn } from '@/lib/utils';
@@ -14,7 +14,7 @@ const statusColors: Record<string, string> = {
 
 export default function DashboardPage() {
   const { workflows, agents, metrics, metricsLoading, fetchWorkflows, fetchAgents, fetchMetrics } = useWorkflowStore();
-  const { events } = useWebSocket();
+  const { events } = useWsContext();
 
   useEffect(() => {
     fetchWorkflows();

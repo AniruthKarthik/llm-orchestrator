@@ -13,7 +13,7 @@ func mapGenerateRequest(
 	for _, msg := range req.Messages {
 		messages = append(messages, groqMessage{
 			Role:    msg.Role,
-			Content: msg.Content,
+			Content: providers.ChatContent(msg),
 		})
 	}
 

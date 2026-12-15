@@ -16,13 +16,13 @@ function ArtifactPreviewModal({ artifact, onClose }: { artifact: Artifact; onClo
   if (typeof artifact.data === 'string') {
     try {
       parsedData = JSON.parse(artifact.data);
-    } catch (e) {
+    } catch {
       // not JSON, keep as string
     }
   }
 
   if (typeof parsedData === 'object' && parsedData !== null) {
-    const d = parsedData as any;
+    const d = parsedData as Record<string, unknown>;
     if (d.response && typeof d.response === 'string') {
       displayContent = d.response;
       isExtracted = true;

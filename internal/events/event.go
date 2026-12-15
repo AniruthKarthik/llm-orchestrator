@@ -9,6 +9,7 @@ type Event struct {
 	Type EventType `json:"type"`
 
 	WorkflowID string `json:"workflowId"`
+	RunID      string `json:"runId,omitempty"`
 	TaskID     string `json:"taskId,omitempty"`
 
 	Timestamp time.Time `json:"timestamp"`

@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
-	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/groq"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
-	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 )
 
 // LLMWorker implements executor.Worker using providers.Provider
@@ -25,7 +25,7 @@ func (w *LLMWorker) Execute(
 	task *core.Task,
 ) (map[string]any, error) {
 	fmt.Printf("[Worker] Executing task %s (%s)\n", task.ID, task.Description)
-	
+
 	model, ok := task.Input["model"].(string)
 	if !ok {
 		return nil, fmt.Errorf("model not found in task input")
@@ -62,7 +62,7 @@ func main() {
 	eventBus := events.NewEventBus(5)
 	memoryStore := store.NewMemoryStore()
 	agentRegistry := agents.NewAgentRegistry()
-	artifactRegistry := core.NewArtifactRegistry()
+
 	memoryRegistry := core.NewMemoryRegistry()
 	toolRegistry := core.NewToolRegistry()
 	toolPolicy := core.NewToolPolicy()
@@ -88,20 +88,20 @@ func main() {
 
 	// 3. Build workflow
 	workflow := core.NewWorkflow("wf-groq-test", "Groq Integration Test", "Verifying Groq provider integration")
-	
+
 	taskA := core.NewTask("task-1", workflow.ID, "llm", "Explain orchestration systems", map[string]any{
 		"model":  "llama-3.1-8b-instant", // Common Groq model
 		"prompt": "Explain orchestration systems in 2 sentences.",
 	}, nil)
-	
+
 	if err := workflow.AddTask(taskA); err != nil {
 		fmt.Printf("Failed to add task: %v\n", err)
 		os.Exit(1)
 	}
 
 	// 4. Execute workflow
-	exec := executor.NewExecutor(registry, agentRegistry, artifactRegistry, memoryRegistry, toolRegistry, toolPolicy, eventBus, memoryStore)
-	
+	exec := executor.NewExecutor(registry, agentRegistry, memoryRegistry, toolRegistry, toolPolicy, eventBus, memoryStore)
+
 	fmt.Println("Starting workflow execution...")
 	err := exec.Execute(context.Background(), workflow)
 	if err != nil {

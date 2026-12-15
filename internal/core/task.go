@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"math"
 	"sync"
 	"time"
 )
@@ -10,6 +11,8 @@ type TaskStatus string
 
 const (
 	TaskPending            TaskStatus = "PENDING"
+	TaskSkipped            TaskStatus = "SKIPPED"
+	TaskCanceled           TaskStatus = "CANCELED"
 	TaskRunning            TaskStatus = "RUNNING"
 	TaskCompleted          TaskStatus = "COMPLETED"
 	TaskFailed             TaskStatus = "FAILED"
@@ -17,6 +20,9 @@ const (
 )
 
 type Task struct {
+	Options     *ExecutionOptions
+	SkipReason  string
+	RunID       string
 	ID          string
 	WorkflowID  string
 	Name        string
@@ -62,17 +68,16 @@ func NewTask(
 	dependencies []string,
 ) *Task {
 	return &Task{
-		ID:            id,
-		WorkflowID:    workflowID,
-		Name:          name,
-		Description:   desc,
-		Input:         DeepCopyMap(input),
-		Dependencies:  DeepCopyStringSlice(dependencies),
-		Status:        TaskPending,
-		Error:         "",
-		CreatedAt:     time.Now(),
-		Output:        make(map[string]any),
-		FailurePolicy: FailurePolicyFailFast,
+		ID:           id,
+		WorkflowID:   workflowID,
+		Name:         name,
+		Description:  desc,
+		Input:        DeepCopyMap(input),
+		Dependencies: DeepCopyStringSlice(dependencies),
+		Status:       TaskPending,
+		Error:        "",
+		CreatedAt:    time.Now(),
+		Output:       make(map[string]any),
 	}
 }
 
@@ -130,8 +135,12 @@ func (t *Task) ValidateOutput(output map[string]any) error {
 			}
 		case "int":
 			// Handle different int types that might come from JSON unmarshaling or direct assignment
-			switch val.(type) {
-			case int, int32, int64, float64:
+			switch n := val.(type) {
+			case int, int32, int64:
+			case float64:
+				if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+					return fmt.Errorf("field %s: expected a finite integer", field)
+				}
 				// float64 is common if the output came from JSON
 			default:
 				return fmt.Errorf("field %s: expected int, got %T", field, val)
@@ -144,6 +153,8 @@ func (t *Task) ValidateOutput(output map[string]any) error {
 			if _, ok := val.(map[string]any); !ok {
 				return fmt.Errorf("field %s: expected map, got %T", field, val)
 			}
+		default:
+			return fmt.Errorf("field %s: unsupported output type %q", field, expectedType)
 		}
 	}
 
@@ -208,18 +219,23 @@ func (t *Task) Complete(output map[string]any) error {
 }
 
 func (t *Task) Fail(err error) error {
+	return t.EndUnsuccessfully(TaskFailed, err)
+}
+
+func (t *Task) EndUnsuccessfully(status TaskStatus, err error) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.Status == TaskCompleted || t.Status == TaskFailed {
-		return fmt.Errorf("cannot fail task in %s status", t.Status)
+	switch t.Status {
+	case TaskCompleted, TaskFailed, TaskSkipped, TaskCanceled:
+		return fmt.Errorf("cannot finish task in %s status", t.Status)
 	}
 	if err != nil {
 		t.Error = err.Error()
 	} else {
 		t.Error = "unknown error"
 	}
-	t.Status = TaskFailed
+	t.Status = status
 	now := time.Now()
 	t.FinishedAt = &now
 	return nil
@@ -228,7 +244,7 @@ func (t *Task) Fail(err error) error {
 func (t *Task) IsFinished() bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.Status == TaskCompleted || t.Status == TaskFailed
+	return t.Status == TaskCompleted || t.Status == TaskFailed || t.Status == TaskSkipped || t.Status == TaskCanceled
 }
 
 func (t *Task) CanRun(completed map[string]bool) bool {
@@ -291,4 +307,32 @@ func (t *Task) GetFinishedAt() *time.Time {
 	}
 	cp := *t.FinishedAt
 	return &cp
+}
+
+// Snapshot copies mutable task state while holding the task lock.
+func (t *Task) Snapshot() *Task {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var retry *RetryPolicy
+	if t.RetryPolicy != nil {
+		value := *t.RetryPolicy
+		retry = &value
+	}
+	return &Task{
+		ID: t.ID, WorkflowID: t.WorkflowID, RunID: t.RunID, Name: t.Name, Description: t.Description,
+		Status: t.Status, Error: t.Error, SkipReason: t.SkipReason, CreatedAt: t.CreatedAt,
+		StartedAt: cloneTime(t.StartedAt), FinishedAt: cloneTime(t.FinishedAt), Timeout: t.Timeout,
+		Input: DeepCopyMap(t.Input), Output: DeepCopyMap(t.Output), Dependencies: DeepCopyStringSlice(t.Dependencies),
+		OutputSchema: DeepCopyStringMap(t.OutputSchema), RetryPolicy: retry, Attempt: t.Attempt,
+		FailurePolicy: t.FailurePolicy, AgentID: t.AgentID, Provider: t.Provider, Model: t.Model,
+		RequiresApproval: t.RequiresApproval, Options: t.Options.Clone(),
+	}
+}
+
+func cloneTime(value *time.Time) *time.Time {
+	if value == nil {
+		return nil
+	}
+	result := *value
+	return &result
 }

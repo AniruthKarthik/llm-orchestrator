@@ -3,6 +3,7 @@ package providers
 type Message struct {
 	Role    string
 	Content string
+	Images  []ImageInput
 }
 
 type GenerateRequest struct {

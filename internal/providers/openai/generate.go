@@ -23,19 +23,22 @@ func (p *OpenAIProvider) Generate(
 	)
 
 	if err != nil {
-		return nil, fmt.Errorf("openai request failed: %w", err)
+		return nil, providers.RequestFailure(ctx, fmt.Errorf("openai request failed: %w", err))
 	}
 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("openai api error: %d", resp.StatusCode)
+		return nil, providers.GenerationError(p.Name(), resp)
 	}
 
 	var openaiResp openaiGenerateResponse
 	if err := json.NewDecoder(resp.Body).Decode(&openaiResp); err != nil {
-		return nil, fmt.Errorf("failed to decode openai response: %w", err)
+		return nil, providers.DecodeFailure(ctx, fmt.Errorf("failed to decode openai response: %w", err))
 	}
 
-	return mapGenerateResponse(openaiResp), nil
+	if len(openaiResp.Choices) == 0 {
+		return nil, providers.GenerationError(p.Name(), resp)
+	}
+	return providers.TextResult(p.Name(), mapGenerateResponse(openaiResp))
 }

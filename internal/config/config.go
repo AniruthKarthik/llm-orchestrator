@@ -10,12 +10,14 @@ import (
 // ServerConfig holds server-related settings.
 type ServerConfig struct {
 	Port string
+	Host string
 }
 
 // DatabaseConfig holds settings for the PostgreSQL database.
 type DatabaseConfig struct {
-	URL            string
-	MigrationsPath string
+	URL                 string
+	MigrationsPath      string
+	AllowMemoryFallback bool
 }
 
 // Config is the top-level configuration structure.
@@ -38,6 +40,11 @@ func Load() *Config {
 		port = ":" + port
 	}
 
+	host := os.Getenv("SERVER_HOST")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+
 	dbURL := os.Getenv("DATABASE_URL")
 	migrationsPath := os.Getenv("MIGRATIONS_PATH")
 	if migrationsPath == "" {
@@ -47,10 +54,12 @@ func Load() *Config {
 	return &Config{
 		Server: ServerConfig{
 			Port: port,
+			Host: host,
 		},
 		Database: DatabaseConfig{
-			URL:            dbURL,
-			MigrationsPath: migrationsPath,
+			URL:                 dbURL,
+			MigrationsPath:      migrationsPath,
+			AllowMemoryFallback: os.Getenv("ALLOW_MEMORY_FALLBACK") == "true",
 		},
 	}
 }

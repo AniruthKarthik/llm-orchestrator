@@ -1,0 +1,259 @@
+package core
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"image"
+	_ "image/jpeg" // Register JPEG configuration decoding.
+	_ "image/png"  // Register PNG configuration decoding.
+	"math/big"
+	"reflect"
+	"strconv"
+	"strings"
+)
+
+const (
+	SkipCondition         = "CONDITION"
+	SkipDependency        = "DEPENDENCY"
+	MaxIterations         = 100
+	MaxWorkflowIterations = 2000
+	MaxImages             = 2
+	MaxImageBytes         = 256 * 1024
+	MaxImageDimension     = 1024
+)
+
+type ExecutionOptions struct {
+	When    *BranchCondition `json:"when,omitempty" yaml:"when,omitempty"`
+	Join    string           `json:"join,omitempty" yaml:"join,omitempty"`
+	ForEach *Iteration       `json:"forEach,omitempty" yaml:"for_each,omitempty"`
+	Context *ContextBudget   `json:"context,omitempty" yaml:"context,omitempty"`
+	Images  []ImageInput     `json:"images,omitempty" yaml:"images,omitempty"`
+}
+
+type OutputReference struct {
+	TaskID string   `json:"taskId" yaml:"task_id"`
+	Path   []string `json:"path,omitempty" yaml:"path,omitempty"`
+}
+
+type BranchCondition struct {
+	Source   OutputReference `json:"source" yaml:"source"`
+	Operator string          `json:"operator" yaml:"operator"`
+	Value    any             `json:"value,omitempty" yaml:"value,omitempty"`
+}
+
+type Iteration struct {
+	Source OutputReference `json:"source" yaml:"source"`
+	Limit  int             `json:"limit" yaml:"limit"`
+}
+
+type ContextBudget struct {
+	WindowTokens    int `json:"windowTokens,omitempty" yaml:"window_tokens,omitempty"`
+	MaxOutputTokens int `json:"maxOutputTokens,omitempty" yaml:"max_output_tokens,omitempty"`
+}
+
+type ImageInput struct {
+	MIMEType string `json:"mimeType" yaml:"mime_type"`
+	Base64   string `json:"base64" yaml:"base64"`
+}
+
+func (o *ExecutionOptions) Clone() *ExecutionOptions {
+	if o == nil {
+		return nil
+	}
+	copy := *o
+	copy.Images = append([]ImageInput(nil), o.Images...)
+	if o.When != nil {
+		when := *o.When
+		when.Source.Path = DeepCopyStringSlice(when.Source.Path)
+		copy.When = &when
+	}
+	if o.ForEach != nil {
+		each := *o.ForEach
+		each.Source.Path = DeepCopyStringSlice(each.Source.Path)
+		copy.ForEach = &each
+	}
+	if o.Context != nil {
+		budget := *o.Context
+		copy.Context = &budget
+	}
+	return &copy
+}
+
+func (o *ExecutionOptions) Validate(dependencies map[string]bool) error {
+	if o == nil {
+		return nil
+	}
+	switch o.Join {
+	case "", "all", "any":
+	default:
+		return fmt.Errorf("join must be all or any")
+	}
+	if o.Join == "any" && len(dependencies) == 0 {
+		return fmt.Errorf("join any requires a dependency")
+	}
+	if o.When != nil {
+		if err := o.When.Source.validate(dependencies); err != nil {
+			return fmt.Errorf("when: %w", err)
+		}
+		switch o.When.Operator {
+		case "exists", "not_exists":
+			if o.When.Value != nil {
+				return fmt.Errorf("operator %s does not take a value", o.When.Operator)
+			}
+		case "equals", "not_equals":
+			if _, err := scalarJSON(o.When.Value); err != nil {
+				return fmt.Errorf("when: %w", err)
+			}
+		default:
+			return fmt.Errorf("unknown branch operator %q", o.When.Operator)
+		}
+	}
+	if o.ForEach != nil {
+		if err := o.ForEach.Source.validate(dependencies); err != nil {
+			return fmt.Errorf("for_each: %w", err)
+		}
+		if o.ForEach.Limit < 1 || o.ForEach.Limit > MaxIterations {
+			return fmt.Errorf("for_each limit must be between 1 and %d", MaxIterations)
+		}
+	}
+	if limits := o.Context; limits != nil {
+		if limits.WindowTokens < 0 || limits.WindowTokens > 2_000_000 || limits.MaxOutputTokens < 0 ||
+			limits.MaxOutputTokens > 64_000 ||
+			(limits.WindowTokens > 0 && limits.MaxOutputTokens >= limits.WindowTokens) {
+			return fmt.Errorf("invalid context window or output budget")
+		}
+	}
+	if len(o.Images) > MaxImages {
+		return fmt.Errorf("at most %d inline images are allowed", MaxImages)
+	}
+	for index, picture := range o.Images {
+		if err := picture.validate(); err != nil {
+			return fmt.Errorf("image %d: %w", index+1, err)
+		}
+	}
+	return nil
+}
+
+func (ref OutputReference) validate(dependencies map[string]bool) error {
+	if !dependencies[ref.TaskID] {
+		return fmt.Errorf("source %q must be a direct dependency", ref.TaskID)
+	}
+	if len(ref.Path) > 32 {
+		return fmt.Errorf("source path has too many components")
+	}
+	return nil
+}
+
+func (ref OutputReference) Lookup(output map[string]any) (any, bool) {
+	var value any = output
+	for _, key := range ref.Path {
+		switch current := value.(type) {
+		case map[string]any:
+			var found bool
+			value, found = current[key]
+			if !found {
+				return nil, false
+			}
+		default:
+			list := reflect.ValueOf(value)
+			if !list.IsValid() || (list.Kind() != reflect.Slice && list.Kind() != reflect.Array) {
+				return nil, false
+			}
+			index, err := strconv.Atoi(key)
+			if err != nil || index < 0 || index >= list.Len() {
+				return nil, false
+			}
+			value = list.Index(index).Interface()
+		}
+	}
+	return value, true
+}
+
+func (b BranchCondition) Matches(output map[string]any) (bool, error) {
+	value, found := b.Source.Lookup(output)
+	switch b.Operator {
+	case "exists":
+		return found, nil
+	case "not_exists":
+		return !found, nil
+	}
+	if !found {
+		return false, nil
+	}
+	a, err := scalarJSON(value)
+	if err != nil {
+		return false, err
+	}
+	expected, err := scalarJSON(b.Value)
+	if err != nil {
+		return false, err
+	}
+	equal := string(a) == string(expected)
+	// JSON numbers can be represented differently by a worker and a recovered run.
+	if !equal && len(a) > 0 && len(expected) > 0 && numericJSON(a[0]) && numericJSON(expected[0]) {
+		left, leftOK := new(big.Rat).SetString(string(a))
+		right, rightOK := new(big.Rat).SetString(string(expected))
+		equal = leftOK && rightOK && left.Cmp(right) == 0
+	}
+	if b.Operator == "not_equals" {
+		return !equal, nil
+	}
+	return equal, nil
+}
+
+func numericJSON(first byte) bool {
+	return first == '-' || (first >= '0' && first <= '9')
+}
+
+func scalarJSON(value any) ([]byte, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 || raw[0] == '[' || raw[0] == '{' {
+		return nil, fmt.Errorf("branch comparison expects a JSON scalar")
+	}
+	return raw, nil
+}
+
+func (i Iteration) Items(output map[string]any) ([]any, error) {
+	value, _ := i.Source.Lookup(output)
+	list := reflect.ValueOf(value)
+	if !list.IsValid() || (list.Kind() != reflect.Slice && list.Kind() != reflect.Array) {
+		return nil, fmt.Errorf("for_each source must resolve to an array")
+	}
+	if list.Type().Elem().Kind() == reflect.Uint8 {
+		return nil, fmt.Errorf("for_each source must resolve to a JSON array, not bytes")
+	}
+	if list.Len() > i.Limit {
+		return nil, fmt.Errorf("for_each source has %d items, exceeding limit %d", list.Len(), i.Limit)
+	}
+	items := make([]any, list.Len())
+	for index := range items {
+		items[index] = list.Index(index).Interface()
+	}
+	return items, nil
+}
+
+func (i ImageInput) validate() error {
+	if i.MIMEType != "image/jpeg" && i.MIMEType != "image/png" {
+		return fmt.Errorf("only image/jpeg and image/png are supported")
+	}
+	if len(i.Base64) > base64.StdEncoding.EncodedLen(MaxImageBytes) || strings.ContainsAny(i.Base64, "\r\n") {
+		return fmt.Errorf("invalid or oversized base64 image")
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(i.Base64)
+	if err != nil || len(raw) > MaxImageBytes {
+		return fmt.Errorf("invalid or oversized base64 image")
+	}
+	info, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || "image/"+format != i.MIMEType {
+		return fmt.Errorf("image bytes do not match MIME type")
+	}
+	if info.Width < 1 || info.Height < 1 || info.Width > MaxImageDimension || info.Height > MaxImageDimension {
+		return fmt.Errorf("image dimensions must be between 1 and %d pixels per side", MaxImageDimension)
+	}
+	return nil
+}
