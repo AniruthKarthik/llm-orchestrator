@@ -12,6 +12,6 @@ The Compose example includes PostgreSQL and configures the orchestrator for a co
 
 ## CI and operations
 
-The GitHub Actions workflow runs Go race tests and smoke checks using PostgreSQL 16 and a separate UI lint, event-test and build job using Node 22. The opt-in CI workflow trigger accepts a scoped credential and idempotency key. The supplied pilot polls status until completion or a deadline. CI workflow (`.github/workflows/ci.yml`) · [Deployment evaluation](operations.md#scoped-ci-workflow-trigger)
+The GitHub Actions workflow runs Go race tests and smoke checks using PostgreSQL 16 and a separate Node 22 job for UI lint, event tests, production build and a Chromium smoke test. The opt-in CI workflow trigger accepts a scoped credential and idempotency key. The supplied pilot polls status until completion or a deadline. CI workflow (`.github/workflows/ci.yml`) · [Deployment evaluation](operations.md#scoped-ci-workflow-trigger)
 
 PostgreSQL migrations currently reach version 14. Use one server executor per schema. Configured database failures halt startup unless memory fallback is explicitly enabled. The linked recovery instructions cover verified dirty version 4 and version 8 failures. [Migration history](modules/migrations.md) · [Recovery instructions](operations.md#database-migration-recovery)

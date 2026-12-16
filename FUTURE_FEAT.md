@@ -1,64 +1,30 @@
-# LLM Orchestrator: Future Roadmap & Features
+# LLM Orchestrator roadmap
 
-This document outlines the planned features and improvements for the LLM Orchestrator. 
+The implementation plan tracks the completed stabilization and architecture work. This roadmap records the next design decisions and extensions. [Implementation plan](plan.md)
 
----
+## Shipped foundations
 
-## Core Engine Enhancements
+| Area | Current behavior |
+| --- | --- |
+| Workflow graphs | Conditions on prerequisite outputs, any/all joins, and bounded iteration over arrays |
+| Recovery | Versioned stage progress and explicit continuation from a saved run definition. Completed tasks and their outputs are inherited |
+| Provider resilience | Typed provider failures, bounded retries and eligible fallback among routed agents |
+| Context and images | Model-aware prompt budgeting, same-run artifact interpolation and inline PNG/JPEG inputs |
+| History and analytics | Recorded attempts, approvals and artifacts, read-only trace/replay, recorded token cost estimates and provider latency |
+| CLI | Offline workflow lint and workflow scaffolding |
+| CI | Scoped workflow start, idempotency and status polling, with a reproducible test pilot |
 
-### 1. Dynamic DAG Mutations
-- **Conditional Branching:** Support for `If/Else` nodes within the workflow based on task outputs.
-- **Loops & Iteration:** Enable tasks to iterate over arrays or repeat until a specific condition is met.
-- **Dynamic Dependency Injection:** Allow tasks to add new dependencies or tasks to the graph at runtime.
+## Proposed extensions
 
-### 2. Advanced Resiliency
-- **Partial Checkpoint Recovery:** Ability to resume a workflow from any specific task, not just the start of a stage.
-- **External State Sync:** Deeper integration with distributed caches (e.g., Redis) for better horizontal scaling.
-- **Automatic Fallback Providers:** Automatically switch to a different provider (e.g., OpenAI -> Anthropic) if a rate limit or outage is detected.
+| Area | Scope for future work |
+| --- | --- |
+| Dynamic graph execution | Runtime insertion of tasks or edges and condition-driven repeat loops. Define deterministic plans and replay semantics before introducing runtime mutations |
+| Recovery and replay | Choose a task/stage checkpoint for continuation, or execute a selected step again using recorded inputs. Define approval and side-effect behavior before automatically reissuing work |
+| Richer inputs and context | Audio input and output, approved retrieval corpora, and relevance-ranked context across run history. Define access rules, data ownership and retention |
+| Agent behavior | Bounded self-refinement and model-driven tool discovery. Define tool authorization and how decisions and calls are recorded |
+| Debugging and forecasting | Step-through inspection, editable paused state, pre-run cost forecasting and task-level bottleneck visualization |
+| Templates | Scaffolding for agents and embedded workers alongside workflow templates |
+| Remote and shared execution | Remote workers, distributed leases, serverless tasks and a Kubernetes operator. Establish isolation, fencing and durable ownership before enabling multiple executors per schema |
+| External integrations | Evaluate Slack or Discord triggers and approval notifications after choosing an identity and authorization model for each platform |
 
----
-
-## Agent & Intelligence Improvements
-
-### 1. Multi-Modal Support
-- **Vision Integration:** Enable tasks to process images as input and return structured descriptions.
-- **Audio Processing:** Support for speech-to-text and text-to-speech agents within workflows.
-
-### 2. Enhanced Context Management
-- **Vector Database Integration:** Built-in RAG (Retrieval-Augmented Generation) capabilities for tasks to query external knowledge bases.
-- **Graph-based Context Injection:** Injecting context not just from direct ancestors, but from relevant nodes across the entire history of the workflow.
-
-### 3. Agent Autonomy
-- **Self-Refining Agents:** Agents that can critique their own output and retry with improved prompts automatically.
-- **Tool Discovery:** Allowing agents to "search" for and learn how to use new tools registered in the system.
-
----
-
-## Observability & Developer Tools
-
-### 1. Advanced Debugging
-- **Step-through Execution:** A debugger for workflows, allowing developers to pause, inspect state, and manually edit task inputs/outputs before proceeding.
-- **Replay Tool:** Ability to re-run a specific task or workflow stage with the exact same inputs to reproduce bugs.
-
-### 2. Metrics & Analytics
-- **Cost Forecasting:** Estimate the cost of a workflow before execution based on historical token usage.
-- **Bottleneck Analysis:** Visual heatmaps in the UI showing which tasks are causing the most delay or consuming the most tokens.
-
-### 3. CLI Enhancements
-- **Workflow Linting:** Static analysis of YAML files to detect potential cycles or missing dependencies before execution.
-- **Template Generation:** Scaffold new workflows, agents, and custom workers via the CLI.
-
----
-
-## Ecosystem & Integrations
-
-### 1. Custom Worker Plugins
-- Support for external plugins written in other languages (Python, JS) that can be registered as workers via gRPC.
-
-### 2. Cloud-Native Features
-- **Kubernetes Operator:** For managing large-scale workflow deployments.
-- **Serverless Execution:** Ability to run individual tasks as serverless functions.
-
-### 3. Third-Party Integrations
-- **Slack/Discord Bots:** Trigger workflows and receive approval requests via chat.
-- **GitHub Actions Integration:** Use LLM Orchestrator for complex CI/CD tasks like automated code review or documentation generation.
+The [deployment evaluation](docs/r4-deployment-evaluation.md) defines pilot and acceptance criteria for external workers, multi-executor deployment, retrieval and chat. Those choices need a target workload and operating environment.

@@ -37,7 +37,7 @@ The system is composed of several decoupled layers:
 6.  **Persistence Layer:** Abstracts state management across different storage engines.
 7.  **API & UI:** Provides a RESTful interface and a reactive React-based workflow builder.
 
-For a deep dive, see the [Architecture Documentation](docs/architecture.md).
+The architecture guide traces the workflow from definition through persistence and the browser. [Architecture guide](docs/architecture.md)
 
 ---
 
@@ -189,7 +189,11 @@ npm ci
 node --test tests/*.test.mjs
 npm run lint
 npm run build
+npx playwright-core install chromium
+npm run test:browser
 ```
+
+The browser smoke uses a fake provider and memory storage. [Verification details](docs/testing.md#reproduce-the-browser-smoke-test)
 
 ---
 
