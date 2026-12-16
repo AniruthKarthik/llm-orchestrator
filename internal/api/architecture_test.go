@@ -51,6 +51,7 @@ func TestShutdownCancelsStoreReadAndJoinsSocket(t *testing.T) {
 	case <-deadline.Done():
 		t.Fatal("request never entered store")
 	}
+	started := time.Now()
 	if err := server.Shutdown(deadline); err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +69,13 @@ func TestShutdownCancelsStoreReadAndJoinsSocket(t *testing.T) {
 	if _, _, err := socket.ReadMessage(); err == nil || strings.Contains(err.Error(), "timeout") {
 		t.Fatalf("expected a closed socket after shutdown, got %v", err)
 	}
+	server.socketMu.Lock()
+	remaining := server.socketCount
+	server.socketMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("shutdown returned with %d registered sockets", remaining)
+	}
+	t.Logf("canceled store read and joined socket in %s with %d registered sockets remaining", time.Since(started), remaining)
 }
 
 func TestEventPageRecoversAfterLiveOverflow(t *testing.T) {

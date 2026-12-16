@@ -36,7 +36,7 @@ jobs:
       - run: make smoke
 
   ui:
-    name: UI lint, tests and build
+    name: UI lint, tests, build and browser smoke
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -52,3 +52,8 @@ jobs:
       - run: npm run lint
       - run: node --test tests/*.test.mjs
       - run: npm run build
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: npx playwright-core install --with-deps chromium
+      - run: npm run test:browser
