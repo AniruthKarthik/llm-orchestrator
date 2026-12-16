@@ -102,7 +102,7 @@ function TokenUsagePanel() {
       {expanded && (
         <div className="border-t border-border px-2.5 py-2 space-y-2">
           {total === 0 ? (
-            <p className="text-muted-foreground/60 italic">No tokens used yet this session.</p>
+            <p className="text-muted-foreground/60 italic">No token usage recorded yet.</p>
           ) : (
             <>
               <div className="flex justify-between text-muted-foreground">
@@ -128,7 +128,7 @@ function TokenUsagePanel() {
               )}
             </>
           )}
-          <p className="text-[10px] text-muted-foreground/60 pt-0.5">Session only · resets on restart</p>
+          <p className="text-[10px] text-muted-foreground/60 pt-0.5">Totals from recorded executions</p>
         </div>
       )}
     </div>

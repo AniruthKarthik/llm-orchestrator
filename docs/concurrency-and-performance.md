@@ -20,3 +20,15 @@ The bus queue holds 1,000 events and a WebSocket queue holds 256. Live overflow 
 - PostgreSQL chose sequential scans at 10 rows and the listing indexes at 1,000 rows. Each tested listing page used one query.
 
 Architecture follow-through benchmarks (repository reference `plan.md`) · PostgreSQL projection test (`internal/store/architecture_test.go`)
+
+
+## Repeatable catalog and shutdown checks
+
+Run the catalog benchmark with `go test -run '^$' -bench '^BenchmarkCatalogPolling$' -benchmem ./internal/providers`. It uses four providers with a fixed 2 ms discovery delay. The cold case replaces entries between polls. The repeated case warms the registry before measuring it.
+
+| Catalog case | Pre-architecture revision `7f2b1e6` | Current |
+| --- | --- | --- |
+| Repeated polling | 8.63 ms/op, four discoveries, 1,216 B/op, 17 allocs/op | 1.86 μs/op, zero discoveries, 752 B/op, 13 allocs/op |
+| Cold polling | 8.62 ms/op, four discoveries, 1,216 B/op, 17 allocs/op | 2.22 ms/op, four discoveries, 4,419 B/op, 63 allocs/op |
+
+The catalog measurements are from a local synthetic workload. The shutdown check `TestShutdownCancelsStoreReadAndJoinsSocket` measures cancellation of one blocked store read and joining one active loopback socket. In three local checks it reported 74–260 μs and no registered sockets left. That check measures the current shutdown path. The pre-architecture server lacked the same socket-drain boundary.

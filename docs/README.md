@@ -49,6 +49,8 @@ Start with the [operation map](operation-map.md) for an unfamiliar action. It in
 - [faq.md](faq.md) — Sixty questions answerable from the knowledge base.
 - [prompt.md](prompt.md) — Reusable generation prompt for projects in any domain.
 
+- [Deployment evaluation](r4-deployment-evaluation.md) — Scoped CI pilot and gates for remote workers and multi-executor deployments.
+
 ## Evidence and scope
 
 The handoff was checked against the merge, tracked source and configuration, and the recorded release verification. See [Testing](testing.md) for commands, results and the limits of the existing verification.

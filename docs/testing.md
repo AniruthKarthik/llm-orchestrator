@@ -49,3 +49,10 @@ These checks cover representative architecture, implementation and recovery ques
 The [operation map](operation-map.md) is checked against the registered REST and WebSocket routes, browser routes and named CLI subcommands. Background work and embedded extension points are mapped separately. This checks that an entry point has a place to start. The call trace, contracts and storage sections supply the behavior needed to answer variations.
 
 A Markdown-only review exercised combinations across guides. For example, the registry and metrics descriptions together explain why metrics can retain a prior model list after discovery fails. The CORS and session sections together explain why a successful preflight does not make a foreign-origin cookie write valid. The API scope and cursor sections distinguish a workflow-mismatched run-list cursor from a workflow-mismatched artifact query. The extension contracts distinguish registering a tool or observer from granting tool permission or dispatching a tool call. These were documentation checks. No service or browser suite was rerun for this refresh.
+
+
+## Reproduce the browser smoke test
+
+From `ui/`, run `npm ci`, `npm run build`, `npx playwright-core install chromium`, and `npm run test:browser`. The smoke test starts the real server entry point on a temporary loopback port with an in-memory store and a build-tagged fake provider. It verifies browser login, workflow creation and execution, reconnection on reload, approval and rejection, usage display, and historical artifacts for two workflows that share a task ID. CI installs Chromium with its system dependencies. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use an existing Chromium binary for a local run.
+
+Use the Go integration suite to test PostgreSQL persistence, schema migration and restart behavior. The Chromium smoke keeps its test runs in memory.
