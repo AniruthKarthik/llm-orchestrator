@@ -1,5 +1,7 @@
 # LLM Orchestrator
 
+Built for teams running multi-step AI work whose pipelines fail midway, repeat paid provider calls, or lock them into a single vendor. Stage-level checkpointing and explicit run resume reuse completed task outputs without repeating completed provider calls on restart or continuation, while human-in-the-loop approval gates let operators review or intervene before continuing. Native support for four providers (Groq, OpenAI, Anthropic, and Google Gemini) avoids vendor lock-in, and real-time token usage plus configurable cost telemetry (`MODEL_PRICING_JSON`) track spend across runs.
+
 LLM Orchestrator is a production-grade, local-first execution engine designed to transform declarative workflow definitions into robust, dynamic execution graphs (DAGs) for AI agents. 
 
 It prioritizes reliability, modularity, and intelligence, handling complex task dependencies, multi-agent coordination, and resilient state persistence.
@@ -35,7 +37,7 @@ The system is composed of several decoupled layers:
 6.  **Persistence Layer:** Abstracts state management across different storage engines.
 7.  **API & UI:** Provides a RESTful interface and a reactive React-based workflow builder.
 
-For a deep dive, see the [Architecture Documentation](architecture.md).
+For a deep dive, see the [Architecture Documentation](docs/architecture.md).
 
 ---
 
@@ -43,7 +45,7 @@ For a deep dive, see the [Architecture Documentation](architecture.md).
 
 ### Prerequisites
 - **Go:** 1.25.9+
-- **Node.js:** 22.18+ on the Node 22 release line, with npm.
+- **Node.js:** 22.x with npm (CI and Docker use Node 22; [ui/package.json](ui/package.json) does not declare an `engines` field).
 - **PostgreSQL:** (Optional) For persistent storage.
 - **API keys:** Configure a provider key to run LLM tasks. The server can start and serve the UI without one.
 
@@ -141,7 +143,7 @@ With `API_KEY` configured, set `WORKFLOW_TRIGGER_KEYS_JSON` on the server to a J
 1. Send `POST /api/v1/workflows/{id}/execute` with the scoped credential in `Authorization: Bearer …` or `X-API-Key`, and a stable `Idempotency-Key` for this logical CI run. Reuse it on request retries. Use a new key for an intentional new run.
 2. On HTTP 202, poll the relative URL in `Location` with the same credential. It returns `runId`, `workflowId`, and `status`. Only `COMPLETED` indicates success. `FAILED`, `CANCELED`, and `INTERRUPTED` are terminal outcomes. Apply a polling deadline for runs that stay queued or running. If the start returns HTTP 409 while a run is being admitted or another run is active, retry with the same key and bounded backoff.
 
-The credential can start the configured workflow’s current definition and poll known run IDs for that workflow. Approvals, cancellation, edits, and access to execution details and artifacts require operator authorization. PostgreSQL preserves the deduplication record across restarts. See the [R4 deployment evaluation](docs/r4-deployment-evaluation.md) for pilot criteria.
+The credential can start the configured workflow’s current definition and poll known run IDs for that workflow. Approvals, cancellation, edits, and access to execution details and artifacts require operator authorization. PostgreSQL preserves the deduplication record across restarts. See the [scoped CI workflow trigger guide](docs/operations.md#scoped-ci-workflow-trigger) for setup and pilot verification.
 
 ## Workflow tools and advanced tasks
 
@@ -188,6 +190,18 @@ node --test tests/*.test.mjs
 npm run lint
 npm run build
 ```
+
+---
+
+## Documentation
+
+See the [Documentation Index](docs/README.md) for the full project knowledge base, or go directly to the main guides:
+
+- [Architecture](docs/architecture.md) — System shape, runtime boundaries, and extension points.
+- [API Reference](docs/api-reference.md) — REST endpoints, pagination cursors, WebSocket events, and error behavior.
+- [Security](docs/security.md) — Authentication, browser sessions, CSRF protection, and scoped CI credentials.
+- [Testing](docs/testing.md) — Test suites, verification commands, and scope of evidence.
+- [Operations](docs/operations.md) — Run modes, troubleshooting, migration recovery, and scoped CI triggers.
 
 ---
 
