@@ -171,3 +171,86 @@ func TestDecisionBranchingInvalidAbstainReviewAndDisagreement(t *testing.T) {
 		t.Fatalf("expected DECISION_RECORDED event in run trace, got %d events", len(trace))
 	}
 }
+
+func TestDecisionEvaluateStepAndEdgeCases(t *testing.T) {
+	p := &decisionFakeProvider{
+		name: "dec-edge",
+		reply: func(req providers.GenerateRequest) string {
+			s := req.Messages[1].Content
+			switch {
+			case strings.Contains(s, "ABSTAIN_ME"):
+				return `{"decision":null,"abstain":true,"confidence":0.1}`
+			case strings.Contains(s, "BAD_JSON"):
+				return `plain prose not json`
+			case strings.Contains(s, "LOW_REVIEW"):
+				return `{"decision":true,"confidence":0.2}`
+			default:
+				return `{"decision":true,"confidence":0.9}`
+			}
+		},
+	}
+	providers.Register(p)
+	defer providers.Clear()
+
+	ctx := t.Context()
+	exec, _ := newDecisionTestExecutor(t)
+
+	// 1. Abstain never triggers true or false branch; abstained==true branch runs.
+	dec := core.NewTask("d", "wf-abs", "decision.classify", "", map[string]any{"text": "ABSTAIN_ME"}, nil)
+	dec.Provider, dec.Model = "dec-edge", "lite-1"
+	dec.Options = &core.ExecutionOptions{Decision: &core.DecisionSpec{Kind: "bool", AllowAbstain: true}}
+	bTrue := core.NewTask("bt", "wf-abs", "file.create", "", map[string]any{"name": "t.txt", "mediaType": "text/plain", "content": "t"}, []string{"d"})
+	bTrue.Options = &core.ExecutionOptions{When: &core.BranchCondition{Source: core.OutputReference{TaskID: "d", Path: []string{"decision"}}, Operator: "equals", Value: true}}
+	bFalse := core.NewTask("bf", "wf-abs", "file.create", "", map[string]any{"name": "f.txt", "mediaType": "text/plain", "content": "f"}, []string{"d"})
+	bFalse.Options = &core.ExecutionOptions{When: &core.BranchCondition{Source: core.OutputReference{TaskID: "d", Path: []string{"decision"}}, Operator: "equals", Value: false}}
+	bAbs := core.NewTask("ba", "wf-abs", "file.create", "", map[string]any{"name": "a.txt", "mediaType": "text/plain", "content": "a"}, []string{"d"})
+	bAbs.Options = &core.ExecutionOptions{When: &core.BranchCondition{Source: core.OutputReference{TaskID: "d", Path: []string{"abstained"}}, Operator: "equals", Value: true}}
+	if err := exec.Execute(ctx, testWorkflow(t, "wf-abs", dec, bTrue, bFalse, bAbs)); err != nil {
+		t.Fatal(err)
+	}
+	if bTrue.GetStatus() != core.TaskSkipped || bFalse.GetStatus() != core.TaskSkipped || bAbs.GetStatus() != core.TaskCompleted {
+		t.Fatalf("abstain branch leak: true=%s false=%s abs=%s", bTrue.GetStatus(), bFalse.GetStatus(), bAbs.GetStatus())
+	}
+
+	// 2. onInvalid=abstain.
+	badTask := core.NewTask("bad", "wf-bad", "decision.classify", "", map[string]any{"text": "BAD_JSON"}, nil)
+	badTask.Provider, badTask.Model = "dec-edge", "lite-1"
+	badRes, err := exec.ExecuteDecision(ctx, nil, badTask, core.DecisionSpec{Kind: "bool", OnInvalid: "abstain"}, badTask.Input)
+	if err != nil || badRes.Outcome != DecisionOutcomeAbstain || !badRes.Invalid || !badRes.Abstained || badRes.Decision != nil {
+		t.Fatalf("unexpected onInvalid=abstain result: %+v (%v)", badRes, err)
+	}
+
+	// 3. minConfidence with allowAbstain=false routes to REVIEW.
+	lowRev := core.NewTask("lr", "wf-lr", "decision.classify", "", map[string]any{"text": "LOW_REVIEW"}, nil)
+	lowRev.Provider, lowRev.Model = "dec-edge", "lite-1"
+	lrRes, err := exec.ExecuteDecision(ctx, nil, lowRev, core.DecisionSpec{Kind: "bool", MinConfidence: 0.7, AllowAbstain: false}, lowRev.Input)
+	if err != nil || lrRes.Outcome != DecisionOutcomeReview || !lrRes.NeedsReview || lrRes.Decision != nil {
+		t.Fatalf("unexpected low-conf->review result: %+v (%v)", lrRes, err)
+	}
+
+	// 4. Reviewer missing/unavailable marks disagreed=true (never silent consensus).
+	revErrRes, err := exec.ExecuteDecision(ctx, nil, lowRev, core.DecisionSpec{
+		Kind: "bool", OnDisagree: "review",
+		Reviewers: []core.DecisionReviewer{{ID: "missing-rev", Provider: "nonexistent", Model: "m"}},
+	}, map[string]any{"text": "OK"})
+	if err != nil || !revErrRes.Disagreed || revErrRes.Consensus || revErrRes.Outcome != DecisionOutcomeReview || revErrRes.Decision != nil {
+		t.Fatalf("expected disagreed REVIEW on unavailable reviewer, got %+v (%v)", revErrRes, err)
+	}
+
+	// 5. decision.evaluate workflow step.
+	evalTask := core.NewTask("ev", "wf-eval", "decision.evaluate", "", map[string]any{
+		"decision": map[string]any{"kind": "bool", "allowAbstain": true},
+		"fixture": []any{
+			map[string]any{"id": "1", "input": map[string]any{"text": "OK"}, "expected": true},
+			map[string]any{"id": "2", "input": map[string]any{"text": "ABSTAIN_ME"}, "expected": false},
+		},
+	}, nil)
+	evalTask.Provider, evalTask.Model = "dec-edge", "lite-1"
+	if err := exec.Execute(ctx, testWorkflow(t, "wf-eval", evalTask)); err != nil {
+		t.Fatalf("decision.evaluate workflow failed: %v", err)
+	}
+	if out := evalTask.GetOutput(); out["total"] != float64(2) || out["correct"] != float64(1) || out["abstained"] != float64(1) {
+		t.Fatalf("unexpected decision.evaluate output: %+v", out)
+	}
+}
+

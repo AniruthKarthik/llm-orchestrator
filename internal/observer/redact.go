@@ -33,8 +33,9 @@ func isSensitiveAuditKey(key string) bool {
 		return false
 	}
 	for _, marker := range []string{
-		"secret", "token", "password", "passwd", "api_key", "apikey",
-		"authorization", "credential", "private_key", "cookie", "signature",
+		"secret", "token", "password", "passwd", "api_key", "api-key", "apikey",
+		"authorization", "credential", "private_key", "private-key", "code_verifier",
+		"cookie", "signature",
 	} {
 		if strings.Contains(lower, marker) {
 			return true

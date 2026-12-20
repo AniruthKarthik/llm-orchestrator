@@ -41,6 +41,9 @@ type Server struct {
 	apiKey         string // optional — empty means no auth
 	storageMode    string // "memory" or "postgres"
 
+	connOAuthMu     sync.Mutex
+	connOAuthStates map[string]pendingConnectorOAuth
+
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -209,6 +212,15 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/goals/{runID}", s.handleGetGoal)
 	mux.HandleFunc("POST /api/v1/goals/{runID}/cancel", s.handleCancelGoal)
 	mux.HandleFunc("POST /api/v1/decisions/evaluate", s.handleEvaluateDecision)
+	mux.HandleFunc("GET /api/v1/connectors", s.handleConnectors)
+	mux.HandleFunc("POST /api/v1/connectors", s.handleConnectors)
+	mux.HandleFunc("GET /api/v1/connectors/callback", s.handleConnectorCallback)
+	mux.HandleFunc("GET /api/v1/connectors/{id}", s.handleConnectors)
+	mux.HandleFunc("DELETE /api/v1/connectors/{id}", s.handleConnectors)
+	mux.HandleFunc("POST /api/v1/connectors/{id}/connect", s.handleConnectorConnect)
+	mux.HandleFunc("GET /api/v1/connectors/{id}/health", s.handleConnectorHealth)
+	mux.HandleFunc("POST /api/v1/connectors/{id}/refresh", s.handleConnectorRefresh)
+	mux.HandleFunc("POST /api/v1/connectors/{id}/revoke", s.handleConnectorRevoke)
 	mux.HandleFunc("GET /api/v1/events", s.handleListEvents)
 	mux.HandleFunc("GET /api/v1/executions", s.handleListExecutions)
 	mux.HandleFunc("GET /api/v1/executions/{runID}", s.handleGetExecution)

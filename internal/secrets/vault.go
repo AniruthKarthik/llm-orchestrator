@@ -57,6 +57,19 @@ func (v *Vault) binding(id string) []byte {
 	return []byte(v.db.WorkspaceID() + "\x00" + id)
 }
 
+type OAuthTokenBundle struct {
+	AccessToken  string    `json:"accessToken"`
+	RefreshToken string    `json:"refreshToken,omitempty"`
+	TokenType    string    `json:"tokenType,omitempty"`
+	ExpiresAt    time.Time `json:"expiresAt,omitempty"`
+	Scopes       []string  `json:"scopes,omitempty"`
+}
+
+type connectorGrantEnvelope struct {
+	Scope  Scope            `json:"scope"`
+	Bundle OAuthTokenBundle `json:"bundle"`
+}
+
 func (v *Vault) Put(ctx context.Context, id string, scope Scope, secret string, expiry time.Time) error {
 	if scope.AgentID == "" || id == "" || len(secret) > 8192 || secret == "" || strings.ContainsAny(secret, " \r\n\t") || !expiry.After(time.Now()) {
 		return ErrDenied
@@ -68,7 +81,7 @@ func (v *Vault) Put(ctx context.Context, id string, scope Scope, secret string, 
 				return err
 			}
 		}
-	case "tool.invoke":
+	case "tool.invoke", "connector.client":
 		if scope.Provider == "" || len(scope.Provider) > 128 || strings.ContainsAny(scope.Provider, " \r\n\t") {
 			return ErrDenied
 		}
@@ -81,6 +94,57 @@ func (v *Vault) Put(ctx context.Context, id string, scope Scope, secret string, 
 	}
 	encrypted := v.aead.Seal(nil, nil, data, v.binding(id))
 	return v.db.PutCredential(ctx, store.CredentialRecord{ID: id, Ciphertext: encrypted})
+}
+
+// PutConnectorGrant seals an OAuth token bundle bound to workspace, owner scope, and provider.
+func (v *Vault) PutConnectorGrant(ctx context.Context, id, ownerMemberID, provider string, bundle OAuthTokenBundle) error {
+	if id == "" || provider == "" || bundle.AccessToken == "" {
+		return ErrDenied
+	}
+	ownerScope := ownerMemberID
+	if ownerScope == "" {
+		ownerScope = "team"
+	}
+	env := connectorGrantEnvelope{
+		Scope:  Scope{AgentID: ownerScope, Provider: provider, Action: "connector.oauth"},
+		Bundle: bundle,
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		return ErrDenied
+	}
+	encrypted := v.aead.Seal(nil, nil, data, v.binding(id))
+	return v.db.PutCredential(ctx, store.CredentialRecord{ID: id, Ciphertext: encrypted})
+}
+
+// ResolveConnectorGrant decrypts an OAuth token bundle strictly bound to workspace, owner scope, and provider.
+func (v *Vault) ResolveConnectorGrant(ctx context.Context, id, ownerMemberID, provider string) (OAuthTokenBundle, error) {
+	if id == "" || provider == "" {
+		return OAuthTokenBundle{}, ErrDenied
+	}
+	row, err := v.db.Credential(ctx, id)
+	if err != nil {
+		return OAuthTokenBundle{}, ErrDenied
+	}
+	data, err := v.aead.Open(nil, nil, row.Ciphertext, v.binding(id))
+	if err != nil {
+		return OAuthTokenBundle{}, ErrDenied
+	}
+	ownerScope := ownerMemberID
+	if ownerScope == "" {
+		ownerScope = "team"
+	}
+	want := Scope{AgentID: ownerScope, Provider: provider, Action: "connector.oauth"}
+	var env connectorGrantEnvelope
+	if json.Unmarshal(data, &env) != nil || env.Scope != want || env.Bundle.AccessToken == "" {
+		return OAuthTokenBundle{}, ErrDenied
+	}
+	return env.Bundle, nil
+}
+
+// ResolveConnectorClientSecret decrypts an OAuth client secret scoped to action "connector.client".
+func (v *Vault) ResolveConnectorClientSecret(ctx context.Context, id, connectorID, provider string) (string, error) {
+	return v.resolve(ctx, id, Scope{AgentID: "connector:" + connectorID, Provider: provider, Action: "connector.client"})
 }
 
 // ResolveToolSecret resolves a credential strictly scoped to (workspace, agentID, toolName, "tool.invoke").

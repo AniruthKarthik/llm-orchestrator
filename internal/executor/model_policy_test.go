@@ -1,0 +1,82 @@
+package executor
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
+)
+
+func TestModelPoolRoutingPoliciesCyclesAndCooldown(t *testing.T) {
+	ctx := t.Context()
+	s := store.NewMemoryStore()
+	mustPut := func(c store.ModelConnection) {
+		t.Helper()
+		if _, err := s.PutModelConnection(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustPut(store.ModelConnection{
+		ID: "fast-std", Provider: "openai", Privacy: store.PrivacyStandard,
+		Capabilities: store.ModelCapabilities{Tools: true}, MaxLatencyMs: 100, CostPer1kUSD: 0.02,
+		AllowedFallbacks: []string{"slow-ezr"}, Enabled: true,
+	})
+	mustPut(store.ModelConnection{
+		ID: "slow-ezr", Provider: "anthropic", Privacy: store.PrivacyEnterpriseZeroRetention,
+		Capabilities: store.ModelCapabilities{Tools: true}, MaxLatencyMs: 900, CostPer1kUSD: 0.005,
+		AllowedFallbacks: []string{"fast-std"}, Enabled: true,
+	})
+	mustPut(store.ModelConnection{
+		ID: "disabled", Provider: "groq", Privacy: store.PrivacyStandard,
+		Capabilities: store.ModelCapabilities{Tools: true}, MaxLatencyMs: 10, CostPer1kUSD: 0.001,
+		Enabled: false,
+	})
+	mustPut(store.ModelConnection{
+		ID: "local-a", Provider: "local", Endpoint: "http://127.0.0.1:11434/v1",
+		Capabilities: store.ModelCapabilities{Tools: true, Local: true}, MaxLatencyMs: 200, CostPer1kUSD: 0,
+		AllowedFallbacks: []string{"local-b"}, Enabled: true,
+	})
+	mustPut(store.ModelConnection{
+		ID: "local-b", Provider: "local", Endpoint: "http://127.0.0.1:11435/v1",
+		Capabilities: store.ModelCapabilities{Tools: true, Local: true}, MaxLatencyMs: 250, CostPer1kUSD: 0,
+		AllowedFallbacks: []string{"local-a"}, Enabled: true,
+	})
+
+	pool := NewModelPool(s)
+	now := time.Now()
+	pool.nowFn = func() time.Time { return now }
+
+	// Prefer latency selects fast-std and skips disabled.
+	lat, err := pool.Route(ctx, &core.ModelRoutingPolicy{RequiredCapabilities: []string{"tools"}, Prefer: "latency", AllowFallback: true})
+	if err != nil || lat.Selected != "fast-std" || len(lat.Chain) != 2 || lat.Chain[1].ID != "slow-ezr" {
+		t.Fatalf("unexpected latency route: %+v (%v)", lat, err)
+	}
+
+	// Prefer privacy selects local-a -> local-b (no cycle, no cloud).
+	priv, err := pool.Route(ctx, &core.ModelRoutingPolicy{RequiredCapabilities: []string{"tools"}, Prefer: "privacy", AllowFallback: true})
+	if err != nil || priv.Selected != "local-a" || len(priv.Chain) != 2 || priv.Chain[1].ID != "local-b" {
+		t.Fatalf("unexpected privacy route: %+v (%v)", priv, err)
+	}
+
+	// Cost + latency cap excludes slow-ezr and picks fast-std.
+	capped, err := pool.Route(ctx, &core.ModelRoutingPolicy{RequiredCapabilities: []string{"tools"}, MaxLatencyMs: 150, MaxCostPer1kUSD: 0.03, Prefer: "cost"})
+	if err != nil || capped.Selected != "fast-std" {
+		t.Fatalf("unexpected capped route: %+v (%v)", capped, err)
+	}
+
+	// Explicit outage cooldown skips primary and ResetHealth restores it.
+	pool.RecordOutcome("local-a", errors.New("connection refused"))
+	afterOutage, err := pool.Route(ctx, &core.ModelRoutingPolicy{ConnectionID: "local-a", AllowFallback: true})
+	if err != nil || afterOutage.Selected != "local-b" {
+		t.Fatalf("expected fallback to local-b during outage, got %+v (%v)", afterOutage, err)
+	}
+	pool.ResetHealth("local-a")
+	afterReset, err := pool.Route(ctx, &core.ModelRoutingPolicy{ConnectionID: "local-a"})
+	if err != nil || afterReset.Selected != "local-a" {
+		t.Fatalf("expected local-a restored after ResetHealth, got %+v (%v)", afterReset, err)
+	}
+}
+

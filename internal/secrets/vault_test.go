@@ -57,3 +57,73 @@ func TestCredentialLifecycle(t *testing.T) {
 		t.Fatal("accepted expired grant")
 	}
 }
+
+func TestVaultCrossActionIsolationAndRedactedErrors(t *testing.T) {
+	ctx := context.Background()
+	db := store.NewMemoryStore()
+	master := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32))
+	vault, err := NewVault(db, master)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exp := time.Now().Add(time.Hour)
+	// Seal distinct credentials under all 4 vault actions.
+	if err := vault.Put(ctx, "gen", Scope{AgentID: "ag", Provider: "local", Action: "generate"}, "gen-secret", exp); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Put(ctx, "tool", Scope{AgentID: "ag", Provider: "crm.upsert", Action: "tool.invoke"}, "tool-secret", exp); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Put(ctx, "oauth-cs", Scope{AgentID: "connector:gws", Provider: "google_workspace", Action: "connector.client"}, "cs-secret", exp); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.PutConnectorGrant(ctx, "oauth-tok", "alice", "google_workspace", OAuthTokenBundle{
+		AccessToken: "at-secret", RefreshToken: "rt-secret", ExpiresAt: exp, Scopes: []string{"drive.readonly"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-action access must always fail closed.
+	if _, err := vault.ResolveModelSecret(ctx, "tool", "ag", "crm.upsert"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("tool secret leaked via ResolveModelSecret: %v", err)
+	}
+	if _, err := vault.ResolveModelSecret(ctx, "oauth-tok", "alice", "google_workspace"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("oauth bundle leaked via ResolveModelSecret: %v", err)
+	}
+	if _, err := vault.ResolveModelSecret(ctx, "oauth-cs", "connector:gws", "google_workspace"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("client secret leaked via ResolveModelSecret: %v", err)
+	}
+	if _, err := vault.ResolveToolSecret(ctx, "gen", "ag", "local"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("model secret leaked via ResolveToolSecret: %v", err)
+	}
+	if _, err := vault.ResolveConnectorClientSecret(ctx, "tool", "gws", "google_workspace"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("tool secret leaked via ResolveConnectorClientSecret: %v", err)
+	}
+	if _, err := vault.ResolveConnectorGrant(ctx, "oauth-tok", "bob", "google_workspace"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("alice oauth bundle readable by bob: %v", err)
+	}
+	if _, err := vault.ResolveConnectorGrant(ctx, "oauth-tok", "", "google_workspace"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("alice oauth bundle readable as team: %v", err)
+	}
+	if _, err := vault.ResolveConnectorGrant(ctx, "gen", "ag", "local"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("model secret readable as oauth bundle: %v", err)
+	}
+	// Valid local model secret resolves cleanly.
+	if sec, err := vault.ResolveModelSecret(ctx, "gen", "ag", "local"); err != nil || sec != "gen-secret" {
+		t.Fatalf("expected gen-secret, got %q (%v)", sec, err)
+	}
+	// Tampered ciphertext rejected.
+	row, _ := db.Credential(ctx, "gen")
+	row.Ciphertext[0] ^= 0xff
+	_ = db.PutCredential(ctx, row)
+	if _, err := vault.ResolveModelSecret(ctx, "gen", "ag", "local"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("expected ErrDenied on tampered ciphertext, got %v", err)
+	}
+
+	// Verify redactedError preserves context.Canceled and strips secret.
+	re := &redactedError{err: errors.Join(context.Canceled, errors.New("failed with super-secret-xyz")), secret: "super-secret-xyz"}
+	if bytes.Contains([]byte(re.Error()), []byte("super-secret-xyz")) || !errors.Is(re.Unwrap(), context.Canceled) {
+		t.Fatalf("bad redactedError behavior: %q unwrap=%v", re.Error(), re.Unwrap())
+	}
+}

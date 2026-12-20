@@ -25,6 +25,7 @@ type MemoryStore struct {
 	tools         map[string]ToolAction
 	handoffs      map[string]HandoffRecord
 	modelConns    map[string]ModelConnection
+	connectors    map[string]ConnectorGrant
 	credentials   map[string][]byte
 	members       map[string]Member
 	workspace     string
@@ -62,6 +63,7 @@ func NewMemoryStore() *MemoryStore {
 		tools:         make(map[string]ToolAction),
 		handoffs:      make(map[string]HandoffRecord),
 		modelConns:    make(map[string]ModelConnection),
+		connectors:    make(map[string]ConnectorGrant),
 		credentials:   make(map[string][]byte),
 		members:     make(map[string]Member),
 		workspace:   DefaultWorkspace,
