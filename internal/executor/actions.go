@@ -209,6 +209,96 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "drive.mkdir" || task.Name == "drive.upload" || task.Name == "drive.delete") {
+		desc.Governed = true
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "file"
+			desc.Operation = task.Name
+			desc.Scope = "workspace:" + ws + ":drive:write"
+		}
+		dp, err := parseDriveParams(task.Input, task.Name, ws)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			if dp.DriveFileID != "" {
+				desc.Destination = "drive:file/" + dp.DriveFileID
+			} else if dp.Name != "" {
+				desc.Destination = "drive:" + dp.Name
+			} else {
+				desc.Destination = "drive:file/" + dp.FileHandle.ID
+			}
+		}
+		previewData = map[string]any{
+			"connectorId": dp.ConnectorID,
+			"name":        dp.Name,
+			"parentId":    dp.ParentID,
+			"driveFileId": dp.DriveFileID,
+			"fileId":      dp.FileHandle.ID,
+			"fileVersion": dp.FileHandle.Version,
+		}
+		digestPayload = map[string]any{
+			"connectorId":  dp.ConnectorID,
+			"name":         dp.Name,
+			"parentId":     dp.ParentID,
+			"driveFileId":  dp.DriveFileID,
+			"expectedEtag": dp.ExpectedETag,
+			"fileHandle":   dp.FileHandle,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
+	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "gmail.draft" || task.Name == "gmail.send") {
+		desc.Governed = true
+		gp, err := parseGmailParams(task.Input, task.Name)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "message"
+			desc.Operation = task.Name
+			if task.Name == "gmail.send" {
+				desc.Scope = "workspace:" + ws + ":gmail:send"
+			} else {
+				desc.Scope = "workspace:" + ws + ":gmail:compose"
+			}
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			if len(gp.To) > 0 {
+				desc.Destination = "gmail:" + strings.Join(gp.To, ",")
+			} else {
+				desc.Destination = "gmail:draft/" + gp.DraftID
+			}
+		}
+		bodyPreview := gp.Body
+		if len(bodyPreview) > maxPreviewString {
+			bodyPreview = bodyPreview[:maxPreviewString] + "…"
+		}
+		previewData = map[string]any{
+			"connectorId": gp.ConnectorID,
+			"to":          gp.To,
+			"cc":          gp.CC,
+			"bcc":         gp.BCC,
+			"subject":     gp.Subject,
+			"draftId":     gp.DraftID,
+			"threadId":    gp.ThreadID,
+			"bodyPreview": bodyPreview,
+		}
+		digestPayload = map[string]any{
+			"connectorId": gp.ConnectorID,
+			"to":          gp.To,
+			"cc":          gp.CC,
+			"bcc":         gp.BCC,
+			"subject":     gp.Subject,
+			"body":        gp.Body,
+			"draftId":     gp.DraftID,
+			"threadId":    gp.ThreadID,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
 		if task.AgentID != "" && execCtx != nil {

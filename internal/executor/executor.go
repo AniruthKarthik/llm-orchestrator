@@ -103,6 +103,15 @@ func NewExecutor(
 	registry.Register("sheets.read", sheetsWorker{executor: exec, operation: "sheets.read"})
 	registry.Register("sheets.update", sheetsWorker{executor: exec, operation: "sheets.update"})
 	registry.Register("sheets.append", sheetsWorker{executor: exec, operation: "sheets.append"})
+	registry.Register("drive.search", driveWorker{executor: exec, operation: "drive.search"})
+	registry.Register("drive.mkdir", driveWorker{executor: exec, operation: "drive.mkdir"})
+	registry.Register("drive.upload", driveWorker{executor: exec, operation: "drive.upload"})
+	registry.Register("drive.download", driveWorker{executor: exec, operation: "drive.download"})
+	registry.Register("drive.delete", driveWorker{executor: exec, operation: "drive.delete"})
+	registry.Register("gmail.search", gmailWorker{executor: exec, operation: "gmail.search"})
+	registry.Register("gmail.fetch", gmailWorker{executor: exec, operation: "gmail.fetch"})
+	registry.Register("gmail.draft", gmailWorker{executor: exec, operation: "gmail.draft"})
+	registry.Register("gmail.send", gmailWorker{executor: exec, operation: "gmail.send"})
 	return exec
 }
 
@@ -743,6 +752,14 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	}
 	if task.Name == "sheets.read" || task.Name == "sheets.update" || task.Name == "sheets.append" {
 		w := sheetsWorker{executor: e, operation: task.Name}
+		return w.Execute, nil
+	}
+	if task.Name == "drive.search" || task.Name == "drive.mkdir" || task.Name == "drive.upload" || task.Name == "drive.download" || task.Name == "drive.delete" {
+		w := driveWorker{executor: e, operation: task.Name}
+		return w.Execute, nil
+	}
+	if task.Name == "gmail.search" || task.Name == "gmail.fetch" || task.Name == "gmail.draft" || task.Name == "gmail.send" {
+		w := gmailWorker{executor: e, operation: task.Name}
 		return w.Execute, nil
 	}
 	registry := e.agentRegistry
