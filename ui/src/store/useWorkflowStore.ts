@@ -17,7 +17,36 @@ interface TokenUsage {
   byModel: { model: string; promptTokens: number; completionTokens: number; totalTokens: number }[];
 }
 
+interface OperationalAlert {
+  code: string;
+  severity: 'info' | 'warning' | 'critical';
+  message: string;
+  count: number;
+  updatedAt: string;
+}
+
+interface BudgetSummary {
+  policy: {
+    maxConcurrentRuns: number;
+    maxTokensPerDay: number;
+    maxSpendUsdMicros: number;
+  };
+  day: string;
+  activeRuns: number;
+  usedTokens: number;
+  reservedTokens: number;
+  usedUsdMicros: number;
+  reservedUsdMicros: number;
+  unpricedCalls: number;
+}
+
 interface MetricsData {
+  workspaceId?: string;
+  droppedLiveEvents?: number;
+  unpricedCalls?: number;
+  unpricedModels?: string[];
+  budget?: BudgetSummary;
+  alerts?: OperationalAlert[];
   tokenUsage?: TokenUsage;
   activeWorkflows: number;
   completedWorkflows: number;

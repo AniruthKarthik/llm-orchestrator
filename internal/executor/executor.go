@@ -16,6 +16,7 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/dag"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/plugin"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
@@ -24,15 +25,22 @@ import (
 const maxStageWorkers = 100
 
 type Executor struct {
-	registry       *WorkerRegistry
-	agentRegistry  *agents.AgentRegistry
-	memoryRegistry *core.MemoryRegistry
-	toolRegistry   *core.ToolRegistry
-	toolPolicy     *core.ToolPolicy
-	pluginRegistry plugin.Registry
-	eventBus       *events.EventBus
-	store          store.Store
-	router         Router
+	waiting          map[string][]*Reservation
+	overlapPolicies  map[string]string
+	managedProviders bool
+	providerResolver agents.ProviderResolver
+	registry         *WorkerRegistry
+	agentRegistry    *agents.AgentRegistry
+	memoryRegistry   *core.MemoryRegistry
+	toolRegistry     *core.ToolRegistry
+	toolPolicy       *core.ToolPolicy
+	pluginRegistry   plugin.Registry
+	eventBus         *events.EventBus
+	store            store.Store
+	router           Router
+	alerts           *observer.AlertTracker
+	tracer           observer.TracingProvider
+	modelPricing     map[string]observer.ModelRate
 
 	taskMiddlewares     []TaskMiddleware
 	workflowMiddlewares []WorkflowMiddleware
@@ -57,6 +65,9 @@ func NewExecutor(
 	eventBus *events.EventBus,
 	store store.Store,
 ) *Executor {
+	for _, name := range []string{"file.create", "file.read", "file.write"} {
+		registry.Register(name, fileWorker{store, name})
+	}
 	return &Executor{
 		registry:            registry,
 		agentRegistry:       agentRegistry,
@@ -67,6 +78,8 @@ func NewExecutor(
 		eventBus:            eventBus,
 		store:               store,
 		router:              NewCapabilityAwareRouter(),
+		alerts:              observer.NewAlertTracker(time.Minute, 3),
+		tracer:              observer.NewSpanRecorder(500),
 		taskMiddlewares:     make([]TaskMiddleware, 0),
 		workflowMiddlewares: make([]WorkflowMiddleware, 0),
 		concurrencyLimiter:  NewConcurrencyLimiter(100), // Default limit
@@ -74,6 +87,13 @@ func NewExecutor(
 		reservations:        make(map[string]*Reservation),
 		approvals:           make(map[string]*pendingApproval),
 	}
+}
+
+func (e *Executor) RequireManagedProviders() { e.managedProviders = true }
+
+// SetProviderResolver installs the workspace vault during startup.
+func (e *Executor) SetProviderResolver(resolver agents.ProviderResolver) {
+	e.providerResolver = resolver
 }
 
 // WithConcurrencyLimit sets the global concurrency limit for task execution.
@@ -176,6 +196,15 @@ func (e *Executor) executeWithRetry(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if errors.Is(err, ErrOutcomeUncertain) {
+			break
+		}
+		if governed, _ := ctx.Value(governedActionKey{}).(bool); governed && !errors.Is(err, ErrNotApplied) {
+			break
+		}
+		if providers.IsThrottled(err) && e.alerts != nil {
+			e.alerts.RecordRateLimit(time.Now().UTC())
+		}
 		if attempt > policy.MaxRetries || budget.remaining == 0 || !providers.CanRetry(err) {
 			break
 		}
@@ -186,7 +215,10 @@ func (e *Executor) executeWithRetry(
 		delay = max(delay, providers.RetryDelay(err))
 		payload := map[string]any{
 			"attempt": record.Attempt, "nextAttempt": record.Attempt + 1, "maxRetries": policy.MaxRetries,
-			"error": err.Error(), "delay": delay.String(),
+			"error": observer.RedactString(err.Error()), "delay": delay.String(),
+		}
+		if providers.IsThrottled(err) {
+			payload["rate_limited"] = true
 		}
 		if iteration != nil {
 			payload["iteration"], payload["itemAttempt"] = *iteration, attempt
@@ -203,7 +235,7 @@ func (e *Executor) executeWithRetry(
 }
 
 func (e *Executor) Execute(ctx context.Context, workflow *core.Workflow) error {
-	reservation, err := e.Reserve(ctx, workflow.ID)
+	reservation, err := e.ReserveExecution(ctx, workflow.ID)
 	if err != nil {
 		return err
 	}
@@ -248,6 +280,8 @@ func (e *Executor) execute(ctx context.Context, workflow *core.Workflow, run sto
 		return errors.New("workflow has no tasks")
 	}
 	execCtx := NewExecutionContext(workflow.ID, core.NewArtifactRegistry(), e.memoryRegistry, e.toolRegistry, e.toolPolicy)
+	execCtx.requestedBy = run.Definition.RequestedBy
+	execCtx.rootRunID = resolveRootRunID(ctx, e.store, run.ID)
 	if err := configureRunAgents(execCtx, run.Definition); err != nil {
 		return err
 	}
@@ -267,6 +301,11 @@ func (e *Executor) execute(ctx context.Context, workflow *core.Workflow, run sto
 	// Materialize an accepted run even if shutdown canceled it before its goroutine started.
 	prepareCtx, prepareCancel := persistenceContext(ctx)
 	defer prepareCancel()
+	if err := e.store.CheckRunQuota(prepareCtx); err != nil {
+		e.recordBudgetAlert(prepareCtx, workflow.ID, workflow.RunID, "", execCtx.requestedBy, "", "", 0, err.Error())
+		_ = workflow.Start()
+		return e.finishWorkflow(ctx, workflow, err, false)
+	}
 	if err := e.store.StartRun(prepareCtx, store.WorkflowToRecord(workflow), records); err != nil {
 		return fmt.Errorf("prepare execution: %w", err)
 	}
@@ -280,6 +319,21 @@ func (e *Executor) execute(ctx context.Context, workflow *core.Workflow, run sto
 		ctx, cancel = context.WithCancel(ctx)
 	}
 	defer cancel()
+
+	var runSpan *observer.Span
+	if tracer := e.Tracer(); tracer != nil {
+		ctx, runSpan = tracer.StartSpan(ctx, "workflow.execute")
+		runSpan.Attributes["workspace_id"] = e.store.WorkspaceID()
+		runSpan.Attributes["workflow_id"] = workflow.ID
+		runSpan.Attributes["run_id"] = workflow.RunID
+		if execCtx.requestedBy != "" {
+			runSpan.Attributes["actor"] = execCtx.requestedBy
+		}
+		defer func() {
+			runSpan.Attributes["status"] = store.WorkflowToRecord(workflow).Status
+			tracer.EndSpan(runSpan)
+		}()
+	}
 
 	e.broadcastEvent(store.RunTransition(store.WorkflowToRecord(workflow), store.RunRunning, ""))
 	checkpoint, err := workflow.NewRunCheckpoint()
@@ -474,6 +528,13 @@ func (e *Executor) publishEvent(ctx context.Context, event events.Event) {
 	if event.ID == "" {
 		event.ID = core.NewID()
 	}
+	event.Payload = observer.RedactPayload(event.Payload)
+	if event.Payload == nil {
+		event.Payload = make(map[string]any)
+	}
+	if _, exists := event.Payload["workspace_id"]; !exists {
+		event.Payload["workspace_id"] = e.store.WorkspaceID()
+	}
 	if event.RunID != "" {
 		if ctx.Err() != nil {
 			var cancel context.CancelFunc
@@ -482,6 +543,7 @@ func (e *Executor) publishEvent(ctx context.Context, event events.Event) {
 		}
 		if err := e.store.SaveEvent(ctx, store.EventToRecord(event)); err != nil {
 			slog.Error("persist execution event", "run_id", event.RunID, "event", event.Type, "error", err)
+			return
 		}
 	}
 	e.broadcastEvent(event)
@@ -505,6 +567,28 @@ func (e *Executor) runTask(ctx context.Context, execCtx *ExecutionContext, stage
 			err = errors.New("task execution panicked")
 		}
 	}()
+	if tracer := e.Tracer(); tracer != nil {
+		var span *observer.Span
+		ctx, span = tracer.StartSpan(ctx, "task.execute")
+		span.Attributes["workspace_id"] = e.store.WorkspaceID()
+		span.Attributes["workflow_id"] = workflow.ID
+		span.Attributes["run_id"] = workflow.RunID
+		span.Attributes["task_id"] = task.ID
+		if execCtx != nil && execCtx.requestedBy != "" {
+			span.Attributes["actor"] = execCtx.requestedBy
+		}
+		if task.Provider != "" {
+			span.Attributes["provider"] = task.Provider
+		}
+		defer func() {
+			span.Attributes["attempt"] = fmt.Sprint(task.Attempt)
+			span.Attributes["status"] = string(task.GetStatus())
+			if err != nil {
+				span.Attributes["error"] = observer.RedactString(err.Error())
+			}
+			tracer.EndSpan(span)
+		}()
+	}
 	e.mu.RLock()
 	limiter, router, plugins := e.concurrencyLimiter, e.router, e.pluginRegistry
 	middleware := append([]TaskMiddleware(nil), e.taskMiddlewares...)
@@ -522,11 +606,6 @@ func (e *Executor) runTask(ctx context.Context, execCtx *ExecutionContext, stage
 	}
 	started, _ := store.TaskTransition(record)
 	e.broadcastEvent(started)
-	if task.RequiresApproval {
-		if err := e.waitForApproval(ctx, workflow.ID, task); err != nil {
-			return err
-		}
-	}
 
 	inputs := make(map[string]any)
 	if len(task.Dependencies) > 0 {
@@ -636,7 +715,7 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 		}
 		registry, ids = selected.registry, []string{task.AgentID}
 	case task.Provider != "":
-		if _, err := providers.Get(task.Provider); err != nil {
+		if _, err := providers.Get(task.Provider); err != nil && (task.Options == nil || task.Options.Credential == "") {
 			return nil, err
 		}
 		configured := agents.NewAgentRegistry()
@@ -659,7 +738,13 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("no worker or agent for task %s", task.ID)
 	}
-	agentExecutor := agents.NewAgentExecutor(registry, nil, e.eventBus).WithArtifactView(artifacts).WithEventSink(e.publishEvent)
+	agentExecutor := agents.NewAgentExecutor(registry, nil, e.eventBus).
+		WithArtifactView(artifacts).
+		WithEventSink(e.publishEvent).
+		WithProviderResolver(e.providerResolver).
+		WithManagedProviders(e.managedProviders).
+		WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy}).
+		WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy)
 	return func(ctx context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
 		var last error
 		budget, _ := ctx.Value(agentCallBudgetKey{}).(*agentCallBudget)

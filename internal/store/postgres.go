@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-migrate/migrate/v4"
@@ -22,10 +23,36 @@ type postgresWriter interface {
 }
 
 type PostgresStore struct {
-	pool *pgxpool.Pool
+	ownerEpoch atomic.Int64
+	workspace  string
+	pool       *pgxpool.Pool
 }
 
 func NewPostgresStore(ctx context.Context, connString string, migrationsPath string) (*PostgresStore, error) {
+	return OpenWorkspace(ctx, connString, migrationsPath, DefaultWorkspace)
+}
+
+func openPostgres(ctx context.Context, connString string, migrationsPath string) (*PostgresStore, error) {
+	// Pin every pooled connection and the migration driver to the same single schema.
+	conn, err := pgx.Connect(ctx, connString)
+	if err != nil {
+		return nil, fmt.Errorf("connect to workspace database: %w", err)
+	}
+	var schema string
+	err = conn.QueryRow(ctx, "SELECT current_schema()").Scan(&schema)
+	conn.Close(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace schema: %w", err)
+	}
+	target, err := url.Parse(connString)
+	if err != nil {
+		return nil, err
+	}
+	params := target.Query()
+	params.Set("search_path", pgx.Identifier{schema}.Sanitize())
+	target.RawQuery = params.Encode()
+	connString = target.String()
+
 	// Run migrations
 	if migrationsPath != "" {
 		if err := migratePostgres(ctx, connString, migrationsPath); err != nil {
@@ -118,7 +145,7 @@ func (s *PostgresStore) SaveWorkflow(ctx context.Context, workflow WorkflowRecor
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return saveWorkflow(ctx, s.pool, workflow)
+	return s.writeTx(ctx, func(tx pgx.Tx) error { return saveWorkflow(ctx, tx, workflow) })
 }
 
 func saveWorkflow(ctx context.Context, db postgresWriter, workflow WorkflowRecord) error {
@@ -217,7 +244,7 @@ func (s *PostgresStore) SaveTask(ctx context.Context, task TaskRecord) (storeErr
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return saveTask(ctx, s.pool, task)
+	return s.writeTx(ctx, func(tx pgx.Tx) error { return saveTask(ctx, tx, task) })
 }
 
 func saveTask(ctx context.Context, db postgresWriter, task TaskRecord) error {
@@ -566,7 +593,7 @@ func (s *PostgresStore) SaveArtifact(ctx context.Context, artifact ArtifactRecor
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return saveArtifact(ctx, s.pool, artifact)
+	return s.writeTx(ctx, func(tx pgx.Tx) error { return saveArtifact(ctx, tx, artifact) })
 }
 
 func saveArtifact(ctx context.Context, db postgresWriter, artifact ArtifactRecord) error {
@@ -680,7 +707,7 @@ func (s *PostgresStore) SaveCheckpoint(ctx context.Context, checkpoint Checkpoin
 	if checkpoint.RunID == "" {
 		return saveCheckpoint(ctx, s.pool, checkpoint)
 	}
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `INSERT INTO execution_checkpoints (run_id,state_data,created_at)
 			SELECT id,$2,$3 FROM execution_runs WHERE id=$1 AND workflow_id=$4 AND status='RUNNING'`,
 			checkpoint.RunID, checkpoint.StateData, checkpoint.Timestamp, checkpoint.WorkflowID)
@@ -747,7 +774,7 @@ func (s *PostgresStore) DeleteWorkflow(ctx context.Context, workflowID string) (
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
 		if err := clearExecution(ctx, tx, workflowID); err != nil {
 			return err
 		}
@@ -769,7 +796,7 @@ func (s *PostgresStore) SaveEvent(ctx context.Context, event EventRecord) (store
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return saveEvent(ctx, s.pool, event)
+	return s.writeTx(ctx, func(tx pgx.Tx) error { return saveEvent(ctx, tx, event) })
 }
 
 // Serialize sequence allocation and commit so cursor readers cannot miss a lower
@@ -782,7 +809,7 @@ func saveEvent(ctx context.Context, db postgresWriter, event EventRecord) error 
 	_, err = db.Exec(ctx, `WITH inserted AS (
 			INSERT INTO event_logs (id,type,workflow_id,task_id,severity,message,payload,timestamp,run_id)
 			SELECT $1,$2,$3,NULLIF($4,''),$5,$6,$7,$8,NULLIF($9,'')
-			FROM pg_advisory_xact_lock(2657800158834761602)
+			FROM pg_advisory_xact_lock(hashtext(current_database()),hashtext(current_schema() || '/events'))
 			ON CONFLICT (id) DO NOTHING
 			RETURNING type, payload, run_id
 		)

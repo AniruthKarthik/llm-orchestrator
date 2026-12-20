@@ -19,13 +19,18 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/secrets"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
+	"github.com/gorilla/websocket"
 	"gopkg.in/yaml.v3"
 )
 
 const maxBodyBytes = 1 << 20 // 1 MiB — reject larger request bodies
 
 type Server struct {
+	shared         bool
+	sso            *ssoClient
+	vault          *secrets.Vault
 	triggerKeys    WorkflowTriggerKeys
 	executor       *executor.Executor
 	store          store.Store
@@ -39,9 +44,10 @@ type Server struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	socketMu    sync.Mutex
-	socketCount int
-	socketsDone chan struct{}
+	memberSockets map[*websocket.Conn]string
+	socketMu      sync.Mutex
+	socketCount   int
+	socketsDone   chan struct{}
 
 	modelPricing map[string]observer.ModelRate
 }
@@ -70,10 +76,15 @@ func NewServer(e *executor.Executor, s store.Store, eb *events.EventBus, storage
 		slog.Warn("invalid MODEL_PRICING_JSON; execution cost estimates are unavailable", "error", err)
 	} else {
 		srv.modelPricing = rates
+		if e != nil {
+			e.SetModelPricing(rates)
+		}
 	}
 
 	return srv
 }
+
+func (s *Server) Context() context.Context { return s.ctx }
 
 // BeginShutdown stops admission and cancels requests, sockets and runs.
 func (s *Server) BeginShutdown() {
@@ -110,6 +121,20 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/session", s.handleGetSession)
 	mux.HandleFunc("POST /api/v1/session", s.handleCreateSession)
 
+	if s.sso != nil {
+		mux.HandleFunc("GET /api/v1/sso/start", s.startSSO)
+		mux.HandleFunc("GET /api/v1/sso/callback", s.finishSSO)
+	}
+	if s.apiKey != "" {
+		mux.HandleFunc("GET /api/v1/members", s.handleMembers)
+		mux.HandleFunc("POST /api/v1/members", s.handleMembers)
+		mux.HandleFunc("PUT /api/v1/members/{id}", s.handleMembers)
+		mux.HandleFunc("DELETE /api/v1/members/{id}", s.handleMembers)
+	}
+	if s.vault != nil {
+		mux.HandleFunc("PUT /api/v1/credentials/{id}", s.handleCredential)
+		mux.HandleFunc("DELETE /api/v1/credentials/{id}", s.handleCredential)
+	}
 	// Meta
 	mux.HandleFunc("GET /api/v1/meta/providers", s.handleListProviders)
 
@@ -131,12 +156,23 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/workflows/{id}/tasks/{taskID}/approve", s.handleApproveTask)
 	mux.HandleFunc("POST /api/v1/workflows/{id}/tasks/{taskID}/reject", s.handleRejectTask)
 	mux.HandleFunc("GET /api/v1/approvals", s.handleListApprovals)
+	mux.HandleFunc("GET /api/v1/effects", s.handleListEffects)
+	mux.HandleFunc("POST /api/v1/effects/{key}/resolve", s.handleResolveEffect)
 
+	mux.HandleFunc("GET /api/v1/files", s.handleFiles)
+	mux.HandleFunc("POST /api/v1/files", s.handleFiles)
+	mux.HandleFunc("PUT /api/v1/files/{id}", s.handleFile)
+	mux.HandleFunc("DELETE /api/v1/files/{id}", s.handleFile)
+	mux.HandleFunc("GET /api/v1/files/{id}/versions/{version}", s.handleFile)
 	// Resources
 	mux.HandleFunc("GET /api/v1/agents", s.handleListAgents)
 	mux.HandleFunc("GET /api/v1/artifacts", s.handleListArtifacts)
 	mux.HandleFunc("GET /api/v1/queues", s.handleListQueues)
 	mux.HandleFunc("GET /api/v1/metrics", s.handleGetMetrics)
+	mux.HandleFunc("GET /api/v1/metrics/export", s.handleExportMetrics)
+	mux.HandleFunc("GET /api/v1/alerts", s.handleListAlerts)
+	mux.HandleFunc("GET /api/v1/budget", s.handleGetBudget)
+	mux.HandleFunc("PUT /api/v1/budget", s.handleSetBudget)
 	mux.HandleFunc("GET /api/v1/events", s.handleListEvents)
 	mux.HandleFunc("GET /api/v1/executions", s.handleListExecutions)
 	mux.HandleFunc("GET /api/v1/executions/{runID}", s.handleGetExecution)
@@ -211,7 +247,7 @@ func (s *Server) loggingMiddleware(h http.Handler) http.Handler {
 		start := time.Now()
 		rw := newResponseWriter(w)
 		h.ServeHTTP(rw, r)
-		slog.Info("http",
+		slog.Info("http", "workspace_id", s.store.WorkspaceID(),
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", rw.statusCode,
@@ -225,7 +261,7 @@ func (s *Server) enableCORS(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", s.allowedOrigin)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-CSRF-Token, Idempotency-Key")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-CSRF-Token, Idempotency-Key, If-Match, X-File-Name, X-File-Expires-At")
 
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusOK)
@@ -239,7 +275,11 @@ func (s *Server) enableCORS(h http.Handler) http.Handler {
 func (s *Server) bodyLimitMiddleware(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch {
-			r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+			limit := int64(maxBodyBytes)
+			if r.URL.Path == "/api/v1/files" || strings.HasPrefix(r.URL.Path, "/api/v1/files/") {
+				limit = store.MaxFileBytes
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 		h.ServeHTTP(w, r)
 	})
@@ -269,15 +309,25 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
-	if backend, ok := s.store.(interface{ Ping(context.Context) error }); ok {
-		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		defer cancel()
-		if err := backend.Ping(ctx); err != nil {
-			writeError(w, http.StatusServiceUnavailable, "storage unavailable")
-			return
-		}
+	if err := s.Readiness(r.Context()); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "storage unavailable")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready", "storageMode": s.storageMode})
+}
+
+func (s *Server) Readiness(ctx context.Context) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if backend, ok := s.store.(interface{ Ping(context.Context) error }); ok {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if err := backend.Ping(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleGetCompose(w http.ResponseWriter, r *http.Request) {

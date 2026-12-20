@@ -21,7 +21,7 @@ func (s *PostgresStore) CreateRun(ctx context.Context, run RunRecord, tasks []Ta
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `INSERT INTO execution_runs
 			(id, workflow_id, parent_id, status, definition, projected, created_at)
 			VALUES ($1,$2,NULLIF($3,''),$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
@@ -176,7 +176,7 @@ func (s *PostgresStore) StartRun(ctx context.Context, workflow WorkflowRecord, t
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
 		var projected bool
 		err := tx.QueryRow(ctx, `UPDATE execution_runs SET status=$3, started_at=$4
 			WHERE id=$1 AND workflow_id=$2 AND status='QUEUED' RETURNING projected`,
@@ -219,7 +219,7 @@ func (s *PostgresStore) FinishRun(ctx context.Context, workflow WorkflowRecord, 
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE execution_runs SET status=$3, error=$4, finished_at=$5
 			WHERE id=$1 AND workflow_id=$2 AND status IN ('QUEUED','RUNNING')`,
 			workflow.RunID, workflow.ID, status, message, workflow.FinishedAt)
@@ -246,9 +246,9 @@ func (s *PostgresStore) InterruptRuns(ctx context.Context) (_ int, storeErr erro
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	now := time.Now()
 	var count int
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	err := s.writeTx(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `UPDATE execution_runs SET status='INTERRUPTED',error=$1,finished_at=$2
-			WHERE status IN ('QUEUED','RUNNING') RETURNING id,workflow_id`, interruptionMessage, now)
+			WHERE status='RUNNING' RETURNING id,workflow_id`, interruptionMessage, now)
 		if err != nil {
 			return err
 		}
@@ -301,6 +301,14 @@ func terminateRunWork(ctx context.Context, tx pgx.Tx, runID, message string, now
 	}
 	if _, err := tx.Exec(ctx, `UPDATE execution_approvals SET state=state || jsonb_build_object('status','EXPIRED','decidedAt',$2::timestamptz)
 		WHERE run_id=$1 AND state->>'status'='PENDING'`, runID, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE action_effects SET status='UNCERTAIN', error=$2, updated_at=$3
+		WHERE run_id=$1 AND status='PENDING'`, runID, message, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE usage_reservations SET status='RELEASED', updated_at=$2
+		WHERE run_id=$1 AND status='RESERVED'`, runID, now); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `UPDATE tasks SET status='CANCELED',error=$2,finished_at=$3
@@ -357,7 +365,7 @@ func (s *PostgresStore) SaveAttempt(ctx context.Context, task TaskRecord) (store
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
 		if _, err := lockActiveRunTask(ctx, tx, task); err != nil {
 			return err
 		}
@@ -376,7 +384,7 @@ func (s *PostgresStore) SaveApproval(ctx context.Context, approval ApprovalRecor
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
 		projected, err := lockActiveRunTask(ctx, tx, task)
 		if err != nil {
 			return err
@@ -395,16 +403,77 @@ func (s *PostgresStore) SaveApproval(ctx context.Context, approval ApprovalRecor
 
 func (s *PostgresStore) DecideRunApproval(ctx context.Context, approval ApprovalRecord) (storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
+	if !validApprovalDecision(approval.Status) {
+		return fmt.Errorf("%w: invalid approval status", ErrInvalid)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	tag, err := s.pool.Exec(ctx, `UPDATE execution_approvals SET state=state || jsonb_build_object('status',$4::text,'decidedAt',$5::timestamptz)
-		WHERE id=$1 AND run_id=$2 AND task_id=$3 AND state->>'status'='PENDING'
-		AND EXISTS (SELECT FROM execution_runs WHERE id=$2 AND status='RUNNING')`,
-		approval.ID, approval.RunID, approval.TaskID, approval.Status, approval.DecidedAt)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrConflict
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
+		var raw []byte
+		err := tx.QueryRow(ctx, `UPDATE execution_approvals
+			SET state=state || jsonb_strip_nulls(jsonb_build_object(
+				'status', $4::text,
+				'decidedAt', $5::timestamptz,
+				'decidedBy', NULLIF($6::text, ''),
+				'reason', NULLIF($7::text, '')
+			))
+			WHERE id=$1 AND run_id=$2 AND task_id=$3
+			AND (state->>'status'='PENDING' OR ($4::text='INVALIDATED' AND state->>'status'='APPROVED'))
+			AND ($4::text<>'APPROVED' OR state->>'expiresAt' IS NULL OR (state->>'expiresAt')::timestamptz > now())
+			AND EXISTS (SELECT FROM execution_runs WHERE id=$2 AND status='RUNNING')
+			RETURNING state`,
+			approval.ID, approval.RunID, approval.TaskID, approval.Status, approval.DecidedAt, approval.DecidedBy, approval.Reason).Scan(&raw)
+		if errors.Is(err, pgx.ErrNoRows) {
+			if approval.Status == ApprovalApproved {
+				var existingRaw []byte
+				if scanErr := tx.QueryRow(ctx, `SELECT state FROM execution_approvals
+					WHERE id=$1 AND run_id=$2 AND task_id=$3 AND state->>'status'='PENDING'
+					AND state->>'expiresAt' IS NOT NULL AND (state->>'expiresAt')::timestamptz <= now()`,
+					approval.ID, approval.RunID, approval.TaskID).Scan(&existingRaw); scanErr == nil {
+					return ErrApprovalExpired
+				}
+			}
+			return ErrConflict
+		}
+		if err != nil {
+			return err
+		}
+		if approval.Status != ApprovalExpired {
+			var updated ApprovalRecord
+			if err := decodeJSONFields(jsonField{raw, &updated}); err != nil {
+				return err
+			}
+			return saveEvent(ctx, tx, EventToRecord(ApprovalDecisionEvent(updated)))
+		}
+		return nil
+	})
+}
+
+func (s *PostgresStore) ListApprovals(ctx context.Context, status string, limit int) (_ []ApprovalRecord, storeErr error) {
+	defer func() { storeErr = classifyPostgresError(storeErr) }()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	rows, err := s.pool.Query(ctx, `SELECT state FROM execution_approvals
+		WHERE ($1='' OR $1='ALL' OR state->>'status'=$1)
+		ORDER BY (state->>'createdAt')::timestamptz DESC, id DESC LIMIT $2`,
+		status, normalizeRunLimit(limit))
+	if err != nil {
+		return nil, err
 	}
-	return err
+	defer rows.Close()
+	result := []ApprovalRecord{}
+	for rows.Next() {
+		var raw []byte
+		var record ApprovalRecord
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if err := decodeJSONFields(jsonField{raw, &record}); err != nil {
+			return nil, err
+		}
+		result = append(result, record)
+	}
+	return result, rows.Err()
 }
 
 func (s *PostgresStore) ListRunEvents(ctx context.Context, id string, limit int) (_ []EventRecord, storeErr error) {
@@ -471,6 +540,12 @@ func (s *PostgresStore) AcquireExecutionOwner(ctx context.Context) (_ func(), st
 		}
 		return nil, fmt.Errorf("%w: another executor already owns this PostgreSQL schema", ErrConflict)
 	}
+	var epoch int64
+	if err := conn.QueryRow(ctx, "UPDATE workspace_binding SET owner_epoch=owner_epoch+1 RETURNING owner_epoch").Scan(&epoch); err != nil {
+		release()
+		return nil, err
+	}
+	s.ownerEpoch.Store(epoch)
 	return release, nil
 }
 
@@ -479,4 +554,21 @@ func (s *PostgresStore) GetRunSummary(ctx context.Context, id string) (_ RunReco
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return scanRun(s.pool.QueryRow(ctx, "SELECT "+runSummaryColumns+" FROM execution_runs WHERE id=$1", id), false)
+}
+
+func (s *PostgresStore) QueuedRuns(ctx context.Context) ([]RunRecord, error) {
+	rows, err := s.pool.Query(ctx, "SELECT "+runSummaryColumns+" FROM execution_runs WHERE status='QUEUED' ORDER BY created_at,id LIMIT 65")
+	if err != nil {
+		return nil, classifyPostgresError(err)
+	}
+	defer rows.Close()
+	result := []RunRecord{}
+	for rows.Next() {
+		run, err := scanRun(rows, false)
+		if err != nil {
+			return nil, classifyPostgresError(err)
+		}
+		result = append(result, run)
+	}
+	return result, classifyPostgresError(rows.Err())
 }

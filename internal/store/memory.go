@@ -11,6 +11,14 @@ import (
 )
 
 type MemoryStore struct {
+	files         map[string][]FileRecord
+	revokedFiles  map[string]bool
+	effects       map[string]ActionEffect
+	budget        BudgetPolicy
+	reservations  map[string]UsageReservation
+	credentials   map[string][]byte
+	members       map[string]Member
+	workspace     string
 	eventSequence int64
 	tokenTotals   map[string]TokenTotals
 	eventIDs      map[string]struct{}
@@ -33,6 +41,12 @@ func copyWorkflow(workflow WorkflowRecord) WorkflowRecord {
 
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
+		files: make(map[string][]FileRecord), revokedFiles: make(map[string]bool),
+		effects:      make(map[string]ActionEffect),
+		reservations: make(map[string]UsageReservation),
+		credentials:  make(map[string][]byte),
+		members:     make(map[string]Member),
+		workspace:   DefaultWorkspace,
 		tokenTotals: make(map[string]TokenTotals),
 		eventIDs:    make(map[string]struct{}),
 		runs:        make(map[string]*memoryRun),

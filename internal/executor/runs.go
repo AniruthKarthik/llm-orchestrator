@@ -64,10 +64,23 @@ func (r *Reservation) PrepareResume(ctx context.Context, id string, parent store
 	return workflow, run, err
 }
 
+type actorKey struct{}
+
+// WithActor associates an authenticated initiator with this submission only.
+func WithActor(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, actorKey{}, id)
+}
+
+// ActorFrom returns the authenticated actor associated with ctx, if any.
+func ActorFrom(ctx context.Context) string {
+	actor, _ := ctx.Value(actorKey{}).(string)
+	return actor
+}
+
 func (r *Reservation) prepare(ctx context.Context, id, parentID string, workflow *core.Workflow, definition store.Definition, projected bool, artifacts []store.ArtifactRecord) (store.RunRecord, error) {
 	e := r.executor
 	e.mu.Lock()
-	if r.used || r.preparing || r.run.ID != "" || e.reservations[r.id] != r || r.id != workflow.ID {
+	if r.used || r.preparing || r.run.ID != "" || !e.ownedLocked(r) || r.id != workflow.ID {
 		e.mu.Unlock()
 		return store.RunRecord{}, store.ErrConflict
 	}
@@ -77,6 +90,7 @@ func (r *Reservation) prepare(ctx context.Context, id, parentID string, workflow
 	if id == "" {
 		id = core.NewID()
 	}
+	definition.RequestedBy, _ = ctx.Value(actorKey{}).(string)
 	run := store.RunRecord{
 		ID: id, WorkflowID: workflow.ID, ParentID: parentID, Status: store.RunQueued,
 		CreatedAt: time.Now().UTC(), Definition: definition, Projected: projected,
@@ -169,10 +183,76 @@ func configureRunAgents(execCtx *ExecutionContext, def store.Definition) error {
 func (e *Executor) CancelRun(workflowID, runID string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	r := e.reservations[workflowID]
-	if r == nil || r.run.ID != runID {
-		return store.ErrConflict
+	if r := e.reservations[workflowID]; r != nil && r.run.ID == runID {
+		r.cancel()
+		return nil
 	}
-	r.cancel()
+	for _, r := range e.waiting[workflowID] {
+		if r.run.ID == runID {
+			r.cancel()
+			return nil
+		}
+	}
+	return store.ErrConflict
+}
+
+// RecoverQueued claims admissions that were durably accepted before a restart.
+// RUNNING work is reconciled separately and is never automatically retried.
+
+func (e *Executor) RecoverQueued(ctx context.Context) error {
+	launch, _, err := e.PrepareQueued(ctx)
+	if err != nil {
+		return err
+	}
+	launch()
 	return nil
+}
+func (e *Executor) PrepareQueued(ctx context.Context) (launch func(), discard func(), err error) {
+	var reservations []*Reservation
+	var workflows []*core.Workflow
+	discard = func() {
+		for _, r := range reservations {
+			r.Release()
+		}
+	}
+	defer func() {
+		if err != nil {
+			discard()
+		}
+	}()
+	runs, err := e.store.QueuedRuns(ctx)
+	if err != nil {
+		return nil, discard, err
+	}
+	if len(runs) > maxWorkflowReservations {
+		return nil, discard, ErrAtCapacity
+	}
+	for _, run := range runs {
+		detail, err := e.store.GetRun(ctx, run.ID)
+		if err != nil {
+			return nil, discard, err
+		}
+		r, err := e.reserve(ctx, run.WorkflowID, true, true)
+		if err != nil {
+			return nil, discard, err
+		}
+		reservations = append(reservations, r)
+		workflow := store.RecordToWorkflow(detail.Definition.Workflow, detail.Tasks)
+		workflow.RunID = run.ID
+		for _, task := range workflow.GetTasks() {
+			task.RunID = run.ID
+			task.WorkflowID = run.WorkflowID
+		}
+		e.mu.Lock()
+		r.run, r.artifacts = detail.RunRecord, detail.Artifacts
+		e.mu.Unlock()
+		workflows = append(workflows, workflow)
+	}
+	launch = func() {
+		for i, r := range reservations {
+			workflow := workflows[i]
+			go func() { defer r.Release(); _ = r.Execute(workflow) }()
+		}
+	}
+	return launch, discard, nil
 }

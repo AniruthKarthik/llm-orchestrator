@@ -10,6 +10,8 @@ import (
 
 type ExecutionContext struct {
 	WorkflowID       string
+	rootRunID        string
+	requestedBy      string
 	configuredAgents map[string]agentSelection
 	routingAgents    *agents.AgentRegistry
 

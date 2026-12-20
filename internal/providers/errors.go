@@ -141,3 +141,8 @@ func CanFallback(err error) bool {
 	kind := failureKind(err)
 	return kind == FailureTransient || kind == FailureThrottled
 }
+
+// IsThrottled reports whether err represents a provider rate-limit response.
+func IsThrottled(err error) bool {
+	return failureKind(err) == FailureThrottled
+}

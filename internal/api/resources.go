@@ -10,6 +10,10 @@ import (
 )
 
 func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
+	if s.shared {
+		writeJSON(w, 200, []providers.ProviderInfo{})
+		return
+	}
 	writeJSON(w, http.StatusOK, providers.List(r.Context()))
 }
 

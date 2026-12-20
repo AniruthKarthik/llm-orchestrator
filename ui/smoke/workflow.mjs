@@ -91,6 +91,8 @@ async function runScenario(browser, base) {
     const { runId } = await response.json();
     await page.goto(base + '/executions?run=' + encodeURIComponent(runId));
     await page.getByRole('button', { name: 'Approve', exact: true }).waitFor();
+    await page.getByText('llm.generate', { exact: true }).waitFor();
+    await page.getByText('provider:browser-smoke/local-echo', { exact: true }).waitFor();
     return runId;
   }
 
@@ -108,6 +110,7 @@ async function runScenario(browser, base) {
     page.getByRole('button', { name: 'Approve', exact: true }).click(),
   ]);
   await page.getByRole('heading', { name: 'smoke-alpha · COMPLETED' }).waitFor();
+  await page.getByText(/Approval approved · by owner/).waitFor();
 
   const beta = await start('smoke-beta');
   await page.getByRole('button', { name: 'Approve', exact: true }).click();
@@ -128,6 +131,25 @@ async function runScenario(browser, base) {
     assert.equal(artifacts[0].data.response, 'result for ' + workflowId);
   }
   assert.deepEqual(await api('/artifacts?runId=' + rejected), []);
+  await page.goto(base + '/config');
+  await page.getByLabel('Member ID').fill('reviewer');
+  await page.getByRole('button', { name: 'Issue key' }).click();
+  await page.getByText('Save the key for reviewer now.', { exact: false }).waitFor();
+  await page.getByRole('button', { name: 'Dismiss key' }).click();
+  await page.getByLabel('Role for reviewer').selectOption('approver');
+  await page.waitForFunction(() => document.querySelector('[aria-label="Role for reviewer"]')?.value === 'approver');
+  page.once('dialog', dialog => dialog.accept());
+  await page.getByRole('button', { name: 'Revoke' }).click();
+  await page.getByLabel('Role for reviewer').waitFor({ state: 'detached' });
+  await page.goto(base + '/artifacts');
+  await page.getByLabel('Upload a file').setInputFiles({ name: 'smoke.csv', mimeType: 'text/csv', buffer: Buffer.from('name,value\nexample,1\n') });
+  await page.getByRole('link', { name: 'smoke.csv', exact: true }).waitFor();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('link', { name: 'smoke.csv', exact: true }).click(),
+  ]);
+  assert.equal(download.suggestedFilename(), 'smoke.csv');
+  assert.equal(await download.failure(), null);
   assert.deepEqual(errors, []);
 }
 
@@ -151,6 +173,13 @@ try {
       SERVER_HOST: '127.0.0.1',
       SERVER_PORT: String(port),
       DATABASE_URL: '',
+      DEPLOYMENT_MODE: 'development',
+      WORKSPACES_JSON: '',
+      WORKFLOW_OVERLAP_JSON: '',
+      VAULT_KEY: '',
+      OIDC_ISSUER: '',
+      OIDC_CLIENT_ID: '',
+      OIDC_CLIENT_SECRET: '',
       API_KEY: key,
       WORKFLOW_TRIGGER_KEYS_JSON: '',
       GROQ_API_KEY: '',
@@ -164,7 +193,7 @@ try {
   await waitForServer(base, child);
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
   await runScenario(browser, base);
-  console.log('Browser smoke passed for login, run submission, reconnect, approval, rejection, usage and run-scoped artifacts.');
+  console.log('Browser smoke passed for login, membership management, run submission, reconnect, approval, rejection, usage, run-scoped artifacts and file upload/download.');
 } catch (error) {
   if (log) console.error(log.slice(-8_000));
   throw error;

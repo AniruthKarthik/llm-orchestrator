@@ -27,9 +27,50 @@ type Reservation struct {
 	preparing bool
 	run       store.RunRecord
 	artifacts []store.ArtifactRecord
+	ready     chan struct{}
+	execution bool
 }
 
+// SetOverlapPolicies configures reject (default) or FIFO queue per workflow.
+func (e *Executor) SetOverlapPolicies(policies map[string]string) error {
+	for id, policy := range policies {
+		if id == "" || (policy != "reject" && policy != "queue") {
+			return errors.New("invalid workflow overlap policy")
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.overlapPolicies = make(map[string]string, len(policies))
+	for id, policy := range policies {
+		e.overlapPolicies[id] = policy
+	}
+	return nil
+}
 func (e *Executor) Reserve(ctx context.Context, id string) (*Reservation, error) {
+	return e.reserve(ctx, id, false, false)
+}
+func (e *Executor) ReserveExecution(ctx context.Context, id string) (*Reservation, error) {
+	return e.reserve(ctx, id, true, false)
+}
+func (e *Executor) ownedLocked(r *Reservation) bool {
+	if e.reservations[r.id] == r {
+		return true
+	}
+	for _, pending := range e.waiting[r.id] {
+		if pending == r {
+			return true
+		}
+	}
+	return false
+}
+func (e *Executor) reservationCountLocked() int {
+	count := len(e.reservations)
+	for _, pending := range e.waiting {
+		count += len(pending)
+	}
+	return count
+}
+func (e *Executor) reserve(ctx context.Context, id string, execution, recovery bool) (*Reservation, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.stopping {
@@ -38,37 +79,86 @@ func (e *Executor) Reserve(ctx context.Context, id string) (*Reservation, error)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, exists := e.reservations[id]; exists {
+	active := e.reservations[id] != nil
+	if active && !recovery && (!execution || !e.reservations[id].execution || e.overlapPolicies[id] != "queue") {
 		return nil, fmt.Errorf("%w: workflow %s", store.ErrConflict, id)
 	}
-	if len(e.reservations) >= maxWorkflowReservations {
+	if e.reservationCountLocked() >= maxWorkflowReservations || (!recovery && active && len(e.waiting[id]) >= 8) {
 		return nil, ErrAtCapacity
 	}
-	if len(e.reservations) == 0 {
+	if e.reservationCountLocked() == 0 {
 		e.drained = make(chan struct{})
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	reservation := &Reservation{executor: e, id: id, ctx: ctx, cancel: cancel}
-	e.reservations[id] = reservation
-	return reservation, nil
+	r := &Reservation{executor: e, id: id, ctx: ctx, cancel: cancel, ready: make(chan struct{}), execution: execution}
+	if active {
+		if e.waiting == nil {
+			e.waiting = make(map[string][]*Reservation)
+		}
+		e.waiting[id] = append(e.waiting[id], r)
+	} else {
+		e.reservations[id] = r
+		close(r.ready)
+	}
+	return r, nil
 }
-
 func (r *Reservation) Release() {
 	e := r.executor
 	r.cancel()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if !e.ownedLocked(r) {
+		return
+	}
 	if e.reservations[r.id] == r {
-		delete(e.reservations, r.id)
 		delete(e.workflowCancels, r.id)
-		if len(e.reservations) == 0 {
-			close(e.drained)
+		if pending := e.waiting[r.id]; len(pending) > 0 {
+			next := pending[0]
+			e.reservations[r.id] = next
+			e.waiting[r.id] = pending[1:]
+			close(next.ready)
+		} else {
+			delete(e.reservations, r.id)
+			delete(e.waiting, r.id)
+		}
+	} else {
+		for i, pending := range e.waiting[r.id] {
+			if pending == r {
+				e.waiting[r.id] = append(e.waiting[r.id][:i], e.waiting[r.id][i+1:]...)
+				break
+			}
 		}
 	}
+	if e.reservationCountLocked() == 0 {
+		close(e.drained)
+	}
 }
-
 func (r *Reservation) Execute(workflow *core.Workflow) error {
 	e := r.executor
+	select {
+	case <-r.ready:
+	default:
+		select {
+		case <-r.ctx.Done():
+			e.mu.RLock()
+			runID := r.run.ID
+			e.mu.RUnlock()
+			if runID != "" {
+				now := time.Now()
+				record := store.WorkflowToRecord(workflow)
+				record.Status, record.FinishedAt = string(core.WorkflowFailed), &now
+				ctx, cancel := persistenceContext(r.ctx)
+				defer cancel()
+				if err := e.store.FinishRun(ctx, record, store.RunCanceled, r.ctx.Err().Error()); err != nil {
+					return err
+				}
+				e.broadcastEvent(store.RunTransition(record, store.RunCanceled, r.ctx.Err().Error()))
+			}
+			return r.ctx.Err()
+		case <-r.ready:
+		}
+	}
+
 	e.mu.RLock()
 	run, artifacts := r.run, r.artifacts
 	e.mu.RUnlock()
@@ -119,6 +209,11 @@ func (e *Executor) StopAdmission() {
 	e.stopping = true
 	for _, reservation := range e.reservations {
 		reservation.cancel()
+	}
+	for _, pending := range e.waiting {
+		for _, reservation := range pending {
+			reservation.cancel()
+		}
 	}
 }
 

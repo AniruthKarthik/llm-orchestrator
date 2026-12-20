@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
@@ -60,8 +61,21 @@ func (s *Server) handleGetMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 
 	providerList := providers.CachedCatalog()
+	if s.shared {
+		providerList = []providers.ProviderInfo{}
+	}
 
 	tokenList, err := s.store.ReadTokenTotals(r.Context())
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	budget, err := s.store.GetBudgetSummary(r.Context(), time.Now().UTC())
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	alerts, unpriced, err := s.workspaceAlerts(r, tokenList, budget)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -78,8 +92,9 @@ func (s *Server) handleGetMetrics(w http.ResponseWriter, r *http.Request) {
 		droppedEvents = s.eb.Dropped()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"droppedLiveEvents":  droppedEvents,
-		"activeWorkflows":    metrics.Active,
+		"workspaceId":       s.store.WorkspaceID(),
+		"droppedLiveEvents": droppedEvents,
+		"activeWorkflows":   metrics.Active,
 		"completedWorkflows": metrics.Completed,
 		"failedWorkflows":    metrics.Failed,
 		"pendingWorkflows":   metrics.Pending,
@@ -89,6 +104,10 @@ func (s *Server) handleGetMetrics(w http.ResponseWriter, r *http.Request) {
 			"WAITING_FOR_APPROVAL": metrics.WaitingTasks},
 		"providersOnline": len(providerList),
 		"providers":       providerList,
+		"unpricedCalls":   max(budget.UnpricedCalls, len(unpriced)),
+		"unpricedModels":  unpriced,
+		"budget":          budget,
+		"alerts":          alerts,
 		"tokenUsage": map[string]any{
 			"totalPromptTokens":     totalPrompt,
 			"totalCompletionTokens": totalCompletion,

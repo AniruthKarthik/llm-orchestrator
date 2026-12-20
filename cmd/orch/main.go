@@ -163,10 +163,11 @@ func processApprovals(ctx context.Context, exec *executor.Executor, auto bool, i
 				}
 				approved := auto
 				if !auto {
-					fmt.Printf("\nApprove task %q? (y/N): ", approval.TaskName)
+					fmt.Printf("\nApprove task %q [%s %s] -> %s (scope: %s)?\n  Preview: %s\n(y/N): ",
+						approval.TaskName, approval.Category, approval.Operation, approval.Destination, approval.Scope, approval.Preview)
 					approved = input.Scan() && strings.EqualFold(strings.TrimSpace(input.Text()), "y")
 				}
-				if err := exec.DecideApproval(ctx, approval.WorkflowID, approval.TaskID, approval.ID, approved); err != nil {
+				if err := exec.DecideApproval(executor.WithActor(ctx, "cli"), approval.WorkflowID, approval.TaskID, approval.ID, approved); err != nil {
 					log.Printf("Approval %s: %v", approval.TaskID, err)
 				}
 			}

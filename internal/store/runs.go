@@ -40,24 +40,37 @@ type RunDetail struct {
 }
 
 type ApprovalRecord struct {
-	ID         string     `json:"id"`
-	RunID      string     `json:"runId"`
-	WorkflowID string     `json:"workflowId"`
-	TaskID     string     `json:"taskId"`
-	TaskName   string     `json:"taskName"`
-	Status     string     `json:"status"`
-	CreatedAt  time.Time  `json:"createdAt"`
-	DecidedAt  *time.Time `json:"decidedAt,omitempty"`
+	ID          string     `json:"id"`
+	RunID       string     `json:"runId"`
+	WorkflowID  string     `json:"workflowId"`
+	TaskID      string     `json:"taskId"`
+	TaskName    string     `json:"taskName"`
+	Status      string     `json:"status"`
+	ActionKey   string     `json:"actionKey,omitempty"`
+	Category    string     `json:"category,omitempty"`
+	Operation   string     `json:"operation,omitempty"`
+	Destination string     `json:"destination,omitempty"`
+	Scope       string     `json:"scope,omitempty"`
+	Preview     string     `json:"preview,omitempty"`
+	ParamDigest string     `json:"paramDigest,omitempty"`
+	RequestedBy string     `json:"requestedBy,omitempty"`
+	DecidedBy   string     `json:"decidedBy,omitempty"`
+	Reason      string     `json:"reason,omitempty"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	ExpiresAt   *time.Time `json:"expiresAt,omitempty"`
+	DecidedAt   *time.Time `json:"decidedAt,omitempty"`
 }
 
 const (
-	ApprovalPending  = "PENDING"
-	ApprovalApproved = "APPROVED"
-	ApprovalRejected = "REJECTED"
-	ApprovalExpired  = "EXPIRED"
+	ApprovalPending     = "PENDING"
+	ApprovalApproved    = "APPROVED"
+	ApprovalRejected    = "REJECTED"
+	ApprovalExpired     = "EXPIRED"
+	ApprovalInvalidated = "INVALIDATED"
 )
 
 type RunStore interface {
+	QueuedRuns(context.Context) ([]RunRecord, error)
 	CreateRun(context.Context, RunRecord, []TaskRecord, []ArtifactRecord) error
 	GetRun(context.Context, string) (RunDetail, error)
 	GetRunSummary(context.Context, string) (RunRecord, error)
@@ -69,6 +82,7 @@ type RunStore interface {
 	SaveAttempt(context.Context, TaskRecord) error
 	SaveApproval(context.Context, ApprovalRecord, TaskRecord) error
 	DecideRunApproval(context.Context, ApprovalRecord) error
+	ListApprovals(ctx context.Context, status string, limit int) ([]ApprovalRecord, error)
 	ListRunEvents(context.Context, string, int) ([]EventRecord, error)
 	ReadTrace(ctx context.Context, runID, after string, limit int, usageOnly bool) ([]EventRecord, error)
 	ListLegacyArtifacts(context.Context, string) ([]ArtifactRecord, error)
@@ -257,10 +271,75 @@ func TaskTransition(record TaskRecord) (events.Event, bool) {
 }
 
 func ApprovalTransition(record ApprovalRecord) events.Event {
-	event := events.NewEvent(events.TaskWaitingForApproval, record.WorkflowID, record.TaskID,
-		map[string]any{"approvalId": record.ID})
+	payload := map[string]any{"approvalId": record.ID}
+	if record.Category != "" {
+		payload["category"] = record.Category
+	}
+	if record.Operation != "" {
+		payload["operation"] = record.Operation
+	}
+	if record.Destination != "" {
+		payload["destination"] = record.Destination
+	}
+	if record.Scope != "" {
+		payload["scope"] = record.Scope
+	}
+	if record.Preview != "" {
+		payload["preview"] = record.Preview
+	}
+	if record.ParamDigest != "" {
+		payload["paramDigest"] = record.ParamDigest
+	}
+	if record.RequestedBy != "" {
+		payload["requestedBy"] = record.RequestedBy
+	}
+	if record.ExpiresAt != nil {
+		payload["expiresAt"] = record.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	event := events.NewEvent(events.TaskWaitingForApproval, record.WorkflowID, record.TaskID, payload)
 	event.ID, event.RunID, event.Timestamp = record.ID, record.RunID, record.CreatedAt
 	return event
+}
+
+func ApprovalDecisionEvent(record ApprovalRecord) events.Event {
+	payload := map[string]any{
+		"approvalId": record.ID,
+		"status":     record.Status,
+	}
+	if record.Category != "" {
+		payload["category"] = record.Category
+	}
+	if record.Operation != "" {
+		payload["operation"] = record.Operation
+	}
+	if record.Destination != "" {
+		payload["destination"] = record.Destination
+	}
+	if record.ParamDigest != "" {
+		payload["paramDigest"] = record.ParamDigest
+	}
+	if record.DecidedBy != "" {
+		payload["decidedBy"] = record.DecidedBy
+	}
+	if record.Reason != "" {
+		payload["reason"] = record.Reason
+	}
+	event := events.NewEvent(events.ApprovalDecided, record.WorkflowID, record.TaskID, payload)
+	event.ID = fmt.Sprintf("approval-decision-%x", sha256.Sum256([]byte(record.ID+"\x00"+record.Status)))
+	event.RunID = record.RunID
+	if record.DecidedAt != nil {
+		event.Timestamp = *record.DecidedAt
+	}
+	return event
+}
+
+func validApprovalDecision(status string) bool {
+	switch status {
+	case ApprovalApproved, ApprovalRejected, ApprovalExpired, ApprovalInvalidated:
+		return true
+	default:
+		return false
+	}
 }
 
 func transitionID(runID, taskID string, kind events.EventType) string {

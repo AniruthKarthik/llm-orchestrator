@@ -20,27 +20,38 @@ func NewAuditLogger(s store.Store) *AuditLogger {
 }
 
 func (l *AuditLogger) Handle(event events.Event) {
+	event.Payload = RedactPayload(event.Payload)
 	record := store.EventToRecord(event)
+	record.Message = RedactString(record.Message)
 	if event.RunID == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if err := l.store.SaveEvent(ctx, record); err != nil {
 			slog.Error("audit persist failed",
+				"workspace_id", l.store.WorkspaceID(),
 				"event_type", string(event.Type),
 				"workflow_id", event.WorkflowID,
 				"task_id", event.TaskID,
-				"error", err,
+				"error", RedactString(err.Error()),
 			)
 		}
 	}
 
-	slog.Info("audit",
+	attrs := []any{
+		"workspace_id", l.store.WorkspaceID(),
 		"event_type", string(event.Type),
 		"workflow_id", event.WorkflowID,
+		"run_id", event.RunID,
 		"task_id", event.TaskID,
 		"severity", record.Severity,
 		"message", record.Message,
 		"timestamp", event.Timestamp.Format("2006-01-02T15:04:05Z07:00"),
-		"payload", event.Payload,
-	)
+	}
+	for _, field := range []string{"actor", "provider", "model", "attempt", "actionKey", "idempotencyKey"} {
+		if val, ok := event.Payload[field]; ok && val != "" {
+			attrs = append(attrs, field, val)
+		}
+	}
+	attrs = append(attrs, "payload", event.Payload)
+	slog.Info("audit", attrs...)
 }

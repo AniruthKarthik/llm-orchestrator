@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { useWsContext } from '@/context/WsContext';
-import { GitBranch, Activity, Box, ShieldCheck, Cpu, Loader2 } from 'lucide-react';
+import { GitBranch, Activity, Box, ShieldCheck, Cpu, Loader2, AlertTriangle, Download } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { cn } from '@/lib/utils';
 
@@ -80,6 +80,75 @@ export default function DashboardPage() {
           </div>
         ))}
       </div>
+
+      {metrics?.alerts && metrics.alerts.length > 0 && (
+        <section className="rounded-lg border border-amber-500/30 bg-card p-4 space-y-2">
+          <h2 className="flex items-center gap-2 text-sm font-semibold">
+            <AlertTriangle size={16} className="text-amber-500" /> Operational alerts
+          </h2>
+          <ul className="space-y-1.5 text-xs">
+            {metrics.alerts.map((alert) => (
+              <li key={alert.code} className="flex flex-wrap items-center gap-2">
+                <span className={cn(
+                  'rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase',
+                  alert.severity === 'critical' ? 'bg-red-500/15 text-red-600'
+                    : alert.severity === 'warning' ? 'bg-amber-500/15 text-amber-700'
+                    : 'bg-blue-500/15 text-blue-600'
+                )}>
+                  {alert.severity}
+                </span>
+                <span className="font-mono font-medium">{alert.code}</span>
+                <span className="text-muted-foreground">{alert.message} ({alert.count})</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {metrics?.budget && (
+        <section className="rounded-lg border border-border bg-card p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">Budget & usage ({metrics.budget.day})</h2>
+            <div className="flex items-center gap-3 text-xs">
+              <a href="/api/v1/metrics/export" target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary hover:underline">
+                <Download size={12} /> JSON export
+              </a>
+              <a href="/api/v1/metrics/export?format=prometheus" target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary hover:underline">
+                <Download size={12} /> Prometheus export
+              </a>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <div className="rounded border border-border p-3">
+              <div className="text-muted-foreground">Active runs</div>
+              <div className="text-lg font-bold">
+                {metrics.budget.activeRuns}{metrics.budget.policy.maxConcurrentRuns > 0 ? ` / ${metrics.budget.policy.maxConcurrentRuns}` : ''}
+              </div>
+            </div>
+            <div className="rounded border border-border p-3">
+              <div className="text-muted-foreground">Tokens (used + reserved)</div>
+              <div className="text-lg font-bold">
+                {(metrics.budget.usedTokens + metrics.budget.reservedTokens).toLocaleString()}
+                {metrics.budget.policy.maxTokensPerDay > 0 ? ` / ${metrics.budget.policy.maxTokensPerDay.toLocaleString()}` : ''}
+              </div>
+            </div>
+            <div className="rounded border border-border p-3">
+              <div className="text-muted-foreground">Spend USD (used + reserved)</div>
+              <div className="text-lg font-bold">
+                ${((metrics.budget.usedUsdMicros + metrics.budget.reservedUsdMicros) / 1_000_000).toFixed(4)}
+                {metrics.budget.policy.maxSpendUsdMicros > 0 ? ` / $${(metrics.budget.policy.maxSpendUsdMicros / 1_000_000).toFixed(2)}` : ''}
+              </div>
+            </div>
+            <div className="rounded border border-border p-3">
+              <div className="text-muted-foreground">Unpriced calls / models</div>
+              <div className="text-lg font-bold">{metrics.unpricedCalls ?? 0}</div>
+              {metrics.unpricedModels && metrics.unpricedModels.length > 0 && (
+                <div className="truncate text-[11px] text-muted-foreground">{metrics.unpricedModels.join(', ')}</div>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Summary stats */}

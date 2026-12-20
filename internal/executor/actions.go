@@ -1,0 +1,512 @@
+package executor
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
+)
+
+const (
+	defaultApprovalTTL = 24 * time.Hour
+	maxPreviewBytes    = 1024
+	maxPreviewKeys     = 20
+	maxPreviewString   = 160
+	maxReasonLen       = 512
+)
+
+var (
+	ErrApprovalExpired     = store.ErrApprovalExpired
+	ErrApprovalInvalidated = fmt.Errorf("%w: action parameters changed after approval", store.ErrConflict)
+	ErrOutcomeUncertain    = errors.New("external action outcome is uncertain")
+	ErrNotApplied          = errors.New("action did not apply side effect")
+)
+
+// SideEffectReconciler lets a worker verify whether an interrupted or ambiguous
+// prior attempt actually applied its external or durable side effect.
+type SideEffectReconciler interface {
+	Reconcile(ctx context.Context, task *core.Task, inputs map[string]any, execCtx *ExecutionContext, effect store.ActionEffect) (applied bool, externalRef string, result map[string]any, err error)
+}
+
+type ActionDescriptor struct {
+	ActionKey      string
+	IdempotencyKey string
+	Category       string
+	Operation      string
+	Destination    string
+	Scope          string
+	Preview        string
+	ParamDigest    string
+	RequestedBy    string
+	ExpiresAt      *time.Time
+	Governed       bool
+}
+
+func resolveRootRunID(ctx context.Context, s store.Store, runID string) string {
+	if runID == "" {
+		return ""
+	}
+	current := runID
+	seen := map[string]bool{current: true}
+	for range 64 {
+		summary, err := s.GetRunSummary(ctx, current)
+		if err != nil || summary.ParentID == "" || seen[summary.ParentID] {
+			return current
+		}
+		seen[summary.ParentID] = true
+		current = summary.ParentID
+	}
+	return current
+}
+
+func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext, workflow *core.Workflow, task *core.Task, inputs map[string]any, iteration *int) (ActionDescriptor, error) {
+	ws := e.store.WorkspaceID()
+	rootRunID := task.RunID
+	requestedBy := ""
+	if execCtx != nil {
+		if execCtx.rootRunID != "" {
+			rootRunID = execCtx.rootRunID
+		}
+		requestedBy = execCtx.requestedBy
+	}
+	desc := ActionDescriptor{
+		Category:    "task",
+		Operation:   task.Name,
+		Destination: "workspace:" + ws + "/task/" + task.ID,
+		Scope:       "workspace:" + ws,
+		RequestedBy: requestedBy,
+	}
+	explicitKey := ""
+	ttl := defaultApprovalTTL
+	if task.Options != nil && task.Options.Action != nil {
+		policy := task.Options.Action
+		desc.Governed = true
+		desc.Category = policy.Category
+		if policy.Operation != "" {
+			desc.Operation = policy.Operation
+		}
+		if policy.Destination != "" {
+			desc.Destination = policy.Destination
+		}
+		if policy.Scope != "" {
+			desc.Scope = policy.Scope
+		} else {
+			desc.Scope = "workspace:" + ws + ":action:" + policy.Category
+		}
+		explicitKey = policy.IdempotencyKey
+		if policy.ApprovalTTLMs > 0 {
+			ttl = time.Duration(policy.ApprovalTTLMs) * time.Millisecond
+		}
+	}
+
+	previewData := sanitizeMap(task.Input, 0)
+	digestPayload := map[string]any{
+		"input": task.Input,
+	}
+	if deps, ok := inputs["dep_outputs"]; ok && (task.Options == nil || task.Options.Action == nil || task.Input["fromTask"] != nil) {
+		if depMap, ok := deps.(map[string]any); ok && len(depMap) > 0 {
+			// Include referenced dependency content in the digest for governed actions.
+			if desc.Governed || task.Name == "file.create" || task.Name == "file.write" {
+				digestPayload["dep_outputs"] = depMap
+			}
+		}
+	}
+	if iteration != nil {
+		digestPayload["iteration_index"] = *iteration
+		digestPayload["iteration_item"] = inputs["iteration_item"]
+		previewData["iteration_index"] = *iteration
+		previewData["iteration_item"] = sanitizeValue("", inputs["iteration_item"], 1)
+	}
+
+	isFileWrite := task.AgentID == "" && task.Provider == "" && (task.Name == "file.create" || task.Name == "file.write")
+	if isFileWrite {
+		desc.Governed = true
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "file"
+			desc.Operation = task.Name
+			desc.Scope = "workspace:" + ws + ":file:write"
+		}
+		mut, err := prepareFileMutation(ctx, e.store, task, inputs, execCtx, task.Name)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			if task.Name == "file.create" {
+				desc.Destination = "workspace:" + ws + "/files"
+			} else {
+				desc.Destination = fmt.Sprintf("workspace:%s/files/%s@v%d", ws, mut.handle.ID, mut.expected+1)
+			}
+		}
+		shaPrefix := mut.sha256Hex
+		if len(shaPrefix) > 16 {
+			shaPrefix = shaPrefix[:16]
+		}
+		previewData = map[string]any{
+			"name":          mut.name,
+			"mediaType":     mut.mediaType,
+			"sizeBytes":     len(mut.data),
+			"sha256Prefix":  shaPrefix,
+			"targetFileId":  mut.handle.ID,
+			"targetVersion": mut.expected + 1,
+		}
+		if mut.fromTask != "" {
+			previewData["fromTask"] = mut.fromTask
+		}
+		digestPayload = map[string]any{
+			"fileId":          mut.handle.ID,
+			"expectedVersion": mut.expected,
+			"name":            mut.name,
+			"mediaType":       mut.mediaType,
+			"size":            len(mut.data),
+			"sha256":          mut.sha256Hex,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
+	} else if task.Provider != "" || task.AgentID != "" {
+		provider, model := task.Provider, task.Model
+		if task.AgentID != "" && execCtx != nil {
+			if selected, ok := execCtx.configuredAgents[task.AgentID]; ok && selected.registry != nil {
+				if ag, found := selected.registry.Get(task.AgentID); found {
+					provider, model = ag.Provider, ag.Model
+				}
+			}
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "spend"
+			desc.Operation = "llm.generate"
+			if provider != "" {
+				desc.Destination = "provider:" + provider + "/" + model
+			} else {
+				desc.Destination = "provider:routed"
+			}
+			if task.Options != nil && task.Options.Credential != "" {
+				desc.Scope = "workspace:" + ws + ":credential:" + task.Options.Credential
+			} else if provider != "" {
+				desc.Scope = "workspace:" + ws + ":provider:" + provider + ":generate"
+			}
+		}
+		digestPayload["provider"] = provider
+		digestPayload["model"] = model
+		if task.Options != nil {
+			digestPayload["credential"] = task.Options.Credential
+			if task.Options.Context != nil {
+				digestPayload["context"] = task.Options.Context
+			}
+			if len(task.Options.Images) > 0 {
+				digestPayload["imageCount"] = len(task.Options.Images)
+				imgDigests := make([]string, len(task.Options.Images))
+				for i, img := range task.Options.Images {
+					sum := sha256.Sum256([]byte(img.MIMEType + ":" + img.Base64))
+					imgDigests[i] = hex.EncodeToString(sum[:])
+				}
+				digestPayload["images"] = imgDigests
+			}
+		}
+		previewData["provider"] = provider
+		previewData["model"] = model
+		if task.Options != nil && task.Options.Credential != "" {
+			previewData["credentialId"] = task.Options.Credential
+		}
+		if task.Options != nil && len(task.Options.Images) > 0 {
+			previewData["imageCount"] = len(task.Options.Images)
+		}
+	}
+
+	digest, err := computeParamDigest(desc.Category, desc.Operation, desc.Destination, desc.Scope, digestPayload)
+	if err != nil {
+		return ActionDescriptor{}, fmt.Errorf("hash action parameters: %w", err)
+	}
+	desc.ParamDigest = digest
+	desc.Preview = encodePreview(previewData)
+	iterPart := ""
+	if iteration != nil {
+		iterPart = fmt.Sprintf("%d", *iteration)
+	}
+	desc.ActionKey = fmt.Sprintf("act-%x", sha256.Sum256([]byte(rootRunID+"\x00"+task.ID+"\x00"+iterPart+"\x00"+desc.Operation)))
+	if explicitKey != "" {
+		desc.IdempotencyKey = fmt.Sprintf("act-%x", sha256.Sum256([]byte("explicit\x00"+workflow.ID+"\x00"+task.ID+"\x00"+iterPart+"\x00"+explicitKey)))
+	} else if rootRunID != "" {
+		desc.IdempotencyKey = fmt.Sprintf("act-%x", sha256.Sum256([]byte("run\x00"+rootRunID+"\x00"+task.ID+"\x00"+iterPart+"\x00"+desc.Operation+"\x00"+desc.ParamDigest)))
+	} else {
+		desc.IdempotencyKey = "act-" + core.NewID()
+	}
+	expires := time.Now().UTC().Add(ttl)
+	desc.ExpiresAt = &expires
+	return desc, nil
+}
+
+func computeParamDigest(category, operation, destination, scope string, params any) (string, error) {
+	raw, err := json.Marshal(struct {
+		Category    string `json:"category"`
+		Operation   string `json:"operation"`
+		Destination string `json:"destination"`
+		Scope       string `json:"scope"`
+		Params      any    `json:"params"`
+	}{category, operation, destination, scope, params})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func isSensitiveKey(key string) bool {
+	lower := strings.ToLower(key)
+	for _, marker := range []string{
+		"secret", "token", "password", "passwd", "api_key", "apikey",
+		"authorization", "credential", "private_key", "cookie", "signature",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeMap(input map[string]any, depth int) map[string]any {
+	out := make(map[string]any)
+	if len(input) == 0 || depth > 4 {
+		return out
+	}
+	keys := slices.Sorted(maps.Keys(input))
+	shown := 0
+	for _, key := range keys {
+		if key == "dep_outputs" {
+			continue
+		}
+		if shown >= maxPreviewKeys {
+			out["..."] = fmt.Sprintf("%d more fields", len(keys)-shown)
+			break
+		}
+		out[key] = sanitizeValue(key, input[key], depth+1)
+		shown++
+	}
+	return out
+}
+
+func sanitizeValue(key string, value any, depth int) any {
+	if isSensitiveKey(key) {
+		return "[REDACTED]"
+	}
+	if strings.EqualFold(key, "base64") {
+		if s, ok := value.(string); ok {
+			return fmt.Sprintf("[REDACTED: %d chars]", len(s))
+		}
+		return "[REDACTED]"
+	}
+	if depth > 4 {
+		return "[TRUNCATED]"
+	}
+	switch v := value.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if strings.HasPrefix(strings.ToLower(trimmed), "bearer ") {
+			return "Bearer [REDACTED]"
+		}
+		if len(v) > maxPreviewString {
+			return v[:maxPreviewString] + "..."
+		}
+		return v
+	case map[string]any:
+		return sanitizeMap(v, depth)
+	case []any:
+		limit := min(len(v), 5)
+		items := make([]any, 0, limit+1)
+		for i := range limit {
+			items = append(items, sanitizeValue("", v[i], depth+1))
+		}
+		if len(v) > limit {
+			items = append(items, fmt.Sprintf("... %d more", len(v)-limit))
+		}
+		return items
+	default:
+		return v
+	}
+}
+
+func encodePreview(data map[string]any) string {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return "{}"
+	}
+	if len(raw) > maxPreviewBytes {
+		return string(raw[:maxPreviewBytes-3]) + "..."
+	}
+	return string(raw)
+}
+
+func validateReason(reason string) (string, error) {
+	trimmed := strings.TrimSpace(reason)
+	if len(trimmed) > maxReasonLen || strings.IndexFunc(trimmed, unicode.IsControl) >= 0 {
+		return "", fmt.Errorf("%w: reason must be at most %d characters without control characters", store.ErrInvalid, maxReasonLen)
+	}
+	return trimmed, nil
+}
+
+func (e *Executor) taskReconciler(task *core.Task) SideEffectReconciler {
+	if task.AgentID != "" || task.Provider != "" {
+		return nil
+	}
+	worker, ok := e.registry.Get(task.Name)
+	if !ok {
+		return nil
+	}
+	reconciler, _ := worker.(SideEffectReconciler)
+	return reconciler
+}
+
+func (e *Executor) executeGovernedItem(
+	ctx context.Context, execCtx *ExecutionContext, workflow *core.Workflow, task *core.Task,
+	handler TaskHandler, inputs map[string]any, iteration *int, preApproved *Approval,
+) (map[string]any, error) {
+	desc, err := e.describeAction(ctx, execCtx, workflow, task, inputs, iteration)
+	if err != nil {
+		return nil, err
+	}
+	var approval *Approval
+	if preApproved != nil {
+		approval = preApproved
+	} else if task.RequiresApproval {
+		approved, err := e.waitForApproval(ctx, workflow.ID, task, desc)
+		if err != nil {
+			return nil, err
+		}
+		approval = &approved
+	}
+	if approval != nil {
+		if approval.ExpiresAt != nil && !time.Now().Before(*approval.ExpiresAt) {
+			e.invalidateOrExpireApproval(ctx, *approval, store.ApprovalExpired, "approval expired before execution")
+			return nil, ErrApprovalExpired
+		}
+		liveDesc, err := e.describeAction(ctx, execCtx, workflow, task, inputs, iteration)
+		if err != nil {
+			return nil, err
+		}
+		if approval.ParamDigest != "" && liveDesc.ParamDigest != approval.ParamDigest {
+			e.invalidateOrExpireApproval(ctx, *approval, store.ApprovalInvalidated, "action parameters changed after approval")
+			return nil, ErrApprovalInvalidated
+		}
+		desc = liveDesc
+	}
+	if !desc.Governed || task.RunID == "" {
+		return e.executeWithRetry(ctx, execCtx, workflow.ID, task, handler, inputs, iteration)
+	}
+
+	approvalID := ""
+	if approval != nil {
+		approvalID = approval.ID
+	}
+	effectReq := store.ActionEffect{
+		IdempotencyKey: desc.IdempotencyKey,
+		RunID:          task.RunID,
+		WorkflowID:     workflow.ID,
+		TaskID:         task.ID,
+		ApprovalID:     approvalID,
+		Category:       desc.Category,
+		Operation:      desc.Operation,
+		Destination:    desc.Destination,
+		Scope:          desc.Scope,
+		ParamDigest:    desc.ParamDigest,
+		RequestedBy:    desc.RequestedBy,
+	}
+	existing, proceed, err := e.store.BeginActionEffect(ctx, effectReq)
+	if errors.Is(err, store.ErrEffectUncertain) {
+		reconciler := e.taskReconciler(task)
+		if reconciler == nil {
+			return nil, fmt.Errorf("%w: %s", store.ErrEffectUncertain, existing.IdempotencyKey)
+		}
+		applied, extRef, result, recErr := reconciler.Reconcile(ctx, task, inputs, execCtx, existing)
+		if recErr != nil {
+			return nil, fmt.Errorf("%w: reconciliation failed: %v", store.ErrEffectUncertain, recErr)
+		}
+		persist, cancel := persistenceContext(ctx)
+		if applied {
+			_, finErr := e.store.FinishActionEffect(persist, existing.IdempotencyKey, store.EffectSucceeded, extRef, result, "")
+			cancel()
+			if finErr != nil {
+				return nil, finErr
+			}
+			return result, nil
+		}
+		_, finErr := e.store.FinishActionEffect(persist, existing.IdempotencyKey, store.EffectFailed, "", nil, "reconciled as not applied")
+		cancel()
+		if finErr != nil {
+			return nil, finErr
+		}
+		existing, proceed, err = e.store.BeginActionEffect(ctx, effectReq)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !proceed {
+		if len(existing.Result) == 0 && existing.Status == store.EffectResolved && existing.Resolution == store.ResolutionApplied {
+			return map[string]any{"reconciled": true, "resolution": store.ResolutionApplied, "externalRef": existing.ExternalRef}, nil
+		}
+		return core.DeepCopyMap(existing.Result), nil
+	}
+
+	// Execute once under the effect ledger; ambiguous failures stop retries and pause for review.
+	execErrCtx := context.WithValue(ctx, governedActionKey{}, true)
+	output, execErr := e.executeWithRetry(execErrCtx, execCtx, workflow.ID, task, handler, inputs, iteration)
+	persist, cancel := persistenceContext(ctx)
+	defer cancel()
+	if execErr == nil {
+		extRef := extractExternalRef(output)
+		if _, finErr := e.store.FinishActionEffect(persist, desc.IdempotencyKey, store.EffectSucceeded, extRef, output, ""); finErr != nil {
+			return nil, finErr
+		}
+		return output, nil
+	}
+	if errors.Is(execErr, ErrNotApplied) {
+		_, finErr := e.store.FinishActionEffect(persist, desc.IdempotencyKey, store.EffectFailed, "", nil, execErr.Error())
+		return nil, errors.Join(execErr, finErr)
+	}
+	updated, finErr := e.store.FinishActionEffect(persist, desc.IdempotencyKey, store.EffectUncertain, "", nil, execErr.Error())
+	if finErr == nil {
+		ev := events.NewEvent(events.ActionUncertain, updated.WorkflowID, updated.TaskID, map[string]any{
+			"workspace_id":   e.store.WorkspaceID(),
+			"actor":          updated.RequestedBy,
+			"actionKey":      desc.ActionKey,
+			"idempotencyKey": updated.IdempotencyKey,
+			"category":       updated.Category,
+			"operation":      updated.Operation,
+			"destination":    updated.Destination,
+			"attempt":        task.Attempt,
+			"error":          observer.RedactString(updated.Error),
+		})
+		ev.ID, ev.RunID, ev.Timestamp = core.NewID(), updated.RunID, updated.UpdatedAt
+		e.broadcastEvent(ev)
+	}
+	return nil, errors.Join(fmt.Errorf("%w: %v", store.ErrEffectUncertain, execErr), finErr)
+}
+
+type governedActionKey struct{}
+
+func extractExternalRef(output map[string]any) string {
+	if ref, ok := output["externalRef"].(string); ok && len(ref) <= 256 {
+		return ref
+	}
+	if raw, ok := output["file"].(core.FileHandle); ok && raw.ID != "" {
+		return fmt.Sprintf("%s@v%d", raw.ID, raw.Version)
+	}
+	if raw, ok := output["file"].(map[string]any); ok {
+		if id, ok := raw["id"].(string); ok && id != "" {
+			return fmt.Sprintf("%s@v%v", id, raw["version"])
+		}
+	}
+	return ""
+}

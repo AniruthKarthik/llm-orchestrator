@@ -9,6 +9,10 @@ const (
 
 	TaskStarted            EventType = "TASK_STARTED"
 	TaskWaitingForApproval EventType = "TASK_WAITING_FOR_APPROVAL"
+	ApprovalDecided        EventType = "APPROVAL_DECIDED"
+	ActionUncertain        EventType = "ACTION_UNCERTAIN"
+	ActionResolved         EventType = "ACTION_RESOLVED"
+	BudgetExhausted        EventType = "BUDGET_EXHAUSTED"
 	TaskSkipped            EventType = "TASK_SKIPPED"
 	TaskCanceled           EventType = "TASK_CANCELED"
 	TaskRetried            EventType = "TASK_RETRIED"

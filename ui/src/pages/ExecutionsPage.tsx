@@ -26,6 +26,29 @@ interface Approval {
   workflowId: string;
   taskId: string;
   taskName: string;
+  category?: string;
+  operation?: string;
+  destination?: string;
+  scope?: string;
+  preview?: string;
+  paramDigest?: string;
+  requestedBy?: string;
+  expiresAt?: string;
+}
+
+interface ActionEffect {
+  idempotencyKey: string;
+  runId: string;
+  workflowId: string;
+  taskId: string;
+  category: string;
+  operation: string;
+  destination?: string;
+  scope?: string;
+  status: string;
+  externalRef?: string;
+  error?: string;
+  attempts: number;
 }
 
 export default function ExecutionsPage() {
@@ -35,6 +58,11 @@ export default function ExecutionsPage() {
   const { providers, fetchProviders } = useWorkflowStore();
   const [approving, setApproving] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
+  const [uncertainEffects, setUncertainEffects] = useState<ActionEffect[]>([]);
+  const [effectRefs, setEffectRefs] = useState<Record<string, string>>({});
+  const [effectReasons, setEffectReasons] = useState<Record<string, string>>({});
+  const [resolving, setResolving] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
   const [historyEvents, setHistoryEvents] = useState<WsEvent[]>([]);
@@ -75,8 +103,14 @@ export default function ExecutionsPage() {
   }, [isConnected]);
 
   const refreshApprovals = useCallback(async (signal?: AbortSignal) => {
-    const { data } = await api.get<Approval[]>('/approvals', { signal });
-    if (!signal?.aborted) setApprovals(data);
+    const [pendingRes, effectsRes] = await Promise.all([
+      api.get<Approval[]>('/approvals', { signal }),
+      api.get<ActionEffect[]>('/effects', { params: { status: 'UNCERTAIN' }, signal }),
+    ]);
+    if (!signal?.aborted) {
+      setApprovals(pendingRes.data);
+      setUncertainEffects(effectsRes.data);
+    }
   }, []);
 
   useEffect(() => {
@@ -105,12 +139,34 @@ export default function ExecutionsPage() {
     try {
       const workflowId = encodeURIComponent(approval.workflowId);
       const taskId = encodeURIComponent(approval.taskId);
-      await api.post(`/workflows/${workflowId}/tasks/${taskId}/${decision}`, { approvalId: approval.id });
+      const reason = approvalNotes[approval.id]?.trim() || undefined;
+      await api.post(`/workflows/${workflowId}/tasks/${taskId}/${decision}`, {
+        approvalId: approval.id,
+        paramDigest: approval.paramDigest,
+        reason,
+      });
       setApprovals((current) => current.filter((item) => item.id !== approval.id));
     } catch (error) {
       setApprovalError(error instanceof Error ? error.message : 'Approval decision failed');
     } finally {
       setApproving(null);
+    }
+  };
+
+  const resolveEffect = async (effect: ActionEffect, resolution: 'applied' | 'not_applied') => {
+    setResolving(effect.idempotencyKey);
+    setApprovalError(null);
+    try {
+      await api.post(`/effects/${encodeURIComponent(effect.idempotencyKey)}/resolve`, {
+        resolution,
+        externalRef: effectRefs[effect.idempotencyKey]?.trim() || undefined,
+        reason: effectReasons[effect.idempotencyKey]?.trim() || undefined,
+      });
+      setUncertainEffects((current) => current.filter((item) => item.idempotencyKey !== effect.idempotencyKey));
+    } catch (error) {
+      setApprovalError(error instanceof Error ? error.message : 'Could not resolve uncertain action');
+    } finally {
+      setResolving(null);
     }
   };
 
@@ -131,6 +187,7 @@ export default function ExecutionsPage() {
   };
 
   const visibleApprovals = runId ? approvals.filter((approval) => approval.runId === runId) : approvals;
+  const visibleEffects = runId ? uncertainEffects.filter((effect) => effect.runId === runId) : uncertainEffects;
   const { totalEvents, visibleEvents } = getExecutionEvents(historyEvents, events, filter);
 
   const getPayload = (payload: unknown): Record<string, unknown> => {
@@ -179,16 +236,88 @@ export default function ExecutionsPage() {
       )}
 
       {visibleApprovals.length > 0 && (
-        <section className="rounded-lg border border-amber-500/30 bg-card p-4">
+        <section className="rounded-lg border border-amber-500/30 bg-card p-4 space-y-3">
           <h2 className="flex items-center gap-2 text-sm font-semibold">
             <ShieldCheck size={16} /> Pending approvals
           </h2>
           {visibleApprovals.map((approval) => (
-            <div key={approval.id} className="mt-3 flex items-center justify-between gap-4 text-sm">
-              <span>{approval.taskName} <span className="text-muted-foreground">{approval.workflowId}</span></span>
-              <div className="flex gap-2">
-                <button disabled={approving !== null} onClick={() => decide(approval, 'reject')} className="rounded border px-2 py-1">Reject</button>
-                <button disabled={approving !== null} onClick={() => decide(approval, 'approve')} className="rounded bg-amber-500 px-2 py-1 text-amber-950">Approve</button>
+            <div key={approval.id} className="rounded border border-border p-3 space-y-2 text-xs">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 text-sm">
+                    <span className="font-medium">{approval.taskName}</span>
+                    {approval.category && (
+                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-700 dark:text-amber-400">
+                        {approval.category}
+                      </span>
+                    )}
+                    {approval.operation && <span className="font-mono text-xs text-foreground">{approval.operation}</span>}
+                    <span className="text-xs text-muted-foreground">{approval.workflowId}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
+                    {approval.destination && <span>Destination: <span className="font-mono text-foreground">{approval.destination}</span></span>}
+                    {approval.scope && <span>Scope: <span className="font-mono text-foreground">{approval.scope}</span></span>}
+                    {approval.requestedBy && <span>Requested by: {approval.requestedBy}</span>}
+                    {approval.expiresAt && <span>Expires: {new Date(approval.expiresAt).toLocaleString()}</span>}
+                  </div>
+                </div>
+                <div className="flex gap-2 shrink-0">
+                  <button disabled={approving !== null} onClick={() => decide(approval, 'reject')} className="rounded border px-2.5 py-1 text-xs">Reject</button>
+                  <button disabled={approving !== null} onClick={() => decide(approval, 'approve')} className="rounded bg-amber-500 px-2.5 py-1 text-xs font-medium text-amber-950">Approve</button>
+                </div>
+              </div>
+              {approval.preview && (
+                <pre className="overflow-auto rounded bg-muted p-2 font-mono text-[11px] whitespace-pre-wrap break-all">{approval.preview}</pre>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  placeholder="Optional decision note..."
+                  aria-label={`Decision note for ${approval.taskName}`}
+                  value={approvalNotes[approval.id] ?? ''}
+                  onChange={(e) => setApprovalNotes((current) => ({ ...current, [approval.id]: e.target.value }))}
+                  className="h-7 flex-1 min-w-[180px] rounded border border-border bg-background px-2 text-xs"
+                />
+                {approval.paramDigest && (
+                  <span className="font-mono text-[10px] text-muted-foreground">digest {approval.paramDigest.slice(0, 12)}</span>
+                )}
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {visibleEffects.length > 0 && (
+        <section className="rounded-lg border border-red-500/30 bg-card p-4 space-y-3">
+          <h2 className="flex items-center gap-2 text-sm font-semibold">
+            <AlertTriangle size={16} className="text-red-500" /> Uncertain actions requiring review
+          </h2>
+          {visibleEffects.map((effect) => (
+            <div key={effect.idempotencyKey} className="rounded border border-border p-3 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-red-600">{effect.category}</span>
+                <span className="font-mono font-medium">{effect.operation}</span>
+                {effect.destination && <span className="text-muted-foreground">→ {effect.destination}</span>}
+                <span className="text-muted-foreground">attempts: {effect.attempts}</span>
+              </div>
+              {effect.error && <p className="text-red-600 break-words">{effect.error}</p>}
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  placeholder="External reference (optional)"
+                  value={effectRefs[effect.idempotencyKey] ?? ''}
+                  onChange={(e) => setEffectRefs((current) => ({ ...current, [effect.idempotencyKey]: e.target.value }))}
+                  className="h-7 rounded border border-border bg-background px-2 text-xs"
+                />
+                <input
+                  type="text"
+                  placeholder="Verification note"
+                  value={effectReasons[effect.idempotencyKey] ?? ''}
+                  onChange={(e) => setEffectReasons((current) => ({ ...current, [effect.idempotencyKey]: e.target.value }))}
+                  className="h-7 flex-1 min-w-[160px] rounded border border-border bg-background px-2 text-xs"
+                />
+                <button disabled={resolving !== null} onClick={() => resolveEffect(effect, 'not_applied')} className="rounded border px-2.5 py-1 text-xs">Mark not applied</button>
+                <button disabled={resolving !== null} onClick={() => resolveEffect(effect, 'applied')} className="rounded bg-primary px-2.5 py-1 text-xs text-primary-foreground">Mark applied</button>
               </div>
             </div>
           ))}

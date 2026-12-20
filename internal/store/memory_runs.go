@@ -77,6 +77,7 @@ func (m *MemoryStore) GetRun(ctx context.Context, id string) (RunDetail, error) 
 	}
 	for _, approval := range r.approvals {
 		approval.DecidedAt = copyTime(approval.DecidedAt)
+		approval.ExpiresAt = copyTime(approval.ExpiresAt)
 		result.Approvals = append(result.Approvals, approval)
 	}
 	sort.Slice(result.Tasks, func(i, j int) bool { return result.Tasks[i].ID < result.Tasks[j].ID })
@@ -177,6 +178,12 @@ func (m *MemoryStore) FinishRun(ctx context.Context, workflow WorkflowRecord, st
 				r.approvals[id] = approval
 			}
 		}
+		for key, effect := range m.effects {
+			if effect.RunID == workflow.RunID && effect.Status == EffectPending {
+				effect.Status, effect.Error, effect.UpdatedAt = EffectUncertain, message, *workflow.FinishedAt
+				m.effects[key] = effect
+			}
+		}
 	}
 	if r.record.Projected && m.workflows[workflow.ID].RunID == workflow.RunID {
 		m.workflows[workflow.ID] = copyWorkflow(workflow)
@@ -192,7 +199,7 @@ func (m *MemoryStore) InterruptRuns(ctx context.Context) (int, error) {
 	}
 	now, count := time.Now(), 0
 	for _, r := range m.runs {
-		if r.record.Status != RunRunning && r.record.Status != RunQueued {
+		if r.record.Status != RunRunning {
 			continue
 		}
 		count++
@@ -218,6 +225,18 @@ func (m *MemoryStore) InterruptRuns(ctx context.Context) (int, error) {
 			if approval.Status == ApprovalPending {
 				approval.Status, approval.DecidedAt = ApprovalExpired, &now
 				r.approvals[id] = approval
+			}
+		}
+		for key, effect := range m.effects {
+			if effect.RunID == r.record.ID && effect.Status == EffectPending {
+				effect.Status, effect.Error, effect.UpdatedAt = EffectUncertain, interruptionMessage, now
+				m.effects[key] = effect
+			}
+		}
+		for id, res := range m.reservations {
+			if res.RunID == r.record.ID && res.Status == ReservationReserved {
+				res.Status, res.UpdatedAt = ReservationReleased, now
+				m.reservations[id] = res
 			}
 		}
 		wf := m.workflows[r.record.WorkflowID]
@@ -302,6 +321,7 @@ func (m *MemoryStore) SaveApproval(ctx context.Context, approval ApprovalRecord,
 		return ErrConflict
 	}
 	approval.DecidedAt = copyTime(approval.DecidedAt)
+	approval.ExpiresAt = copyTime(approval.ExpiresAt)
 	r.approvals[approval.ID] = approval
 	m.setRunTaskLocked(r, task)
 	m.appendEventLocked(EventToRecord(ApprovalTransition(approval)))
@@ -309,6 +329,9 @@ func (m *MemoryStore) SaveApproval(ctx context.Context, approval ApprovalRecord,
 }
 
 func (m *MemoryStore) DecideRunApproval(ctx context.Context, approval ApprovalRecord) error {
+	if !validApprovalDecision(approval.Status) {
+		return fmt.Errorf("%w: invalid approval status", ErrInvalid)
+	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -319,12 +342,52 @@ func (m *MemoryStore) DecideRunApproval(ctx context.Context, approval ApprovalRe
 		return ErrConflict
 	}
 	previous, ok := r.approvals[approval.ID]
-	if !ok || previous.Status != ApprovalPending || previous.TaskID != approval.TaskID {
+	if !ok || previous.TaskID != approval.TaskID {
 		return ErrConflict
 	}
-	previous.Status, previous.DecidedAt = approval.Status, copyTime(approval.DecidedAt)
+	allowed := previous.Status == ApprovalPending ||
+		(previous.Status == ApprovalApproved && approval.Status == ApprovalInvalidated)
+	if !allowed {
+		return ErrConflict
+	}
+	if approval.Status == ApprovalApproved && previous.ExpiresAt != nil && !time.Now().Before(*previous.ExpiresAt) {
+		return ErrApprovalExpired
+	}
+	previous.Status = approval.Status
+	previous.DecidedAt = copyTime(approval.DecidedAt)
+	previous.DecidedBy = approval.DecidedBy
+	previous.Reason = approval.Reason
 	r.approvals[approval.ID] = previous
+	if approval.Status != ApprovalExpired {
+		m.appendEventLocked(EventToRecord(ApprovalDecisionEvent(previous)))
+	}
 	return nil
+}
+
+func (m *MemoryStore) ListApprovals(ctx context.Context, status string, limit int) ([]ApprovalRecord, error) {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := []ApprovalRecord{}
+	for _, r := range m.runs {
+		for _, approval := range r.approvals {
+			if status != "" && status != "ALL" && approval.Status != status {
+				continue
+			}
+			approval.DecidedAt = copyTime(approval.DecidedAt)
+			approval.ExpiresAt = copyTime(approval.ExpiresAt)
+			result = append(result, approval)
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].CreatedAt.Equal(result[j].CreatedAt) {
+			return result[i].ID > result[j].ID
+		}
+		return result[i].CreatedAt.After(result[j].CreatedAt)
+	})
+	return result[:min(len(result), normalizeRunLimit(limit))], nil
 }
 
 func (m *MemoryStore) ListRunEvents(ctx context.Context, runID string, limit int) ([]EventRecord, error) {
@@ -391,4 +454,25 @@ func (m *MemoryStore) GetRunSummary(ctx context.Context, id string) (RunRecord, 
 	entry := run.record
 	entry.Definition = Definition{}
 	return copyRun(entry), nil
+}
+
+func (m *MemoryStore) QueuedRuns(ctx context.Context) ([]RunRecord, error) {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := []RunRecord{}
+	for _, run := range m.runs {
+		if run.record.Status == RunQueued {
+			result = append(result, copyRun(run.record))
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].CreatedAt.Equal(result[j].CreatedAt) {
+			return result[i].ID < result[j].ID
+		}
+		return result[i].CreatedAt.Before(result[j].CreatedAt)
+	})
+	return result, nil
 }

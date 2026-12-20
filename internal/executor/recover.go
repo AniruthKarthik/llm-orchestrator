@@ -68,6 +68,9 @@ func (s *Supervisor) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if err := s.store.PruneFiles(ctx, time.Now()); err != nil {
+				slog.Error("file retention failed")
+			}
 			if err := s.checkStuckTasks(ctx); err != nil {
 				log.Printf("Supervisor error checking stuck tasks: %v", err)
 			}
@@ -81,6 +84,9 @@ func (s *Supervisor) checkStuckTasks(ctx context.Context) error {
 		return fmt.Errorf("find workflows with overdue tasks: %w", err)
 	}
 	for _, workflow := range workflows {
+		if alerts := s.executor.Alerts(); alerts != nil {
+			alerts.RecordStuckRun(workflow.WorkflowID, workflow.RunID, time.Now().UTC())
+		}
 		if workflow.RunID == "" {
 			s.executor.CancelWorkflow(workflow.WorkflowID)
 		} else {

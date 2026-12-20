@@ -13,6 +13,7 @@ var (
 )
 
 type Definition struct {
+	RequestedBy     string         `json:"requestedBy,omitempty"`
 	RoutingAgentIDs []string       `json:"routingAgentIds,omitempty"`
 	Workflow        WorkflowRecord `json:"workflow"`
 	Tasks           []TaskRecord   `json:"tasks"`

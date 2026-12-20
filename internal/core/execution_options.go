@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -22,14 +23,26 @@ const (
 	MaxImages             = 2
 	MaxImageBytes         = 256 * 1024
 	MaxImageDimension     = 1024
+	MaxApprovalTTL        = 7 * 24 * 60 * 60 * 1000 // 7 days in ms
 )
 
+type ActionPolicy struct {
+	Category       string `json:"category" yaml:"category"`
+	Operation      string `json:"operation,omitempty" yaml:"operation,omitempty"`
+	Destination    string `json:"destination,omitempty" yaml:"destination,omitempty"`
+	Scope          string `json:"scope,omitempty" yaml:"scope,omitempty"`
+	IdempotencyKey string `json:"idempotencyKey,omitempty" yaml:"idempotency_key,omitempty"`
+	ApprovalTTLMs  int64  `json:"approvalTtlMs,omitempty" yaml:"approval_ttl_ms,omitempty"`
+}
+
 type ExecutionOptions struct {
-	When    *BranchCondition `json:"when,omitempty" yaml:"when,omitempty"`
-	Join    string           `json:"join,omitempty" yaml:"join,omitempty"`
-	ForEach *Iteration       `json:"forEach,omitempty" yaml:"for_each,omitempty"`
-	Context *ContextBudget   `json:"context,omitempty" yaml:"context,omitempty"`
-	Images  []ImageInput     `json:"images,omitempty" yaml:"images,omitempty"`
+	Credential string           `json:"credential,omitempty" yaml:"credential,omitempty"`
+	Action     *ActionPolicy    `json:"action,omitempty" yaml:"action,omitempty"`
+	When       *BranchCondition `json:"when,omitempty" yaml:"when,omitempty"`
+	Join       string           `json:"join,omitempty" yaml:"join,omitempty"`
+	ForEach    *Iteration       `json:"forEach,omitempty" yaml:"for_each,omitempty"`
+	Context    *ContextBudget   `json:"context,omitempty" yaml:"context,omitempty"`
+	Images     []ImageInput     `json:"images,omitempty" yaml:"images,omitempty"`
 }
 
 type OutputReference struct {
@@ -64,6 +77,10 @@ func (o *ExecutionOptions) Clone() *ExecutionOptions {
 	}
 	copy := *o
 	copy.Images = append([]ImageInput(nil), o.Images...)
+	if o.Action != nil {
+		action := *o.Action
+		copy.Action = &action
+	}
 	if o.When != nil {
 		when := *o.When
 		when.Source.Path = DeepCopyStringSlice(when.Source.Path)
@@ -84,6 +101,11 @@ func (o *ExecutionOptions) Clone() *ExecutionOptions {
 func (o *ExecutionOptions) Validate(dependencies map[string]bool) error {
 	if o == nil {
 		return nil
+	}
+	if o.Action != nil {
+		if err := o.Action.Validate(); err != nil {
+			return fmt.Errorf("action: %w", err)
+		}
 	}
 	switch o.Join {
 	case "", "all", "any":
@@ -132,6 +154,28 @@ func (o *ExecutionOptions) Validate(dependencies map[string]bool) error {
 		if err := picture.validate(); err != nil {
 			return fmt.Errorf("image %d: %w", index+1, err)
 		}
+	}
+	return nil
+}
+
+func (a ActionPolicy) Validate() error {
+	switch a.Category {
+	case "message", "file", "record", "publish", "spend":
+	default:
+		return fmt.Errorf("category must be message, file, record, publish or spend")
+	}
+	for name, value := range map[string]string{
+		"operation":      a.Operation,
+		"destination":    a.Destination,
+		"scope":          a.Scope,
+		"idempotencyKey": a.IdempotencyKey,
+	} {
+		if len(value) > 256 || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+			return fmt.Errorf("%s must be at most 256 characters without control characters", name)
+		}
+	}
+	if a.ApprovalTTLMs < 0 || a.ApprovalTTLMs > MaxApprovalTTL {
+		return fmt.Errorf("approvalTtlMs must be between 0 and %d", MaxApprovalTTL)
 	}
 	return nil
 }

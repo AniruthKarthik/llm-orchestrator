@@ -13,12 +13,39 @@ interface Run {
   createdAt: string;
 }
 
+interface ApprovalSummary {
+  id: string;
+  taskId: string;
+  status: string;
+  category?: string;
+  operation?: string;
+  destination?: string;
+  decidedBy?: string;
+  decidedAt?: string;
+  reason?: string;
+  paramDigest?: string;
+}
+
+interface EffectSummary {
+  idempotencyKey: string;
+  taskId: string;
+  category: string;
+  operation: string;
+  destination?: string;
+  status: string;
+  externalRef?: string;
+  attempts: number;
+  resolution?: string;
+  resolvedBy?: string;
+  resolutionReason?: string;
+}
+
 interface RunDetail extends Run {
   definition: { workflow: Workflow };
   tasks: Task[];
   attempts: Task[];
   artifacts: Artifact[];
-  approvals: { id: string; taskId: string; status: string }[];
+  approvals: ApprovalSummary[];
 }
 
 interface RunAnalytics {
@@ -123,6 +150,7 @@ export function ExecutionHistory() {
 
 function RunDetails({ runId }: { runId: string }) {
   const [run, setRun] = useState<RunDetail>();
+  const [effects, setEffects] = useState<EffectSummary[]>([]);
   const [events, setEvents] = useState<WsEvent[]>([]);
   const [analytics, setAnalytics] = useState<RunAnalytics>();
   const [nextEvent, setNextEvent] = useState<string>();
@@ -139,9 +167,13 @@ function RunDetails({ runId }: { runId: string }) {
     let next: ReturnType<typeof setTimeout>;
     async function refresh() {
       try {
-        const { data } = await api.get<TracePage>(`${path}/trace`, { signal: controller.signal });
+        const [{ data }, effectsRes] = await Promise.all([
+          api.get<TracePage>(`${path}/trace`, { signal: controller.signal }),
+          api.get<EffectSummary[]>('/effects', { params: { runId }, signal: controller.signal }),
+        ]);
         if (controller.signal.aborted || !data.execution) return;
         setRun(data.execution);
+        setEffects(effectsRes.data);
         setAnalytics(data.analytics);
         setEvents(data.events);
         setNextEvent(data.next);
@@ -155,7 +187,7 @@ function RunDetails({ runId }: { runId: string }) {
       controller.abort();
       clearTimeout(next);
     };
-  }, [path, reload]);
+  }, [path, reload, runId]);
 
   async function change(action: 'cancel' | 'resume') {
     setActing(true);
@@ -236,7 +268,22 @@ function RunDetails({ runId }: { runId: string }) {
           <li key={task.id} className="py-2">
             <span className="font-medium">{task.name}</span> · {task.status}{task.skipReason && ` (${task.skipReason.toLowerCase()})`}
             {run.approvals.filter((approval) => approval.taskId === task.id).map((approval) => (
-              <span key={approval.id} className="ml-2 text-muted-foreground">Approval {approval.status.toLowerCase()}</span>
+              <span key={approval.id} className="ml-2 text-muted-foreground">
+                Approval {approval.status.toLowerCase()}
+                {approval.decidedBy && ` · by ${approval.decidedBy}`}
+                {approval.decidedAt && ` · ${new Date(approval.decidedAt).toLocaleString()}`}
+                {approval.reason && ` · "${approval.reason}"`}
+              </span>
+            ))}
+            {effects.filter((effect) => effect.taskId === task.id).map((effect) => (
+              <div key={effect.idempotencyKey} className="mt-1 text-muted-foreground">
+                Action [{effect.category}] {effect.operation}{effect.destination ? ` → ${effect.destination}` : ''}: {effect.status}
+                {` · attempts ${effect.attempts}`}
+                {effect.externalRef && ` · ref ${effect.externalRef}`}
+                {effect.resolution && ` · ${effect.resolution}`}
+                {effect.resolvedBy && ` by ${effect.resolvedBy}`}
+                {effect.resolutionReason && ` ("${effect.resolutionReason}")`}
+              </div>
             ))}
             {run.attempts.filter((attempt) => attempt.id === task.id).map((attempt) => (
               <div key={attempt.attempt} className="mt-1 text-muted-foreground">

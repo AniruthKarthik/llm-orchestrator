@@ -4,6 +4,7 @@ import api, { setCSRFToken } from '@/api/client';
 interface Session {
   authenticated: boolean;
   csrfToken: string;
+  ssoEnabled: boolean;
 }
 
 export function SessionGate({ children }: { children: ReactNode }) {
@@ -11,6 +12,7 @@ export function SessionGate({ children }: { children: ReactNode }) {
   const [key, setKey] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [ssoEnabled, setSSOEnabled] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -22,6 +24,7 @@ export function SessionGate({ children }: { children: ReactNode }) {
     api.get<Session>('/session', { signal: controller.signal }).then(({ data }) => {
       if (controller.signal.aborted) return;
       setCSRFToken(data.csrfToken);
+      setSSOEnabled(data.ssoEnabled);
       setAuthenticated(data.authenticated);
     }).catch((err: unknown) => {
       if (controller.signal.aborted) return;
@@ -57,6 +60,7 @@ export function SessionGate({ children }: { children: ReactNode }) {
     <main className="min-h-screen grid place-items-center bg-background p-6">
       <form onSubmit={signIn} className="w-full max-w-sm space-y-4 rounded-lg border border-border bg-card p-6">
         <h1 className="text-lg font-semibold">Sign in to Orchestrator</h1>
+        {ssoEnabled && <a className="block underline" href="/api/v1/sso/start">Sign in with SSO</a>}
         <label className="block space-y-1 text-sm">
           <span>API key</span>
           <input

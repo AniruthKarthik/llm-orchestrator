@@ -18,7 +18,7 @@ func (s *PostgresStore) SaveDefinition(ctx context.Context, def Definition, repl
 		return err
 	}
 
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
 		wf := def.Workflow
 		if replace {
 			if err := updateWorkflow(ctx, tx, wf); err != nil {
@@ -56,7 +56,7 @@ func (s *PostgresStore) PrepareExecution(ctx context.Context, wf WorkflowRecord,
 	if err := (Definition{Workflow: wf, Tasks: tasks}).validate(); err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
 		if err := saveWorkflow(ctx, tx, wf); err != nil {
 			return err
 		}
@@ -106,7 +106,7 @@ func (s *PostgresStore) CompleteTask(ctx context.Context, task TaskRecord, artif
 		if artifact.RunID != task.RunID {
 			return ErrConflict
 		}
-		return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		return s.writeTx(ctx, func(tx pgx.Tx) error {
 			projected, err := lockActiveRunTask(ctx, tx, task)
 			if err != nil {
 				return err
@@ -123,7 +123,7 @@ func (s *PostgresStore) CompleteTask(ctx context.Context, task TaskRecord, artif
 			return nil
 		})
 	}
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
 		if err := updateTask(ctx, tx, task); err != nil {
 			return err
 		}
@@ -138,7 +138,7 @@ func (s *PostgresStore) UpdateTask(ctx context.Context, record TaskRecord) (stor
 	if record.RunID == "" {
 		return updateTask(ctx, s.pool, record)
 	}
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
 		projected, err := lockActiveRunTask(ctx, tx, record)
 		if err != nil {
 			return err

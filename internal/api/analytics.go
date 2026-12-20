@@ -15,6 +15,7 @@ type traceExecution struct {
 type tracePage struct {
 	Execution *traceExecution        `json:"execution,omitempty"`
 	Analytics *observer.RunAnalytics `json:"analytics,omitempty"`
+	Spans     []observer.Span        `json:"spans,omitempty"`
 	Events    []store.EventRecord    `json:"events"`
 	Next      string                 `json:"next,omitempty"`
 }
@@ -37,6 +38,11 @@ func (s *Server) handleRunTrace(w http.ResponseWriter, r *http.Request) {
 		page.Execution = &traceExecution{run, run.Definition}
 		analytics := observer.ModelUsage(run, usage, s.modelPricing)
 		page.Analytics = &analytics
+		if recorder, ok := s.executor.Tracer().(*observer.SpanRecorder); ok {
+			if spans := recorder.ListByRun(id); len(spans) > 0 {
+				page.Spans = spans
+			}
+		}
 	}
 	entries, err := s.store.ReadTrace(r.Context(), id, after, pageSize+1, false)
 	if err != nil {

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,6 +63,8 @@ func decodeRequest(w http.ResponseWriter, r *http.Request, value any) bool {
 	var limit *http.MaxBytesError
 	if errors.As(err, &limit) {
 		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+	} else if strings.HasPrefix(r.URL.Path, "/api/v1/credentials/") || r.URL.Path == "/api/v1/session" || r.URL.Path == "/api/v1/members" {
+		writeError(w, 400, "invalid request body")
 	} else {
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 	}
@@ -227,7 +230,7 @@ func (s *Server) handleExecuteWorkflow(w http.ResponseWriter, r *http.Request) {
 	if !ok || s.replayExecution(w, r, runID) {
 		return
 	}
-	reservation, err := s.executor.Reserve(s.ctx, id)
+	reservation, err := s.executor.ReserveExecution(s.ctx, id)
 	if err != nil {
 		if !s.replayExecution(w, r, runID) {
 			s.writeStoreError(w, err)
@@ -278,7 +281,7 @@ func validateExecutableWorkflow(workflow *core.Workflow) error {
 		if (task.Provider == "") != (task.Model == "") {
 			return fmt.Errorf("task %s must configure both provider and model", task.ID)
 		}
-		if task.Provider != "" {
+		if task.Provider != "" && (task.Options == nil || task.Options.Credential == "") {
 			if _, err := providers.Get(task.Provider); err != nil {
 				return fmt.Errorf("task %s: %w", task.ID, err)
 			}
@@ -287,8 +290,35 @@ func validateExecutableWorkflow(workflow *core.Workflow) error {
 	return nil
 }
 
-func (s *Server) handleListApprovals(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.executor.PendingApprovals())
+func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
+	status := r.URL.Query().Get("status")
+	if status == "" {
+		status = store.ApprovalPending
+	}
+	switch status {
+	case "ALL", store.ApprovalPending, store.ApprovalApproved, store.ApprovalRejected, store.ApprovalExpired, store.ApprovalInvalidated:
+	default:
+		writeError(w, http.StatusBadRequest, "invalid approval status filter")
+		return
+	}
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	records, err := s.store.ListApprovals(r.Context(), status, limit)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if status == store.ApprovalPending || status == "ALL" {
+		seen := make(map[string]bool, len(records))
+		for _, rec := range records {
+			seen[rec.ID] = true
+		}
+		for _, live := range s.executor.PendingApprovals() {
+			if !seen[live.ID] {
+				records = append(records, live)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, records)
 }
 
 func (s *Server) handleApproveTask(w http.ResponseWriter, r *http.Request) {
@@ -301,7 +331,9 @@ func (s *Server) handleRejectTask(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, approved bool) {
 	var body struct {
-		ApprovalID string `json:"approvalId"`
+		ApprovalID  string `json:"approvalId"`
+		ParamDigest string `json:"paramDigest"`
+		Reason      string `json:"reason"`
 	}
 	if !decodeRequest(w, r, &body) {
 		return
@@ -310,7 +342,7 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusBadRequest, "approvalId is required")
 		return
 	}
-	if err := s.executor.DecideApproval(r.Context(), r.PathValue("id"), r.PathValue("taskID"), body.ApprovalID, approved); err != nil {
+	if err := s.executor.DecideApprovalWithOptions(r.Context(), r.PathValue("id"), r.PathValue("taskID"), body.ApprovalID, approved, body.ParamDigest, body.Reason); err != nil {
 		s.writeStoreError(w, err)
 		return
 	}

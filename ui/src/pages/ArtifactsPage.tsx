@@ -1,3 +1,4 @@
+import { WorkspaceFiles } from '@/components/WorkspaceFiles';
 import { useEffect, useState } from 'react';
 import { Database, FileText, Code, Clock, Search, X, Loader2, Copy, Check } from 'lucide-react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
@@ -162,6 +163,7 @@ export default function ArtifactsPage() {
           </div>
         </div>
 
+        <WorkspaceFiles />
         <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
           {/* Sidebar */}
           <div className="space-y-4">

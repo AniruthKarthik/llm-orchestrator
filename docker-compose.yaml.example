@@ -27,14 +27,23 @@ services:
       postgres:
         condition: service_healthy
     environment:
+      WORKSPACES_JSON: "${WORKSPACES_JSON:-}"
+      WORKSPACE_ID: "${WORKSPACE_ID:-default}"
       SERVER_PORT: ":8080"
       DATABASE_URL: "postgres://orch:orch_secret@postgres:5432/llm_orch?sslmode=disable"
       MIGRATIONS_PATH: migrations
       LOG_LEVEL: info
-      # ALLOWED_ORIGIN: "https://your-frontend-domain.com"  # Restrict in production
+      DEPLOYMENT_MODE: "${DEPLOYMENT_MODE:-development}"
+      ALLOWED_ORIGIN: "${ALLOWED_ORIGIN:-*}"
       API_KEY: "${API_KEY:-}"
-      WORKFLOW_TRIGGER_KEYS_JSON: "${WORKFLOW_TRIGGER_KEYS_JSON:-}"
+      OIDC_ISSUER: "${OIDC_ISSUER:-}"
+      OIDC_CLIENT_ID: "${OIDC_CLIENT_ID:-}"
+      OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET:-}"
+      WORKFLOW_OVERLAP_JSON: "${WORKFLOW_OVERLAP_JSON:-}"
+      WORKFLOW_TRIGGER_KEYS_JSON: "${WORKFLOW_OVERLAP_JSON: "${WORKFLOW_OVERLAP_JSON:-}"
+      WORKFLOW_TRIGGER_KEYS_JSON:-}"
       # Provider keys — use Docker secrets or env_file in production:
+      VAULT_KEY: "${VAULT_KEY:-}"
       GROQ_API_KEY: "${GROQ_API_KEY}"
       OPENAI_API_KEY: "${OPENAI_API_KEY}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"

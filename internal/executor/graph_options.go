@@ -60,7 +60,7 @@ func taskGate(workflow *core.Workflow, task *core.Task) (string, error) {
 
 func (e *Executor) executeTaskBody(ctx context.Context, ec *ExecutionContext, workflow *core.Workflow, task *core.Task, handler TaskHandler, inputs map[string]any) (map[string]any, error) {
 	if task.Options == nil || task.Options.ForEach == nil {
-		return e.executeWithRetry(ctx, ec, workflow.ID, task, handler, inputs, nil)
+		return e.executeGovernedItem(ctx, ec, workflow, task, handler, inputs, nil, nil)
 	}
 	each := task.Options.ForEach
 	source, err := workflow.GetTask(each.Source.TaskID)
@@ -77,7 +77,7 @@ func (e *Executor) executeTaskBody(ctx context.Context, ec *ExecutionContext, wo
 			return nil, err
 		}
 		inputs["iteration_item"], inputs["iteration_index"] = item, index
-		result, err := e.executeWithRetry(ctx, ec, workflow.ID, task, handler, inputs, &index)
+		result, err := e.executeGovernedItem(ctx, ec, workflow, task, handler, inputs, &index, nil)
 		if err != nil {
 			return nil, fmt.Errorf("iteration %d: %w", index, err)
 		}

@@ -1,16 +1,21 @@
 package api
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
 const sessionCookie = "orch_session"
@@ -19,11 +24,16 @@ const sessionLifetime = 12 * time.Hour
 func (s *Server) authMiddleware(routes *http.ServeMux, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/v1/sso/start", "/api/v1/sso/callback":
+			if s.sso != nil && r.Method == http.MethodGet {
+				next.ServeHTTP(w, r)
+				return
+			}
 		case "/api/v1/health", "/api/v1/ready", "/api/v1/session":
 			next.ServeHTTP(w, r)
 			return
 		}
-		if s.apiKey == "" || !strings.HasPrefix(r.URL.Path, "/api/") || s.validHeaderKey(r) {
+		if s.apiKey == "" || !strings.HasPrefix(r.URL.Path, "/api/") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -31,29 +41,51 @@ func (s *Server) authMiddleware(routes *http.ServeMux, next http.Handler) http.H
 			_, pattern := routes.Handler(r)
 			switch pattern {
 			case executeWorkflowRoute, executionStatusRoute:
-				next.ServeHTTP(w, scoped)
+				next.ServeHTTP(w, scoped.WithContext(executor.WithActor(scoped.Context(), "trigger:"+triggerWorkflow(scoped))))
 			default:
 				writeError(w, http.StatusForbidden, "workflow trigger credential does not allow this operation")
 			}
 			return
 		}
-		csrf := s.sessionCSRF(r)
-		if csrf == "" {
-			writeError(w, http.StatusUnauthorized, "authentication required")
+		digest := ""
+		if key := headerKey(r); key != "" {
+			digest = s.credentialDigest(key)
+		} else {
+			csrf, sessionID := s.session(r)
+			if csrf == "" {
+				writeError(w, http.StatusUnauthorized, "authentication required")
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && (!sameOrigin(r) || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(csrf)) != 1) {
+				writeError(w, http.StatusForbidden, "invalid request origin or CSRF token")
+				return
+			}
+			digest = sessionID
+		}
+		member, err := s.identify(r.Context(), digest)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusUnauthorized, "authentication required")
+			} else {
+				s.writeStoreError(w, err)
+			}
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead &&
-			(!sameOrigin(r) || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(csrf)) != 1) {
-			writeError(w, http.StatusForbidden, "invalid request origin or CSRF token")
+		_, route := routes.Handler(r)
+		if !allowed(member.Role, route) {
+			writeError(w, http.StatusForbidden, "role does not allow this operation")
 			return
 		}
-		next.ServeHTTP(w, r)
+		ctx := executor.WithActor(r.Context(), member.ID)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, memberKey{}, member)))
 	})
 }
 
-func (s *Server) validHeaderKey(r *http.Request) bool {
-	key := headerKey(r)
-	return key != "" && keysMatch(key, s.apiKey)
+func (s *Server) credentialDigest(key string) string {
+	if key != "" && keysMatch(key, s.apiKey) {
+		return "owner"
+	}
+	return keyDigest(key)
 }
 
 func headerKey(r *http.Request) string {
@@ -74,11 +106,26 @@ func keysMatch(a, b string) bool {
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	csrf := s.sessionCSRF(r)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"authenticated": s.apiKey == "" || csrf != "",
-		"csrfToken":     csrf,
-	})
+	csrf, digest := s.session(r)
+	if s.apiKey == "" {
+		digest = "owner"
+	}
+	if digest != "" {
+		member, err := s.identify(r.Context(), digest)
+		if err == nil && (member.Kind == "user" || member.Kind == "sso") {
+			s.writeSession(w, member, csrf)
+			return
+		}
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.writeStoreError(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ssoEnabled": s.sso != nil, "authenticated": false, "csrfToken": ""})
+}
+
+func (s *Server) writeSession(w http.ResponseWriter, member store.Member, csrf string) {
+	writeJSON(w, http.StatusOK, map[string]any{"ssoEnabled": s.sso != nil, "authenticated": true, "csrfToken": csrf, "workspaceId": s.store.WorkspaceID(), "memberId": member.ID, "role": member.Role, "membersEnabled": s.apiKey != "", "composeEditing": s.composeEditing && member.Role == "owner"})
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
@@ -97,37 +144,47 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if !decodeRequest(w, r, &body) {
 		return
 	}
-	if !keysMatch(body.APIKey, s.apiKey) {
+	member, err := s.identify(r.Context(), s.credentialDigest(body.APIKey))
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.writeStoreError(w, err)
+		return
+	}
+	if err != nil || member.Kind != "user" {
 		writeError(w, http.StatusUnauthorized, "invalid API key")
 		return
 	}
+	s.writeSession(w, member, s.issueSession(w, r, member))
+}
+
+func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, member store.Member) string {
 	csrf := rand.Text()
 	expiry := time.Now().Add(sessionLifetime)
-	payload := csrf + "." + strconv.FormatInt(expiry.Unix(), 10)
+	payload := member.KeyDigest + "." + csrf + "." + strconv.FormatInt(expiry.Unix(), 10)
 	origin, _ := url.Parse(r.Header.Get("Origin"))
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: payload + "." + s.signSession(payload),
 		Path: "/api/v1", HttpOnly: true, SameSite: http.SameSiteStrictMode,
-		Secure: r.TLS != nil || origin.Scheme == "https", Expires: expiry,
+		Secure: r.TLS != nil || strings.HasPrefix(s.allowedOrigin, "https://") || (origin != nil && origin.Scheme == "https"), Expires: expiry,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrfToken": csrf})
+	return csrf
 }
 
-func (s *Server) sessionCSRF(r *http.Request) string {
+func (s *Server) session(r *http.Request) (string, string) {
 	cookie, err := r.Cookie(sessionCookie)
 	if err != nil || len(s.sessionKey) == 0 {
-		return ""
+		return "", ""
 	}
 	payload, signature, ok := cutLast(cookie.Value, ".")
 	if !ok || !hmac.Equal([]byte(signature), []byte(s.signSession(payload))) {
-		return ""
+		return "", ""
 	}
-	csrf, expires, ok := strings.Cut(payload, ".")
+	digest, rest, _ := strings.Cut(payload, ".")
+	csrf, expires, ok := strings.Cut(rest, ".")
 	expiry, err := strconv.ParseInt(expires, 10, 64)
 	if !ok || err != nil || time.Now().Unix() >= expiry {
-		return ""
+		return "", ""
 	}
-	return csrf
+	return csrf, digest
 }
 
 func cutLast(value, sep string) (string, string, bool) {

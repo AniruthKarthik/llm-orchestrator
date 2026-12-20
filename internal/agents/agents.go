@@ -80,7 +80,22 @@ func (r *AgentRegistry) List() []*Agent {
 }
 
 // AgentExecutor is responsible for executing tasks using an agent.
+type ProviderResolver interface {
+	Provider(context.Context, string, string, string) (providers.Provider, error)
+}
+
+type UsageBudgetHook interface {
+	Reserve(ctx context.Context, provider, model string, task *core.Task, req providers.GenerateRequest) (reservationID string, err error)
+	Settle(ctx context.Context, reservationID, provider, model string, usage providers.TokenUsage)
+	Release(ctx context.Context, reservationID string)
+}
+
 type AgentExecutor struct {
+	managedOnly      bool
+	resolver         ProviderResolver
+	budgetHook       UsageBudgetHook
+	actor            string
+	workspaceID      string
 	eventSink        func(context.Context, events.Event)
 	registry         *AgentRegistry
 	artifactRegistry *core.ArtifactRegistry
@@ -96,6 +111,16 @@ func NewAgentExecutor(r *AgentRegistry, ar *core.ArtifactRegistry, eb *events.Ev
 	}
 }
 
+func (e *AgentExecutor) WithManagedProviders(required bool) *AgentExecutor {
+	e.managedOnly = required
+	return e
+}
+
+func (e *AgentExecutor) WithProviderResolver(resolver ProviderResolver) *AgentExecutor {
+	e.resolver = resolver
+	return e
+}
+
 func (e *AgentExecutor) WithEventSink(sink func(context.Context, events.Event)) *AgentExecutor {
 	e.eventSink = sink
 	return e
@@ -103,6 +128,17 @@ func (e *AgentExecutor) WithEventSink(sink func(context.Context, events.Event)) 
 
 func (e *AgentExecutor) WithArtifactView(view *core.ArtifactView) *AgentExecutor {
 	e.artifactView = view
+	return e
+}
+
+func (e *AgentExecutor) WithBudgetHook(hook UsageBudgetHook) *AgentExecutor {
+	e.budgetHook = hook
+	return e
+}
+
+func (e *AgentExecutor) WithCorrelation(workspaceID, actor string) *AgentExecutor {
+	e.workspaceID = workspaceID
+	e.actor = actor
 	return e
 }
 
@@ -115,7 +151,18 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 	fmt.Printf("[AgentExecutor] Agent %s (%s) is executing task: %s\n", agent.Name, agent.Role, task.Name)
 
 	if agent.Provider != "" {
-		provider, err := providers.Get(agent.Provider)
+		var provider providers.Provider
+		var err error
+		if task.Options != nil && task.Options.Credential != "" {
+			if e.resolver == nil {
+				return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: fmt.Errorf("credential vault is disabled")}
+			}
+			provider, err = e.resolver.Provider(ctx, task.Options.Credential, agent.ID, agent.Provider)
+		} else if e.managedOnly {
+			err = fmt.Errorf("workspace requires a scoped provider credential")
+		} else {
+			provider, err = providers.Get(agent.Provider)
+		}
 		if err != nil {
 			return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: fmt.Errorf("resolve provider for agent %s: %w", agent.Name, err)}
 		}
@@ -131,15 +178,32 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 			return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: err}
 		}
 
+		reservationID := ""
+		if e.budgetHook != nil {
+			reservationID, err = e.budgetHook.Reserve(ctx, agent.Provider, agent.Model, task, req)
+			if err != nil {
+				return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: err}
+			}
+		}
+
 		started := time.Now()
 		resp, err := provider.Generate(ctx, req)
 		latency := time.Since(started)
 		if err != nil {
+			if e.budgetHook != nil && reservationID != "" {
+				e.budgetHook.Release(ctx, reservationID)
+			}
 			return nil, fmt.Errorf("LLM generation failed: %w", err)
 		}
 
 		if resp == nil {
+			if e.budgetHook != nil && reservationID != "" {
+				e.budgetHook.Release(ctx, reservationID)
+			}
 			return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: fmt.Errorf("provider %s returned no generation response", agent.Provider)}
+		}
+		if e.budgetHook != nil && reservationID != "" {
+			e.budgetHook.Settle(ctx, reservationID, agent.Provider, agent.Model, resp.Usage)
 		}
 
 		// Publish token usage
@@ -159,6 +223,12 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 					"total_tokens":      resp.Usage.TotalTokens,
 					"attempt":           task.Attempt,
 				},
+			}
+			if e.workspaceID != "" {
+				event.Payload["workspace_id"] = e.workspaceID
+			}
+			if e.actor != "" {
+				event.Payload["actor"] = e.actor
 			}
 			if index, ok := task.Input["iteration_index"]; ok {
 				event.Payload["iteration"] = index

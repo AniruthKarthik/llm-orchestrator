@@ -47,3 +47,35 @@ func TestConfigDefaults(t *testing.T) {
 		t.Errorf("expected default migrations path 'migrations', got %s", cfg.Database.MigrationsPath)
 	}
 }
+
+func TestProductionStartup(t *testing.T) {
+	t.Setenv("WORKSPACE_ID", "red")
+	t.Setenv("DEPLOYMENT_MODE", "production")
+	t.Setenv("API_KEY", "")
+	t.Setenv("ALLOWED_ORIGIN", "*")
+	t.Setenv("DATABASE_URL", "postgres://localhost/orch")
+	t.Setenv("ALLOW_MEMORY_FALLBACK", "false")
+	t.Setenv("ENABLE_COMPOSE_EDITING", "false")
+	if Load().Validate() == nil {
+		t.Fatal("allowed anonymous production")
+	}
+	t.Setenv("API_KEY", "owner-test-key-with-at-least-32-bytes")
+	if Load().Validate() == nil {
+		t.Fatal("allowed wildcard origin")
+	}
+	t.Setenv("ALLOWED_ORIGIN", "https://orch.example.com")
+	if err := Load().Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"ALLOW_MEMORY_FALLBACK", "ENABLE_COMPOSE_EDITING"} {
+		t.Setenv(key, "true")
+		if Load().Validate() == nil {
+			t.Fatal("allowed", key)
+		}
+		t.Setenv(key, "false")
+	}
+	t.Setenv("DEPLOYMENT_MODE", "prodution")
+	if Load().Validate() == nil {
+		t.Fatal("accepted typo")
+	}
+}

@@ -1,11 +1,37 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Save, AlertCircle, CheckCircle2, FileCode, Server, Key, Database } from 'lucide-react';
+import { WorkspaceMembers } from '@/components/WorkspaceMembers';
 import api from '@/api/client';
 import { cn } from '@/lib/utils';
 
 type Tab = 'infrastructure';
 
 export default function ConfigPage() {
+  const [session, setSession] = useState<{
+    role: string; workspaceId: string; memberId: string; membersEnabled: boolean; composeEditing: boolean;
+  }>();
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    api.get('/session', { signal: controller.signal })
+      .then(({ data }) => setSession(data))
+      .catch((err) => { if (!controller.signal.aborted) setError(err.message); });
+    return () => controller.abort();
+  }, []);
+  if (error) return <p className="p-6" role="alert">{error}</p>;
+  if (!session) return <p className="p-6">Loading settings…</p>;
+  return (
+    <div className="p-6 space-y-5 max-w-5xl mx-auto">
+      <h1 className="text-xl font-semibold">Workspace settings</h1>
+      <p>{session.workspaceId} · {session.memberId} · {session.role}</p>
+      {session.membersEnabled && session.role === 'owner' && <WorkspaceMembers />}
+      {!session.membersEnabled && <p>Set API_KEY on the server to manage workspace access.</p>}
+      {session.composeEditing && <InfrastructureSettings />}
+    </div>
+  );
+}
+
+function InfrastructureSettings() {
   const [composeContent, setComposeContent] = useState('');
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);

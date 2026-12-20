@@ -9,7 +9,13 @@ import (
 )
 
 type Store interface {
+	FileStore
+	WorkspaceID() string
 	RunStore
+	ActionStore
+	BudgetStore
+	MemberStore
+	CredentialStore
 	ReadMetrics(context.Context) (Metrics, error)
 	ReadTokenTotals(context.Context) ([]TokenTotals, error)
 	ListOverdueWorkflows(context.Context, time.Time) ([]OverdueWorkflow, error)

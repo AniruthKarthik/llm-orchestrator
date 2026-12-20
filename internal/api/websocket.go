@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 	"github.com/gorilla/websocket"
 )
 
@@ -42,6 +43,20 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.Close()
+	member, authenticated := r.Context().Value(memberKey{}).(store.Member)
+	if authenticated && member.Role != "owner" {
+		s.socketMu.Lock()
+		if s.memberSockets == nil {
+			s.memberSockets = make(map[*websocket.Conn]string)
+		}
+		s.memberSockets[c] = member.ID
+		s.socketMu.Unlock()
+		defer func() { s.socketMu.Lock(); delete(s.memberSockets, c); s.socketMu.Unlock() }()
+		// Cover revocation between the HTTP authorization check and registration.
+		if _, err := s.identify(r.Context(), member.KeyDigest); err != nil {
+			return
+		}
+	}
 	c.SetReadLimit(maxBodyBytes)
 	const readTimeout = 60 * time.Second
 	if err := c.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
@@ -58,6 +73,10 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	eventTypes := []events.EventType{
 		events.TaskStarted,
 		events.TaskWaitingForApproval,
+		events.ApprovalDecided,
+		events.ActionUncertain,
+		events.ActionResolved,
+		events.BudgetExhausted,
 		events.TaskRetried,
 		events.TaskCompleted,
 		events.TaskFailed,
@@ -122,8 +141,10 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		case <-lagged.Done():
 			return
 		case <-heartbeat.C:
-			if s.apiKey != "" && !s.validHeaderKey(r) && s.sessionCSRF(r) == "" {
-				return
+			if authenticated && headerKey(r) == "" {
+				if csrf, _ := s.session(r); csrf == "" {
+					return
+				}
 			}
 			if err := c.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
 				return
