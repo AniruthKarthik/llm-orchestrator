@@ -337,6 +337,54 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "calendar.create" || task.Name == "calendar.update" || task.Name == "calendar.cancel") {
+		cp, err := parseCalendarParams(task.Input, task.Name)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if !cp.ProposeOnly {
+			desc.Governed = true
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "record"
+			desc.Operation = task.Name
+			desc.Scope = "workspace:" + ws + ":calendar:write"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			if cp.EventID != "" {
+				desc.Destination = "calendar:" + cp.CalendarID + "/events/" + cp.EventID
+			} else {
+				desc.Destination = "calendar:" + cp.CalendarID
+			}
+		}
+		previewData = map[string]any{
+			"connectorId": cp.ConnectorID,
+			"calendarId":  cp.CalendarID,
+			"eventId":     cp.EventID,
+			"summary":     cp.Summary,
+			"start":       cp.Start,
+			"end":         cp.End,
+			"timeZone":    cp.TimeZone,
+			"attendees":   cp.Attendees,
+			"sendUpdates": cp.SendUpdates,
+		}
+		digestPayload = map[string]any{
+			"connectorId":  cp.ConnectorID,
+			"calendarId":   cp.CalendarID,
+			"eventId":      cp.EventID,
+			"summary":      cp.Summary,
+			"description":  cp.Description,
+			"start":        cp.Start,
+			"end":          cp.End,
+			"timeZone":     cp.TimeZone,
+			"attendees":    cp.Attendees,
+			"sendUpdates":  cp.SendUpdates,
+			"expectedEtag": cp.ExpectedETag,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
 		if task.AgentID != "" && execCtx != nil {

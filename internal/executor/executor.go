@@ -116,6 +116,11 @@ func NewExecutor(
 	registry.Register("docs.read", docsWorker{executor: exec, operation: "docs.read"})
 	registry.Register("docs.edit", docsWorker{executor: exec, operation: "docs.edit"})
 	registry.Register("docs.export", docsWorker{executor: exec, operation: "docs.export"})
+	registry.Register("calendar.list", calendarWorker{executor: exec, operation: "calendar.list"})
+	registry.Register("calendar.freebusy", calendarWorker{executor: exec, operation: "calendar.freebusy"})
+	registry.Register("calendar.create", calendarWorker{executor: exec, operation: "calendar.create"})
+	registry.Register("calendar.update", calendarWorker{executor: exec, operation: "calendar.update"})
+	registry.Register("calendar.cancel", calendarWorker{executor: exec, operation: "calendar.cancel"})
 	return exec
 }
 
@@ -768,6 +773,10 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	}
 	if task.Name == "docs.create" || task.Name == "docs.read" || task.Name == "docs.edit" || task.Name == "docs.export" {
 		w := docsWorker{executor: e, operation: task.Name}
+		return w.Execute, nil
+	}
+	if task.Name == "calendar.list" || task.Name == "calendar.freebusy" || task.Name == "calendar.create" || task.Name == "calendar.update" || task.Name == "calendar.cancel" {
+		w := calendarWorker{executor: e, operation: task.Name}
 		return w.Execute, nil
 	}
 	registry := e.agentRegistry
