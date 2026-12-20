@@ -176,6 +176,39 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "sheets.update" || task.Name == "sheets.append") {
+		desc.Governed = true
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "record"
+			desc.Operation = task.Name
+			desc.Scope = "workspace:" + ws + ":sheets:write"
+		}
+		sp, err := parseSheetsParams(task.Input, true)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			desc.Destination = "sheets:" + sp.SpreadsheetID + "/" + sp.Range
+		}
+		sampleRows := min(len(sp.Values), 3)
+		previewData = map[string]any{
+			"connectorId":   sp.ConnectorID,
+			"spreadsheetId": sp.SpreadsheetID,
+			"range":         sp.Range,
+			"rowCount":      len(sp.Values),
+			"sampleRows":    sp.Values[:sampleRows],
+		}
+		digestPayload = map[string]any{
+			"connectorId":      sp.ConnectorID,
+			"spreadsheetId":    sp.SpreadsheetID,
+			"range":            sp.Range,
+			"valueInputOption": sp.ValueInputOption,
+			"values":           sp.Values,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
 		if task.AgentID != "" && execCtx != nil {

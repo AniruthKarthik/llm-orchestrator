@@ -24,6 +24,7 @@ func (s *Server) EnableVault(encoded string) error {
 	s.executor.SetProviderResolver(vault)
 	s.executor.SetModelSecretResolver(vault)
 	s.executor.SetToolSecretResolver(vault)
+	s.executor.SetConnectorTokenResolver(vault)
 	return nil
 }
 

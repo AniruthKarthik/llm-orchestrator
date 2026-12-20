@@ -31,8 +31,9 @@ type Executor struct {
 	managedProviders   bool
 	providerResolver    agents.ProviderResolver
 	modelSecretResolver ModelSecretResolver
-	modelPool           *ModelPool
-	toolSecretResolver  ToolSecretResolver
+	modelPool              *ModelPool
+	toolSecretResolver     ToolSecretResolver
+	connectorTokenResolver ConnectorTokenResolver
 	registry           *WorkerRegistry
 	agentRegistry    *agents.AgentRegistry
 	memoryRegistry   *core.MemoryRegistry
@@ -99,6 +100,9 @@ func NewExecutor(
 	registry.Register("a2a.invoke", a2aWorker{executor: exec})
 	registry.Register("decision.classify", decisionWorker{executor: exec})
 	registry.Register("decision.evaluate", decisionEvalWorker{executor: exec})
+	registry.Register("sheets.read", sheetsWorker{executor: exec, operation: "sheets.read"})
+	registry.Register("sheets.update", sheetsWorker{executor: exec, operation: "sheets.update"})
+	registry.Register("sheets.append", sheetsWorker{executor: exec, operation: "sheets.append"})
 	return exec
 }
 
@@ -735,6 +739,10 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	}
 	if task.Name == "decision.evaluate" {
 		w := decisionEvalWorker{executor: e}
+		return w.Execute, nil
+	}
+	if task.Name == "sheets.read" || task.Name == "sheets.update" || task.Name == "sheets.append" {
+		w := sheetsWorker{executor: e, operation: task.Name}
 		return w.Execute, nil
 	}
 	registry := e.agentRegistry
