@@ -72,9 +72,78 @@ func (p *ModelRoutingPolicy) Validate() error {
 	return nil
 }
 
+type DecisionReviewer struct {
+	ID           string `json:"id,omitempty" yaml:"id,omitempty"`
+	AgentID      string `json:"agentId,omitempty" yaml:"agent_id,omitempty"`
+	ConnectionID string `json:"connectionId,omitempty" yaml:"connection_id,omitempty"`
+	Provider     string `json:"provider,omitempty" yaml:"provider,omitempty"`
+	Model        string `json:"model,omitempty" yaml:"model,omitempty"`
+	Version      string `json:"version,omitempty" yaml:"version,omitempty"`
+}
+
+type DecisionSpec struct {
+	Kind          string             `json:"kind" yaml:"kind"`
+	Labels        []string           `json:"labels,omitempty" yaml:"labels,omitempty"`
+	Question      string             `json:"question,omitempty" yaml:"question,omitempty"`
+	MinConfidence float64            `json:"minConfidence,omitempty" yaml:"min_confidence,omitempty"`
+	AllowAbstain  bool               `json:"allowAbstain,omitempty" yaml:"allow_abstain,omitempty"`
+	OnInvalid     string             `json:"onInvalid,omitempty" yaml:"on_invalid,omitempty"`
+	Reviewers     []DecisionReviewer `json:"reviewers,omitempty" yaml:"reviewers,omitempty"`
+	OnDisagree    string             `json:"onDisagree,omitempty" yaml:"on_disagree,omitempty"`
+}
+
+func (d *DecisionSpec) Validate() error {
+	if d == nil {
+		return nil
+	}
+	switch d.Kind {
+	case "bool":
+		if len(d.Labels) > 0 {
+			return fmt.Errorf("bool decision must not define labels")
+		}
+	case "enum":
+		if len(d.Labels) == 0 || len(d.Labels) > 64 {
+			return fmt.Errorf("enum decision requires 1 to 64 unique labels")
+		}
+		seen := make(map[string]bool, len(d.Labels))
+		for _, lbl := range d.Labels {
+			trimmed := strings.TrimSpace(lbl)
+			if trimmed == "" || seen[trimmed] || strings.EqualFold(trimmed, "ABSTAIN") {
+				return fmt.Errorf("invalid or duplicate decision label %q", lbl)
+			}
+			seen[trimmed] = true
+		}
+	default:
+		return fmt.Errorf("decision kind must be bool or enum")
+	}
+	if d.MinConfidence < 0 || d.MinConfidence > 1 {
+		return fmt.Errorf("minConfidence must be between 0 and 1")
+	}
+	switch d.OnInvalid {
+	case "", "fail", "abstain", "review":
+	default:
+		return fmt.Errorf("onInvalid must be fail, abstain, or review")
+	}
+	switch d.OnDisagree {
+	case "", "review", "abstain", "fail":
+	default:
+		return fmt.Errorf("onDisagree must be review, abstain, or fail")
+	}
+	if len(d.Reviewers) > 8 {
+		return fmt.Errorf("at most 8 reviewers are supported")
+	}
+	for _, r := range d.Reviewers {
+		if r.AgentID == "" && r.ConnectionID == "" && (r.Provider == "" || r.Model == "") {
+			return fmt.Errorf("reviewer must specify agentId, connectionId, or provider+model")
+		}
+	}
+	return nil
+}
+
 type ExecutionOptions struct {
 	Credential  string              `json:"credential,omitempty" yaml:"credential,omitempty"`
 	ModelPolicy *ModelRoutingPolicy `json:"modelPolicy,omitempty" yaml:"model_policy,omitempty"`
+	Decision    *DecisionSpec       `json:"decision,omitempty" yaml:"decision,omitempty"`
 	Action      *ActionPolicy       `json:"action,omitempty" yaml:"action,omitempty"`
 	When        *BranchCondition    `json:"when,omitempty" yaml:"when,omitempty"`
 	Join        string              `json:"join,omitempty" yaml:"join,omitempty"`
@@ -120,6 +189,14 @@ func (o *ExecutionOptions) Clone() *ExecutionOptions {
 		mp.RequiredCapabilities = DeepCopyStringSlice(mp.RequiredCapabilities)
 		copy.ModelPolicy = &mp
 	}
+	if o.Decision != nil {
+		dec := *o.Decision
+		dec.Labels = DeepCopyStringSlice(dec.Labels)
+		if len(o.Decision.Reviewers) > 0 {
+			dec.Reviewers = append([]DecisionReviewer(nil), o.Decision.Reviewers...)
+		}
+		copy.Decision = &dec
+	}
 	if o.Action != nil {
 		action := *o.Action
 		copy.Action = &action
@@ -148,6 +225,11 @@ func (o *ExecutionOptions) Validate(dependencies map[string]bool) error {
 	if o.ModelPolicy != nil {
 		if err := o.ModelPolicy.Validate(); err != nil {
 			return fmt.Errorf("modelPolicy: %w", err)
+		}
+	}
+	if o.Decision != nil {
+		if err := o.Decision.Validate(); err != nil {
+			return fmt.Errorf("decision: %w", err)
 		}
 	}
 	if o.Action != nil {

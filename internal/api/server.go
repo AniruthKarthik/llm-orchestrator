@@ -208,6 +208,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/goals", s.handleStartGoal)
 	mux.HandleFunc("GET /api/v1/goals/{runID}", s.handleGetGoal)
 	mux.HandleFunc("POST /api/v1/goals/{runID}/cancel", s.handleCancelGoal)
+	mux.HandleFunc("POST /api/v1/decisions/evaluate", s.handleEvaluateDecision)
 	mux.HandleFunc("GET /api/v1/events", s.handleListEvents)
 	mux.HandleFunc("GET /api/v1/executions", s.handleListExecutions)
 	mux.HandleFunc("GET /api/v1/executions/{runID}", s.handleGetExecution)

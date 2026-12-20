@@ -1,0 +1,173 @@
+package executor
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
+)
+
+type decisionFakeProvider struct {
+	name  string
+	reply func(req providers.GenerateRequest) string
+}
+
+func (p *decisionFakeProvider) Name() string { return p.name }
+func (p *decisionFakeProvider) Capabilities() providers.Capabilities {
+	return providers.Capabilities{}
+}
+func (p *decisionFakeProvider) ListModels(context.Context) ([]string, error) {
+	return []string{"lite-1"}, nil
+}
+func (p *decisionFakeProvider) GenerateStream(context.Context, providers.GenerateRequest) (<-chan providers.StreamChunk, error) {
+	return nil, nil
+}
+func (p *decisionFakeProvider) Generate(_ context.Context, req providers.GenerateRequest) (*providers.GenerateResponse, error) {
+	return &providers.GenerateResponse{Model: req.Model, Content: p.reply(req)}, nil
+}
+
+func newDecisionTestExecutor(t *testing.T) (*Executor, store.Store) {
+	t.Helper()
+	s := store.NewMemoryStore()
+	e := NewExecutor(NewWorkerRegistry(), agents.NewAgentRegistry(), core.NewMemoryRegistry(), core.NewToolRegistry(), core.NewToolPolicy(), events.NewEventBus(32), s)
+	return e, s
+}
+
+func TestDecisionBranchingInvalidAbstainReviewAndDisagreement(t *testing.T) {
+	primary := &decisionFakeProvider{
+		name: "dec-primary",
+		reply: func(req providers.GenerateRequest) string {
+			joined := req.Messages[1].Content
+			switch {
+			case strings.Contains(joined, "CASE_BOOL_TRUE"):
+				return "```json\n{\"decision\":true,\"confidence\":0.95,\"rationale\":\"urgent\"}\n```"
+			case strings.Contains(joined, "CASE_INVALID"):
+				return `{"decision":"mystery-label","confidence":0.9}`
+			case strings.Contains(joined, "CASE_LOW_CONF"):
+				return `{"decision":"billing","confidence":0.3,"rationale":"unsure"}`
+			case strings.Contains(joined, "CASE_DISAGREE"):
+				return `{"decision":"billing","confidence":0.85,"rationale":"invoice keyword"}`
+			case strings.Contains(joined, "CASE_AGREE"):
+				return `{"decision":"escalate","confidence":0.92,"rationale":"security risk"}`
+			default:
+				return `not json`
+			}
+		},
+	}
+	reviewer := &decisionFakeProvider{
+		name: "dec-reviewer",
+		reply: func(req providers.GenerateRequest) string {
+			if strings.Contains(req.Messages[1].Content, "CASE_AGREE") {
+				return `{"decision":"escalate","confidence":0.9}`
+			}
+			return `{"decision":"escalate","confidence":0.88,"rationale":"disagrees with billing"}`
+		},
+	}
+	providers.Register(primary)
+	providers.Register(reviewer)
+	defer providers.Clear()
+
+	ctx := t.Context()
+	exec, s := newDecisionTestExecutor(t)
+
+	// 1. Bool decision drives deterministic downstream branch.
+	classify := core.NewTask("classify", "wf-bool", "decision.classify", "", map[string]any{"text": "CASE_BOOL_TRUE"}, nil)
+	classify.Provider, classify.Model = "dec-primary", "lite-1"
+	classify.Options = &core.ExecutionOptions{Decision: &core.DecisionSpec{Kind: "bool", MinConfidence: 0.7}}
+
+	trueBranch := core.NewTask("on-true", "wf-bool", "file.create", "", map[string]any{"name": "yes.txt", "mediaType": "text/plain", "content": "urgent"}, []string{"classify"})
+	trueBranch.Options = &core.ExecutionOptions{When: &core.BranchCondition{Source: core.OutputReference{TaskID: "classify", Path: []string{"decision"}}, Operator: "equals", Value: true}}
+
+	falseBranch := core.NewTask("on-false", "wf-bool", "file.create", "", map[string]any{"name": "no.txt", "mediaType": "text/plain", "content": "normal"}, []string{"classify"})
+	falseBranch.Options = &core.ExecutionOptions{When: &core.BranchCondition{Source: core.OutputReference{TaskID: "classify", Path: []string{"decision"}}, Operator: "equals", Value: false}}
+
+	wf := testWorkflow(t, "wf-bool", classify, trueBranch, falseBranch)
+	if err := exec.Execute(ctx, wf); err != nil {
+		t.Fatalf("bool decision workflow failed: %v", err)
+	}
+	if trueBranch.GetStatus() != core.TaskCompleted || falseBranch.GetStatus() != core.TaskSkipped {
+		t.Fatalf("expected true branch COMPLETED and false SKIPPED, got true=%s false=%s", trueBranch.GetStatus(), falseBranch.GetStatus())
+	}
+
+	// 2. Invalid closed-set label with onInvalid=review routes to REVIEW with decision=null.
+	invTask := core.NewTask("inv", "wf-inv", "decision.classify", "", map[string]any{"text": "CASE_INVALID"}, nil)
+	invTask.Provider, invTask.Model = "dec-primary", "lite-1"
+	invSpec := core.DecisionSpec{Kind: "enum", Labels: []string{"billing", "technical", "escalate"}, OnInvalid: "review"}
+	res, err := exec.ExecuteDecision(ctx, NewExecutionContext("wf-inv", core.NewArtifactRegistry(), core.NewMemoryRegistry(), core.NewToolRegistry(), core.NewToolPolicy()), invTask, invSpec, invTask.Input)
+	if err != nil {
+		t.Fatalf("expected review handling on invalid label, got err: %v", err)
+	}
+	if res.Outcome != DecisionOutcomeReview || !res.Invalid || !res.NeedsReview || res.Decision != nil {
+		t.Fatalf("unexpected invalid->review result: %+v", res)
+	}
+
+	// 3. Invalid label with onInvalid=fail returns error.
+	failSpec := core.DecisionSpec{Kind: "enum", Labels: []string{"billing", "technical", "escalate"}, OnInvalid: "fail"}
+	if _, err := exec.ExecuteDecision(ctx, nil, invTask, failSpec, invTask.Input); err == nil {
+		t.Fatal("expected error for invalid label with onInvalid=fail")
+	}
+
+	// 4. Low confidence with allowAbstain=true yields ABSTAIN and decision=null.
+	lowTask := core.NewTask("low", "wf-low", "decision.classify", "", map[string]any{"text": "CASE_LOW_CONF"}, nil)
+	lowTask.Provider, lowTask.Model = "dec-primary", "lite-1"
+	lowSpec := core.DecisionSpec{Kind: "enum", Labels: []string{"billing", "technical"}, MinConfidence: 0.7, AllowAbstain: true}
+	lowRes, err := exec.ExecuteDecision(ctx, nil, lowTask, lowSpec, lowTask.Input)
+	if err != nil || lowRes.Outcome != DecisionOutcomeAbstain || !lowRes.Abstained || lowRes.Decision != nil {
+		t.Fatalf("unexpected low-confidence abstain result: %+v (%v)", lowRes, err)
+	}
+
+	// 5. Cross-check reviewer disagreement routes to REVIEW and records both votes + versions.
+	disTask := core.NewTask("dis", "wf-dis", "decision.classify", "", map[string]any{"text": "CASE_DISAGREE"}, nil)
+	disTask.Provider, disTask.Model = "dec-primary", "lite-1"
+	disSpec := core.DecisionSpec{
+		Kind:       "enum",
+		Labels:     []string{"billing", "escalate"},
+		OnDisagree: "review",
+		Reviewers:  []core.DecisionReviewer{{ID: "sec-rev", Provider: "dec-reviewer", Model: "rev-2", Version: "v2"}},
+	}
+	disRes, err := exec.ExecuteDecision(ctx, nil, disTask, disSpec, disTask.Input)
+	if err != nil {
+		t.Fatalf("expected REVIEW on disagreement, got err: %v", err)
+	}
+	if disRes.Outcome != DecisionOutcomeReview || !disRes.Disagreed || disRes.Consensus || !disRes.NeedsReview || disRes.Decision != nil || len(disRes.Votes) != 2 {
+		t.Fatalf("unexpected disagreement result: %+v", disRes)
+	}
+	if disRes.Votes[1].Reviewer != "sec-rev" || disRes.Votes[1].Version != "v2" {
+		t.Fatalf("missing reviewer attribution: %+v", disRes.Votes)
+	}
+
+	// 6. Disagreement with onDisagree=fail fails closed.
+	disSpec.OnDisagree = "fail"
+	if failRes, err := exec.ExecuteDecision(ctx, nil, disTask, disSpec, disTask.Input); err == nil || failRes.Outcome != DecisionOutcomeDisagreed {
+		t.Fatalf("expected DISAGREED error, got %+v (%v)", failRes, err)
+	}
+
+	// 7. Agreement keeps DECIDED with consensus=true.
+	agreeTask := core.NewTask("agr", "wf-agr", "decision.classify", "", map[string]any{"text": "CASE_AGREE"}, nil)
+	agreeTask.Provider, agreeTask.Model = "dec-primary", "lite-1"
+	agreeRes, err := exec.ExecuteDecision(ctx, nil, agreeTask, disSpec, agreeTask.Input)
+	if err != nil || agreeRes.Outcome != DecisionOutcomeDecided || !agreeRes.Consensus || agreeRes.Disagreed || agreeRes.Decision != "escalate" {
+		t.Fatalf("unexpected consensus result: %+v (%v)", agreeRes, err)
+	}
+
+	// Verify DECISION_RECORDED event persisted in workflow trace.
+	trace, err := s.ReadTrace(ctx, wf.RunID, "", 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sawEvent := false
+	for _, ev := range trace {
+		if ev.Type == string(events.DecisionRecorded) && ev.Payload["model"] == "lite-1" {
+			sawEvent = true
+			break
+		}
+	}
+	if !sawEvent {
+		t.Fatalf("expected DECISION_RECORDED event in run trace, got %d events", len(trace))
+	}
+}

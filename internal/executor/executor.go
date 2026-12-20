@@ -97,6 +97,8 @@ func NewExecutor(
 	registry.Register("tool.invoke", toolStepWorker{executor: exec})
 	registry.Register("mcp.call", mcpWorker{executor: exec})
 	registry.Register("a2a.invoke", a2aWorker{executor: exec})
+	registry.Register("decision.classify", decisionWorker{executor: exec})
+	registry.Register("decision.evaluate", decisionEvalWorker{executor: exec})
 	return exec
 }
 
@@ -727,6 +729,14 @@ type agentCallBudgetKey struct{}
 type agentCallBudget struct{ remaining int }
 
 func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *ExecutionContext, artifacts *core.ArtifactView, router Router) (TaskHandler, error) {
+	if task.Name == "decision.classify" || (task.Options != nil && task.Options.Decision != nil && task.Name != "decision.evaluate") {
+		w := decisionWorker{executor: e}
+		return w.Execute, nil
+	}
+	if task.Name == "decision.evaluate" {
+		w := decisionEvalWorker{executor: e}
+		return w.Execute, nil
+	}
 	registry := e.agentRegistry
 	if execCtx.routingAgents != nil {
 		registry = execCtx.routingAgents

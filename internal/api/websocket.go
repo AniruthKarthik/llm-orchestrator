@@ -80,6 +80,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		events.ToolInvoked,
 		events.ToolFailed,
 		events.HandoffRecorded,
+		events.DecisionRecorded,
 		events.TaskRetried,
 		events.TaskCompleted,
 		events.TaskFailed,

@@ -51,7 +51,8 @@ func allowed(role, route string) bool {
 		return role == "builder"
 	case executeWorkflowRoute, "POST /api/v1/executions/{runID}/resume", "POST /api/v1/executions/{runID}/cancel",
 		"POST /api/v1/a2a/tasks", "POST /api/v1/a2a/tasks/{runID}/cancel", "POST /api/v1/a2a/tasks/{runID}/resume",
-		"POST /api/v1/goals", "POST /api/v1/goals/{runID}/cancel":
+		"POST /api/v1/goals", "POST /api/v1/goals/{runID}/cancel",
+		"POST /api/v1/decisions/evaluate":
 		return role == "operator"
 	case "POST /api/v1/workflows/{id}/tasks/{taskID}/approve", "POST /api/v1/workflows/{id}/tasks/{taskID}/reject", "POST /api/v1/effects/{key}/resolve":
 		return role == "approver"
