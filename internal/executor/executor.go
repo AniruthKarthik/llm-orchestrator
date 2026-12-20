@@ -28,9 +28,10 @@ const maxStageWorkers = 100
 type Executor struct {
 	waiting          map[string][]*Reservation
 	overlapPolicies  map[string]string
-	managedProviders bool
-	providerResolver agents.ProviderResolver
-	registry         *WorkerRegistry
+	managedProviders   bool
+	providerResolver   agents.ProviderResolver
+	toolSecretResolver ToolSecretResolver
+	registry           *WorkerRegistry
 	agentRegistry    *agents.AgentRegistry
 	memoryRegistry   *core.MemoryRegistry
 	toolRegistry     *core.ToolRegistry
@@ -69,7 +70,7 @@ func NewExecutor(
 	for _, name := range []string{"file.create", "file.read", "file.write"} {
 		registry.Register(name, fileWorker{store, name})
 	}
-	return &Executor{
+	exec := &Executor{
 		registry:            registry,
 		agentRegistry:       agentRegistry,
 		memoryRegistry:      memoryRegistry,
@@ -88,6 +89,10 @@ func NewExecutor(
 		reservations:        make(map[string]*Reservation),
 		approvals:           make(map[string]*pendingApproval),
 	}
+	registry.Register("tool.invoke", toolStepWorker{executor: exec})
+	registry.Register("mcp.call", mcpWorker{executor: exec})
+	registry.Register("a2a.invoke", a2aWorker{executor: exec})
+	return exec
 }
 
 func (e *Executor) RequireManagedProviders() { e.managedProviders = true }
@@ -754,13 +759,15 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("no worker or agent for task %s", task.ID)
 	}
+	invoker := governedToolInvoker{executor: e, execCtx: execCtx}
 	agentExecutor := agents.NewAgentExecutor(registry, nil, e.eventBus).
 		WithArtifactView(artifacts).
 		WithEventSink(e.publishEvent).
 		WithProviderResolver(e.providerResolver).
 		WithManagedProviders(e.managedProviders).
 		WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy}).
-		WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy)
+		WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy).
+		WithToolInvoker(invoker)
 	if len(ids) == 1 && execCtx != nil && (execCtx.runInput != nil || len(execCtx.pinnedSkills) > 0) {
 		if baseAgent, found := registry.Get(ids[0]); found {
 			cloned := *baseAgent
@@ -798,7 +805,8 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 					WithProviderResolver(e.providerResolver).
 					WithManagedProviders(e.managedProviders).
 					WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy}).
-					WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy)
+					WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy).
+					WithToolInvoker(invoker)
 			}
 			if scope, ok := cloned.Config["credentialScope"].(string); ok && scope != "" && (task.Options == nil || task.Options.Credential == "") {
 				if task.Options == nil {

@@ -139,6 +139,8 @@ func openRuntime(cfg *config.Config, spec config.Workspace, shared bool) (_ *wor
 		events.ActionUncertain,
 		events.ActionResolved,
 		events.BudgetExhausted,
+		events.ToolInvoked,
+		events.ToolFailed,
 		events.TaskRetried,
 		events.TaskCompleted,
 		events.TaskFailed,

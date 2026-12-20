@@ -22,6 +22,7 @@ type MemoryStore struct {
 	skillHeads    map[string]int
 	agentVersions map[string][]AgentVersion
 	agentHeads    map[string]int
+	tools         map[string]ToolAction
 	credentials   map[string][]byte
 	members       map[string]Member
 	workspace     string
@@ -56,6 +57,7 @@ func NewMemoryStore() *MemoryStore {
 		skillHeads:    make(map[string]int),
 		agentVersions: make(map[string][]AgentVersion),
 		agentHeads:    make(map[string]int),
+		tools:         make(map[string]ToolAction),
 		credentials:   make(map[string][]byte),
 		members:     make(map[string]Member),
 		workspace:   DefaultWorkspace,

@@ -40,7 +40,7 @@ func (s *Server) authMiddleware(routes *http.ServeMux, next http.Handler) http.H
 		if scoped, ok := s.triggerRequest(r); ok {
 			_, pattern := routes.Handler(r)
 			switch pattern {
-			case executeWorkflowRoute, executionStatusRoute:
+			case executeWorkflowRoute, executionStatusRoute, mcpRoute:
 				next.ServeHTTP(w, scoped.WithContext(executor.WithActor(scoped.Context(), "trigger:"+triggerWorkflow(scoped))))
 			default:
 				writeError(w, http.StatusForbidden, "workflow trigger credential does not allow this operation")

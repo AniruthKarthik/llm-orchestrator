@@ -13,6 +13,8 @@ const (
 	ActionUncertain        EventType = "ACTION_UNCERTAIN"
 	ActionResolved         EventType = "ACTION_RESOLVED"
 	BudgetExhausted        EventType = "BUDGET_EXHAUSTED"
+	ToolInvoked            EventType = "TOOL_INVOKED"
+	ToolFailed             EventType = "TOOL_FAILED"
 	TaskSkipped            EventType = "TASK_SKIPPED"
 	TaskCanceled           EventType = "TASK_CANCELED"
 	TaskRetried            EventType = "TASK_RETRIED"

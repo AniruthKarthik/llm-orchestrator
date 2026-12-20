@@ -40,5 +40,9 @@ func (p *OpenAIProvider) Generate(
 	if len(openaiResp.Choices) == 0 {
 		return nil, providers.GenerationError(p.Name(), resp)
 	}
-	return providers.TextResult(p.Name(), mapGenerateResponse(openaiResp))
+	mapped := mapGenerateResponse(openaiResp)
+	if len(mapped.ToolCalls) > 0 {
+		return mapped, nil
+	}
+	return providers.TextResult(p.Name(), mapped)
 }

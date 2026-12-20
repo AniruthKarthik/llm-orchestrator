@@ -58,11 +58,20 @@ func (v *Vault) binding(id string) []byte {
 }
 
 func (v *Vault) Put(ctx context.Context, id string, scope Scope, secret string, expiry time.Time) error {
-	if scope.AgentID == "" || scope.Action != "generate" || id == "" || len(secret) > 8192 || secret == "" || strings.ContainsAny(secret, " \r\n\t") || !expiry.After(time.Now()) {
+	if scope.AgentID == "" || id == "" || len(secret) > 8192 || secret == "" || strings.ContainsAny(secret, " \r\n\t") || !expiry.After(time.Now()) {
 		return ErrDenied
 	}
-	if _, err := Adapter(scope.Provider, secret); err != nil {
-		return err
+	switch scope.Action {
+	case "generate":
+		if _, err := Adapter(scope.Provider, secret); err != nil {
+			return err
+		}
+	case "tool.invoke":
+		if scope.Provider == "" || len(scope.Provider) > 128 || strings.ContainsAny(scope.Provider, " \r\n\t") {
+			return ErrDenied
+		}
+	default:
+		return ErrDenied
 	}
 	data, err := json.Marshal(grant{scope, secret, expiry})
 	if err != nil {
@@ -70,6 +79,11 @@ func (v *Vault) Put(ctx context.Context, id string, scope Scope, secret string, 
 	}
 	encrypted := v.aead.Seal(nil, nil, data, v.binding(id))
 	return v.db.PutCredential(ctx, store.CredentialRecord{ID: id, Ciphertext: encrypted})
+}
+
+// ResolveToolSecret resolves a credential strictly scoped to (workspace, agentID, toolName, "tool.invoke").
+func (v *Vault) ResolveToolSecret(ctx context.Context, id, agentID, toolName string) (string, error) {
+	return v.resolve(ctx, id, Scope{AgentID: agentID, Provider: toolName, Action: "tool.invoke"})
 }
 
 func (v *Vault) resolve(ctx context.Context, id string, scope Scope) (string, error) {

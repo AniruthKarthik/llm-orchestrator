@@ -90,10 +90,16 @@ type UsageBudgetHook interface {
 	Release(ctx context.Context, reservationID string)
 }
 
+type ToolInvoker interface {
+	ToolDefinitions(ctx context.Context, agentID string, names []string) ([]providers.ToolDefinition, error)
+	Invoke(ctx context.Context, agentID string, task *core.Task, toolName string, args map[string]any) (map[string]any, error)
+}
+
 type AgentExecutor struct {
 	managedOnly      bool
 	resolver         ProviderResolver
 	budgetHook       UsageBudgetHook
+	toolInvoker      ToolInvoker
 	actor            string
 	workspaceID      string
 	eventSink        func(context.Context, events.Event)
@@ -142,6 +148,11 @@ func (e *AgentExecutor) WithCorrelation(workspaceID, actor string) *AgentExecuto
 	return e
 }
 
+func (e *AgentExecutor) WithToolInvoker(invoker ToolInvoker) *AgentExecutor {
+	e.toolInvoker = invoker
+	return e
+}
+
 func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.Task) (map[string]any, error) {
 	agent, exists := e.registry.Get(agentID)
 	if !exists {
@@ -178,33 +189,71 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 			return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: err}
 		}
 
-		reservationID := ""
-		if e.budgetHook != nil {
-			reservationID, err = e.budgetHook.Reserve(ctx, agent.Provider, agent.Model, task, req)
+		if e.toolInvoker != nil && provider.Capabilities().SupportsTools && len(agent.Tools) > 0 {
+			if toolDefs, tErr := e.toolInvoker.ToolDefinitions(ctx, agent.ID, agent.Tools); tErr == nil && len(toolDefs) > 0 {
+				req.Tools = toolDefs
+			}
+		}
+
+		var resp *providers.GenerateResponse
+		var latency time.Duration
+		var totalUsage providers.TokenUsage
+		const maxToolRounds = 5
+		for round := 0; round <= maxToolRounds; round++ {
+			reservationID := ""
+			if e.budgetHook != nil {
+				reservationID, err = e.budgetHook.Reserve(ctx, agent.Provider, agent.Model, task, req)
+				if err != nil {
+					return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: err}
+				}
+			}
+
+			started := time.Now()
+			resp, err = provider.Generate(ctx, req)
+			latency += time.Since(started)
 			if err != nil {
-				return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: err}
+				if e.budgetHook != nil && reservationID != "" {
+					e.budgetHook.Release(ctx, reservationID)
+				}
+				return nil, fmt.Errorf("LLM generation failed: %w", err)
 			}
-		}
-
-		started := time.Now()
-		resp, err := provider.Generate(ctx, req)
-		latency := time.Since(started)
-		if err != nil {
+			if resp == nil {
+				if e.budgetHook != nil && reservationID != "" {
+					e.budgetHook.Release(ctx, reservationID)
+				}
+				return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: fmt.Errorf("provider %s returned no generation response", agent.Provider)}
+			}
 			if e.budgetHook != nil && reservationID != "" {
-				e.budgetHook.Release(ctx, reservationID)
+				e.budgetHook.Settle(ctx, reservationID, agent.Provider, agent.Model, resp.Usage)
 			}
-			return nil, fmt.Errorf("LLM generation failed: %w", err)
-		}
+			totalUsage.PromptTokens += resp.Usage.PromptTokens
+			totalUsage.CompletionTokens += resp.Usage.CompletionTokens
+			totalUsage.TotalTokens += resp.Usage.TotalTokens
 
-		if resp == nil {
-			if e.budgetHook != nil && reservationID != "" {
-				e.budgetHook.Release(ctx, reservationID)
+			if len(resp.ToolCalls) == 0 || e.toolInvoker == nil {
+				break
 			}
-			return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: fmt.Errorf("provider %s returned no generation response", agent.Provider)}
+			if round == maxToolRounds {
+				return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: fmt.Errorf("exceeded maximum tool call rounds (%d)", maxToolRounds)}
+			}
+			req.Messages = append(req.Messages, providers.Message{Role: "assistant", Content: resp.Content, ToolCalls: resp.ToolCalls})
+			for _, tc := range resp.ToolCalls {
+				toolResult, toolErr := e.toolInvoker.Invoke(ctx, agent.ID, task, tc.Name, tc.Arguments)
+				var serialized string
+				if toolErr != nil {
+					b, _ := json.Marshal(map[string]any{"error": toolErr.Error()})
+					serialized = string(b)
+				} else {
+					b, _ := json.Marshal(toolResult)
+					serialized = string(b)
+				}
+				if len(serialized) > 16<<10 {
+					serialized = serialized[:16<<10]
+				}
+				req.Messages = append(req.Messages, providers.Message{Role: "tool", ToolCallID: tc.ID, Content: serialized})
+			}
 		}
-		if e.budgetHook != nil && reservationID != "" {
-			e.budgetHook.Settle(ctx, reservationID, agent.Provider, agent.Model, resp.Usage)
-		}
+		resp.Usage = totalUsage
 
 		// Publish token usage
 		if e.eventSink != nil || e.eventBus != nil {
