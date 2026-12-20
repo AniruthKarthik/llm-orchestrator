@@ -79,6 +79,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		events.BudgetExhausted,
 		events.ToolInvoked,
 		events.ToolFailed,
+		events.HandoffRecorded,
 		events.TaskRetried,
 		events.TaskCompleted,
 		events.TaskFailed,

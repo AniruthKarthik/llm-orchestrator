@@ -63,8 +63,10 @@ func (v *Vault) Put(ctx context.Context, id string, scope Scope, secret string, 
 	}
 	switch scope.Action {
 	case "generate":
-		if _, err := Adapter(scope.Provider, secret); err != nil {
-			return err
+		if scope.Provider != "local" {
+			if _, err := Adapter(scope.Provider, secret); err != nil {
+				return err
+			}
 		}
 	case "tool.invoke":
 		if scope.Provider == "" || len(scope.Provider) > 128 || strings.ContainsAny(scope.Provider, " \r\n\t") {
@@ -84,6 +86,19 @@ func (v *Vault) Put(ctx context.Context, id string, scope Scope, secret string, 
 // ResolveToolSecret resolves a credential strictly scoped to (workspace, agentID, toolName, "tool.invoke").
 func (v *Vault) ResolveToolSecret(ctx context.Context, id, agentID, toolName string) (string, error) {
 	return v.resolve(ctx, id, Scope{AgentID: agentID, Provider: toolName, Action: "tool.invoke"})
+}
+
+// ResolveModelSecret resolves a model credential strictly scoped to (workspace, agentID, provider, "generate").
+func (v *Vault) ResolveModelSecret(ctx context.Context, id, agentID, provider string) (string, error) {
+	return v.resolve(ctx, id, Scope{AgentID: agentID, Provider: provider, Action: "generate"})
+}
+
+// WrapRedacted wraps a provider so its resolved secret is stripped from transport and response errors.
+func WrapRedacted(p providers.Provider, secret string) providers.Provider {
+	if secret == "" || p == nil {
+		return p
+	}
+	return &scopedProvider{Provider: p, secret: secret}
 }
 
 func (v *Vault) resolve(ctx context.Context, id string, scope Scope) (string, error) {

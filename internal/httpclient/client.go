@@ -15,12 +15,17 @@ type Client struct {
 }
 
 func NewClient(apikey string, baseURL string, timeout time.Duration) *Client {
+	return NewClientWithHTTP(apikey, baseURL, &http.Client{Timeout: timeout})
+}
+
+func NewClientWithHTTP(apikey string, baseURL string, httpClient *http.Client) *Client {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
 	return &Client{
-		httpClient: &http.Client{
-			Timeout: timeout,
-		},
-		apiKey:  apikey,
-		baseURL: baseURL,
+		httpClient: httpClient,
+		apiKey:     apikey,
+		baseURL:    baseURL,
 	}
 }
 

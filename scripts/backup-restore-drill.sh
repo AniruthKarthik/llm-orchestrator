@@ -13,7 +13,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 dump_file="$tmp/orchestrator.dump"
-expected_version="${EXPECTED_MIGRATION_VERSION:-24}"
+expected_version="${EXPECTED_MIGRATION_VERSION:-26}"
 
 echo "Backing up source database..."
 pg_dump --format=custom --no-owner --no-privileges --file="$dump_file" "$SOURCE_DB_URL"
@@ -29,7 +29,7 @@ if [[ "$version_line" != "${expected_version}:clean" ]]; then
     exit 1
 fi
 
-for table in workspace_binding workflows execution_runs execution_approvals action_effects files file_versions workspace_budget external_workers worker_assignments skill_versions skill_heads agent_versions agent_heads tool_actions; do
+for table in workspace_binding workflows execution_runs execution_approvals action_effects files file_versions workspace_budget external_workers worker_assignments skill_versions skill_heads agent_versions agent_heads tool_actions coordination_handoffs model_connections; do
     src_count=$(psql "$SOURCE_DB_URL" -Atc "SELECT count(*) FROM $table;")
     dst_count=$(psql "$TARGET_DB_URL" -Atc "SELECT count(*) FROM $table;")
     if [[ "$src_count" != "$dst_count" ]]; then

@@ -250,8 +250,8 @@ func TestPostgresArtifactMigrations(t *testing.T) {
 			}
 			mustMigrate(t, m.Up())
 			version, dirty, err := m.Version()
-			if err != nil || version != 24 || dirty {
-				t.Fatalf("expected clean version 24, got %d, dirty=%v, err=%v", version, dirty, err)
+			if err != nil || version != 26 || dirty {
+				t.Fatalf("expected clean version 26, got %d, dirty=%v, err=%v", version, dirty, err)
 			}
 			if scenario.upgrade == nil {
 				seedLegacyTask(t, db)

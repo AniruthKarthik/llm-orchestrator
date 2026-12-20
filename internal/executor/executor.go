@@ -29,8 +29,10 @@ type Executor struct {
 	waiting          map[string][]*Reservation
 	overlapPolicies  map[string]string
 	managedProviders   bool
-	providerResolver   agents.ProviderResolver
-	toolSecretResolver ToolSecretResolver
+	providerResolver    agents.ProviderResolver
+	modelSecretResolver ModelSecretResolver
+	modelPool           *ModelPool
+	toolSecretResolver  ToolSecretResolver
 	registry           *WorkerRegistry
 	agentRegistry    *agents.AgentRegistry
 	memoryRegistry   *core.MemoryRegistry
@@ -52,6 +54,7 @@ type Executor struct {
 
 	// workflowCancels tracks cancel functions for all in flight workflows.
 	workflowCancels map[string]context.CancelFunc
+	goalCancels     map[string]context.CancelCauseFunc
 	reservations    map[string]*Reservation
 	approvals       map[string]*pendingApproval
 	drained         chan struct{}
@@ -80,12 +83,14 @@ func NewExecutor(
 		eventBus:            eventBus,
 		store:               store,
 		router:              NewCapabilityAwareRouter(),
+		modelPool:           NewModelPool(store),
 		alerts:              observer.NewAlertTracker(time.Minute, 3),
 		tracer:              observer.NewSpanRecorder(500),
 		taskMiddlewares:     make([]TaskMiddleware, 0),
 		workflowMiddlewares: make([]WorkflowMiddleware, 0),
 		concurrencyLimiter:  NewConcurrencyLimiter(100), // Default limit
 		workflowCancels:     make(map[string]context.CancelFunc),
+		goalCancels:         make(map[string]context.CancelCauseFunc),
 		reservations:        make(map[string]*Reservation),
 		approvals:           make(map[string]*pendingApproval),
 	}
@@ -100,6 +105,16 @@ func (e *Executor) RequireManagedProviders() { e.managedProviders = true }
 // SetProviderResolver installs the workspace vault during startup.
 func (e *Executor) SetProviderResolver(resolver agents.ProviderResolver) {
 	e.providerResolver = resolver
+}
+
+// SetModelSecretResolver installs the workspace vault for policy-routed model connections.
+func (e *Executor) SetModelSecretResolver(resolver ModelSecretResolver) {
+	e.modelSecretResolver = resolver
+}
+
+// ModelPool returns the workspace's policy-driven model router and health tracker.
+func (e *Executor) ModelPool() *ModelPool {
+	return e.modelPool
 }
 
 // WithConcurrencyLimit sets the global concurrency limit for task execution.
@@ -820,6 +835,11 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 		}
 	}
 	return func(ctx context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
+		if task.Options != nil && task.Options.ModelPolicy != nil && len(ids) == 1 {
+			if baseAgent, found := registry.Get(ids[0]); found {
+				return e.executeRoutedAgent(ctx, execCtx, artifacts, baseAgent, task, invoker)
+			}
+		}
 		var last error
 		budget, _ := ctx.Value(agentCallBudgetKey{}).(*agentCallBudget)
 		if budget == nil {

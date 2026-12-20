@@ -1,12 +1,33 @@
+import api from '@/api/client';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
-import { HardDrive, Cpu, Globe, Loader2, AlertCircle } from 'lucide-react';
-import { useEffect } from 'react';
+import { HardDrive, Cpu, Globe, Loader2, AlertCircle, Shield } from 'lucide-react';
+import { useEffect, useState } from 'react';
+
+interface ModelConnectionView {
+  id: string;
+  provider: string;
+  accountType: string;
+  privacy: string;
+  entitlementStatus: string;
+  entitlementMessage?: string;
+  endpoint?: string;
+  models?: string[];
+  allowedFallbacks?: string[];
+  costPer1kUsd?: number;
+  maxLatencyMs?: number;
+  enabled: boolean;
+}
 
 export default function ProvidersPage() {
   const { providers, fetchProviders } = useWorkflowStore();
+  const [connections, setConnections] = useState<ModelConnectionView[]>([]);
 
   useEffect(() => {
     fetchProviders();
+    api
+      .get<ModelConnectionView[]>('/models/connections')
+      .then((res) => setConnections(Array.isArray(res.data) ? res.data : []))
+      .catch(() => setConnections([]));
   }, [fetchProviders]);
 
   if (providers.isLoading) {
@@ -95,6 +116,45 @@ export default function ProvidersPage() {
           ))}
         </div>
       )}
+
+      <div className="space-y-3 pt-4 border-t border-border">
+        <div>
+          <h2 className="text-lg font-bold text-foreground flex items-center gap-2">
+            <Shield size={18} className="text-primary" /> Workspace Model Connections
+          </h2>
+          <p className="text-sm text-muted-foreground">
+            Scoped provider accounts, privacy tiers, entitlement status, and allowed fallback chains.
+          </p>
+        </div>
+        {connections.length === 0 ? (
+          <div className="p-6 text-center bg-card border border-dashed border-border rounded-lg text-sm text-muted-foreground">
+            No workspace model connections configured yet.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {connections.map((c) => (
+              <div key={c.id} className="bg-card border border-border rounded-lg p-4 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-sm text-foreground">{c.id}</span>
+                  <span className="px-2 py-0.5 rounded-full bg-secondary border border-border font-semibold uppercase text-[10px]">
+                    {c.entitlementStatus}
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2 text-muted-foreground">
+                  <span>Provider: <strong className="text-foreground">{c.provider}</strong></span>
+                  <span>Account: <strong className="text-foreground">{c.accountType}</strong></span>
+                  <span>Privacy: <strong className="text-foreground">{c.privacy}</strong></span>
+                </div>
+                {c.endpoint && <div className="font-mono text-[11px] truncate text-muted-foreground">{c.endpoint}</div>}
+                {c.entitlementMessage && <div className="text-muted-foreground">{c.entitlementMessage}</div>}
+                {c.allowedFallbacks && c.allowedFallbacks.length > 0 && (
+                  <div className="text-muted-foreground">Fallbacks: {c.allowedFallbacks.join(' → ')}</div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

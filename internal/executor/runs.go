@@ -241,6 +241,10 @@ func configureRunAgents(execCtx *ExecutionContext, def store.Definition) error {
 func (e *Executor) CancelRun(workflowID, runID string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if cancel, ok := e.goalCancels[runID]; ok {
+		cancel(errGoalCanceled)
+		return nil
+	}
 	if r := e.reservations[workflowID]; r != nil && r.run.ID == runID {
 		r.cancel()
 		return nil

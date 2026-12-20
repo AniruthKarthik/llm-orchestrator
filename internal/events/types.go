@@ -15,6 +15,7 @@ const (
 	BudgetExhausted        EventType = "BUDGET_EXHAUSTED"
 	ToolInvoked            EventType = "TOOL_INVOKED"
 	ToolFailed             EventType = "TOOL_FAILED"
+	HandoffRecorded        EventType = "HANDOFF_RECORDED"
 	TaskSkipped            EventType = "TASK_SKIPPED"
 	TaskCanceled           EventType = "TASK_CANCELED"
 	TaskRetried            EventType = "TASK_RETRIED"

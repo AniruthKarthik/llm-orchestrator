@@ -137,6 +137,12 @@ func (s *Server) Routes() http.Handler {
 	}
 	// Meta
 	mux.HandleFunc("GET /api/v1/meta/providers", s.handleListProviders)
+	mux.HandleFunc("GET /api/v1/models/connections", s.handleModelConnections)
+	mux.HandleFunc("GET /api/v1/models/connections/{id}", s.handleModelConnections)
+	mux.HandleFunc("PUT /api/v1/models/connections/{id}", s.handleModelConnections)
+	mux.HandleFunc("DELETE /api/v1/models/connections/{id}", s.handleModelConnections)
+	mux.HandleFunc("POST /api/v1/models/connections/{id}/verify", s.handleVerifyModelConnection)
+	mux.HandleFunc("POST /api/v1/models/route", s.handleRouteModel)
 
 	// Config
 	if s.composeEditing {
@@ -199,6 +205,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/a2a/tasks/{runID}", s.handleA2AGetTask)
 	mux.HandleFunc("POST /api/v1/a2a/tasks/{runID}/cancel", s.handleA2ACancelTask)
 	mux.HandleFunc("POST /api/v1/a2a/tasks/{runID}/resume", s.handleA2AResumeTask)
+	mux.HandleFunc("POST /api/v1/goals", s.handleStartGoal)
+	mux.HandleFunc("GET /api/v1/goals/{runID}", s.handleGetGoal)
+	mux.HandleFunc("POST /api/v1/goals/{runID}/cancel", s.handleCancelGoal)
 	mux.HandleFunc("GET /api/v1/events", s.handleListEvents)
 	mux.HandleFunc("GET /api/v1/executions", s.handleListExecutions)
 	mux.HandleFunc("GET /api/v1/executions/{runID}", s.handleGetExecution)

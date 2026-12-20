@@ -35,14 +35,52 @@ type ActionPolicy struct {
 	ApprovalTTLMs  int64  `json:"approvalTtlMs,omitempty" yaml:"approval_ttl_ms,omitempty"`
 }
 
+type ModelRoutingPolicy struct {
+	ConnectionID         string   `json:"connectionId,omitempty" yaml:"connection_id,omitempty"`
+	RequiredCapabilities []string `json:"requiredCapabilities,omitempty" yaml:"required_capabilities,omitempty"`
+	Privacy              string   `json:"privacy,omitempty" yaml:"privacy,omitempty"`
+	MaxLatencyMs         int      `json:"maxLatencyMs,omitempty" yaml:"max_latency_ms,omitempty"`
+	MaxCostPer1kUSD      float64  `json:"maxCostPer1kUsd,omitempty" yaml:"max_cost_per_1k_usd,omitempty"`
+	Prefer               string   `json:"prefer,omitempty" yaml:"prefer,omitempty"`
+	AllowFallback        bool     `json:"allowFallback,omitempty" yaml:"allow_fallback,omitempty"`
+}
+
+func (p *ModelRoutingPolicy) Validate() error {
+	if p == nil {
+		return nil
+	}
+	switch p.Privacy {
+	case "", "standard", "enterprise_zero_retention", "local_only":
+	default:
+		return fmt.Errorf("invalid privacy tier %q", p.Privacy)
+	}
+	switch p.Prefer {
+	case "", "cost", "latency", "privacy":
+	default:
+		return fmt.Errorf("invalid routing preference %q", p.Prefer)
+	}
+	if p.MaxLatencyMs < 0 || p.MaxCostPer1kUSD < 0 {
+		return fmt.Errorf("maxLatencyMs and maxCostPer1kUsd must be non-negative")
+	}
+	for _, capName := range p.RequiredCapabilities {
+		switch strings.ToLower(strings.TrimSpace(capName)) {
+		case "tools", "vision", "streaming", "json", "local":
+		default:
+			return fmt.Errorf("unknown required capability %q", capName)
+		}
+	}
+	return nil
+}
+
 type ExecutionOptions struct {
-	Credential string           `json:"credential,omitempty" yaml:"credential,omitempty"`
-	Action     *ActionPolicy    `json:"action,omitempty" yaml:"action,omitempty"`
-	When       *BranchCondition `json:"when,omitempty" yaml:"when,omitempty"`
-	Join       string           `json:"join,omitempty" yaml:"join,omitempty"`
-	ForEach    *Iteration       `json:"forEach,omitempty" yaml:"for_each,omitempty"`
-	Context    *ContextBudget   `json:"context,omitempty" yaml:"context,omitempty"`
-	Images     []ImageInput     `json:"images,omitempty" yaml:"images,omitempty"`
+	Credential  string              `json:"credential,omitempty" yaml:"credential,omitempty"`
+	ModelPolicy *ModelRoutingPolicy `json:"modelPolicy,omitempty" yaml:"model_policy,omitempty"`
+	Action      *ActionPolicy       `json:"action,omitempty" yaml:"action,omitempty"`
+	When        *BranchCondition    `json:"when,omitempty" yaml:"when,omitempty"`
+	Join        string              `json:"join,omitempty" yaml:"join,omitempty"`
+	ForEach     *Iteration          `json:"forEach,omitempty" yaml:"for_each,omitempty"`
+	Context     *ContextBudget      `json:"context,omitempty" yaml:"context,omitempty"`
+	Images      []ImageInput        `json:"images,omitempty" yaml:"images,omitempty"`
 }
 
 type OutputReference struct {
@@ -77,6 +115,11 @@ func (o *ExecutionOptions) Clone() *ExecutionOptions {
 	}
 	copy := *o
 	copy.Images = append([]ImageInput(nil), o.Images...)
+	if o.ModelPolicy != nil {
+		mp := *o.ModelPolicy
+		mp.RequiredCapabilities = DeepCopyStringSlice(mp.RequiredCapabilities)
+		copy.ModelPolicy = &mp
+	}
 	if o.Action != nil {
 		action := *o.Action
 		copy.Action = &action
@@ -101,6 +144,11 @@ func (o *ExecutionOptions) Clone() *ExecutionOptions {
 func (o *ExecutionOptions) Validate(dependencies map[string]bool) error {
 	if o == nil {
 		return nil
+	}
+	if o.ModelPolicy != nil {
+		if err := o.ModelPolicy.Validate(); err != nil {
+			return fmt.Errorf("modelPolicy: %w", err)
+		}
 	}
 	if o.Action != nil {
 		if err := o.Action.Validate(); err != nil {

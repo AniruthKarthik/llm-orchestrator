@@ -17,6 +17,8 @@ type Store interface {
 	WorkerStore
 	CatalogStore
 	ToolStore
+	HandoffStore
+	ModelConnectionStore
 	MemberStore
 	CredentialStore
 	ReadMetrics(context.Context) (Metrics, error)

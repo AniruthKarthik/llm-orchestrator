@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/openai"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/secrets"
 )
 
@@ -22,6 +23,13 @@ func RegisterProviders(sm secrets.SecretManager) int {
 		}
 		providers.Register(provider)
 		slog.Info("provider registered", "provider", provider.Name())
+		count++
+	}
+	if localURL, err := sm.Get("LOCAL_LLM_URL"); err == nil && strings.TrimSpace(localURL) != "" {
+		localKey, _ := sm.Get("LOCAL_LLM_API_KEY")
+		local := openai.NewCompatibleProvider("local", localURL, localKey, providers.Capabilities{}, true)
+		providers.Register(local)
+		slog.Info("local offline provider registered", "provider", local.Name())
 		count++
 	}
 	return count
