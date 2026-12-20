@@ -15,6 +15,7 @@ type Store interface {
 	ActionStore
 	BudgetStore
 	WorkerStore
+	CatalogStore
 	MemberStore
 	CredentialStore
 	ReadMetrics(context.Context) (Metrics, error)

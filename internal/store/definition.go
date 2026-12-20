@@ -3,6 +3,8 @@ package store
 import (
 	"errors"
 	"fmt"
+
+	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 )
 
 var (
@@ -14,6 +16,8 @@ var (
 
 type Definition struct {
 	RequestedBy     string         `json:"requestedBy,omitempty"`
+	RunInput        *core.RunInput `json:"runInput,omitempty"`
+	Skills          []SkillVersion `json:"skills,omitempty"`
 	RoutingAgentIDs []string       `json:"routingAgentIds,omitempty"`
 	Workflow        WorkflowRecord `json:"workflow"`
 	Tasks           []TaskRecord   `json:"tasks"`

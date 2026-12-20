@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -282,6 +283,16 @@ func (e *Executor) execute(ctx context.Context, workflow *core.Workflow, run sto
 	execCtx := NewExecutionContext(workflow.ID, core.NewArtifactRegistry(), e.memoryRegistry, e.toolRegistry, e.toolPolicy)
 	execCtx.requestedBy = run.Definition.RequestedBy
 	execCtx.rootRunID = resolveRootRunID(ctx, e.store, run.ID)
+	execCtx.runInput = run.Definition.RunInput
+	if len(run.Definition.Skills) > 0 {
+		execCtx.pinnedSkills = make(map[string]store.SkillVersion, len(run.Definition.Skills))
+		for _, sv := range run.Definition.Skills {
+			execCtx.pinnedSkills[fmt.Sprintf("%s@%d", sv.ID, sv.Version)] = sv
+			if _, exists := execCtx.pinnedSkills[sv.ID]; !exists {
+				execCtx.pinnedSkills[sv.ID] = sv
+			}
+		}
+	}
 	if err := configureRunAgents(execCtx, run.Definition); err != nil {
 		return err
 	}
@@ -750,6 +761,56 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 		WithManagedProviders(e.managedProviders).
 		WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy}).
 		WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy)
+	if len(ids) == 1 && execCtx != nil && (execCtx.runInput != nil || len(execCtx.pinnedSkills) > 0) {
+		if baseAgent, found := registry.Get(ids[0]); found {
+			cloned := *baseAgent
+			var extra strings.Builder
+			if cloned.SystemPrompt != "" {
+				extra.WriteString(cloned.SystemPrompt)
+			}
+			if rawRefs, ok := cloned.Config["skillRefs"]; ok && rawRefs != nil {
+				if raw, err := json.Marshal(rawRefs); err == nil {
+					var refs []core.SkillRef
+					if json.Unmarshal(raw, &refs) == nil {
+						for _, ref := range refs {
+							key := ref.ID
+							if ref.Version > 0 {
+								key = fmt.Sprintf("%s@%d", ref.ID, ref.Version)
+							}
+							if sv, ok := execCtx.pinnedSkills[key]; ok {
+								fmt.Fprintf(&extra, "\n\nSkill %s@v%d:\n%s", sv.ID, sv.Version, sv.Spec.Instructions)
+							}
+						}
+					}
+				}
+			}
+			if execCtx.runInput != nil {
+				if raw, err := json.Marshal(execCtx.runInput); err == nil {
+					fmt.Fprintf(&extra, "\n\nRun input:\n%s", raw)
+				}
+			}
+			cloned.SystemPrompt = extra.String()
+			localReg := agents.NewAgentRegistry()
+			if err := localReg.Register(&cloned); err == nil {
+				agentExecutor = agents.NewAgentExecutor(localReg, nil, e.eventBus).
+					WithArtifactView(artifacts).
+					WithEventSink(e.publishEvent).
+					WithProviderResolver(e.providerResolver).
+					WithManagedProviders(e.managedProviders).
+					WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy}).
+					WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy)
+			}
+			if scope, ok := cloned.Config["credentialScope"].(string); ok && scope != "" && (task.Options == nil || task.Options.Credential == "") {
+				if task.Options == nil {
+					task.Options = &core.ExecutionOptions{Credential: scope}
+				} else {
+					opts := task.Options.Clone()
+					opts.Credential = scope
+					task.Options = opts
+				}
+			}
+		}
+	}
 	return func(ctx context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
 		var last error
 		budget, _ := ctx.Value(agentCallBudgetKey{}).(*agentCallBudget)

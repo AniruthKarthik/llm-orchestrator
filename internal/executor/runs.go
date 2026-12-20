@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -77,6 +78,22 @@ func ActorFrom(ctx context.Context) string {
 	return actor
 }
 
+type runInputKey struct{}
+
+// WithRunInput attaches validated per-run goal, event, file, and parameter inputs to a submission.
+func WithRunInput(ctx context.Context, input *core.RunInput) context.Context {
+	if input == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, runInputKey{}, input)
+}
+
+// RunInputFrom returns the per-run input attached to ctx, if any.
+func RunInputFrom(ctx context.Context) *core.RunInput {
+	input, _ := ctx.Value(runInputKey{}).(*core.RunInput)
+	return input
+}
+
 func (r *Reservation) prepare(ctx context.Context, id, parentID string, workflow *core.Workflow, definition store.Definition, projected bool, artifacts []store.ArtifactRecord) (store.RunRecord, error) {
 	e := r.executor
 	e.mu.Lock()
@@ -91,6 +108,17 @@ func (r *Reservation) prepare(ctx context.Context, id, parentID string, workflow
 		id = core.NewID()
 	}
 	definition.RequestedBy, _ = ctx.Value(actorKey{}).(string)
+	if runInput := RunInputFrom(ctx); runInput != nil {
+		if err := runInput.Validate(e.store.WorkspaceID()); err != nil {
+			return store.RunRecord{}, fmt.Errorf("%w: %v", store.ErrInvalid, err)
+		}
+		for _, handle := range runInput.Files {
+			if _, err := e.store.ReadFile(ctx, handle); err != nil {
+				return store.RunRecord{}, fmt.Errorf("%w: input file %s@v%d unavailable", store.ErrInvalid, handle.ID, handle.Version)
+			}
+		}
+		definition.RunInput = runInput
+	}
 	run := store.RunRecord{
 		ID: id, WorkflowID: workflow.ID, ParentID: parentID, Status: store.RunQueued,
 		CreatedAt: time.Now().UTC(), Definition: definition, Projected: projected,
@@ -152,6 +180,36 @@ func (e *Executor) snapshotDefinition(ctx context.Context, wf *core.Workflow) (s
 	for _, agent := range records {
 		def.Agents = append(def.Agents, agent)
 	}
+	pinnedSkills := make(map[string]store.SkillVersion)
+	for _, agent := range def.Agents {
+		if refsRaw, ok := agent.Config["skillRefs"]; ok && refsRaw != nil {
+			raw, err := json.Marshal(refsRaw)
+			if err != nil {
+				continue
+			}
+			var refs []core.SkillRef
+			if json.Unmarshal(raw, &refs) != nil {
+				continue
+			}
+			for _, ref := range refs {
+				sv, err := e.store.GetSkillVersion(ctx, ref.ID, ref.Version)
+				if err != nil {
+					return def, fmt.Errorf("pin skill %s: %w", ref.ID, err)
+				}
+				key := fmt.Sprintf("%s@%d", sv.ID, sv.Version)
+				pinnedSkills[key] = sv
+			}
+		}
+	}
+	for _, sv := range pinnedSkills {
+		def.Skills = append(def.Skills, sv)
+	}
+	sort.Slice(def.Skills, func(i, j int) bool {
+		if def.Skills[i].ID == def.Skills[j].ID {
+			return def.Skills[i].Version < def.Skills[j].Version
+		}
+		return def.Skills[i].ID < def.Skills[j].ID
+	})
 	sort.Strings(def.RoutingAgentIDs)
 	sort.Slice(def.Agents, func(i, j int) bool { return def.Agents[i].ID < def.Agents[j].ID })
 	return def, nil

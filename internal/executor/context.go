@@ -6,12 +6,15 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
 type ExecutionContext struct {
 	WorkflowID       string
 	rootRunID        string
 	requestedBy      string
+	runInput         *core.RunInput
+	pinnedSkills     map[string]store.SkillVersion
 	configuredAgents map[string]agentSelection
 	routingAgents    *agents.AgentRegistry
 

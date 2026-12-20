@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 )
 
@@ -100,6 +101,17 @@ func copyRun(run RunRecord) RunRecord {
 	def.Agents = append([]AgentRecord{}, def.Agents...)
 	for i, agent := range def.Agents {
 		def.Agents[i] = AgentToRecord(RecordToAgent(agent))
+	}
+	def.Skills = append([]SkillVersion{}, def.Skills...)
+	for i, sk := range def.Skills {
+		def.Skills[i] = cloneSkillVersion(sk)
+	}
+	if def.RunInput != nil {
+		cp := *def.RunInput
+		cp.Event = core.DeepCopyMap(cp.Event)
+		cp.Params = core.DeepCopyMap(cp.Params)
+		cp.Files = append([]core.FileHandle(nil), cp.Files...)
+		def.RunInput = &cp
 	}
 	run.Definition = def
 	return run

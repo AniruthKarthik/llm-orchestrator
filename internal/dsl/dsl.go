@@ -17,6 +17,7 @@ type WorkflowDefinition struct {
 	ID            string             `json:"id" yaml:"id"`
 	Name          string             `json:"name" yaml:"name"`
 	Description   string             `json:"description" yaml:"description,omitempty"`
+	InputSchema   core.FieldSchema   `json:"input_schema,omitempty" yaml:"input_schema,omitempty"`
 	TimeoutMs     int64              `json:"timeout_ms" yaml:"timeout_ms,omitempty"`
 	FailurePolicy core.FailurePolicy `json:"failure_policy" yaml:"failure_policy,omitempty"`
 	Tasks         []TaskDefinition   `json:"tasks" yaml:"tasks"`

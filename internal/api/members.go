@@ -37,9 +37,13 @@ func allowed(role, route string) bool {
 		"GET /api/v1/agents", "GET /api/v1/artifacts", "GET /api/v1/queues", "GET /api/v1/metrics", "GET /api/v1/events", "GET /api/v1/executions",
 		"GET /api/v1/executions/{runID}", executionStatusRoute, "GET /api/v1/executions/{runID}/events", "GET /api/v1/executions/{runID}/trace",
 		"GET /api/v1/meta/providers", "GET /api/v1/ws", "GET /api/v1/approvals", "GET /api/v1/effects",
-		"GET /api/v1/metrics/export", "GET /api/v1/alerts", "GET /api/v1/budget":
+		"GET /api/v1/metrics/export", "GET /api/v1/alerts", "GET /api/v1/budget",
+		"GET /api/v1/catalog/skills", "GET /api/v1/catalog/skills/{id}/versions", "GET /api/v1/catalog/skills/{id}/versions/{version}",
+		"GET /api/v1/catalog/agents", "GET /api/v1/catalog/agents/{id}/versions", "GET /api/v1/catalog/agents/{id}/versions/{version}":
 		return validRole(role)
-	case "POST /api/v1/files", "PUT /api/v1/files/{id}", "DELETE /api/v1/files/{id}", "POST /api/v1/workflows", "PUT /api/v1/workflows/{id}", "DELETE /api/v1/workflows/{id}":
+	case "POST /api/v1/files", "PUT /api/v1/files/{id}", "DELETE /api/v1/files/{id}", "POST /api/v1/workflows", "PUT /api/v1/workflows/{id}", "DELETE /api/v1/workflows/{id}",
+		"POST /api/v1/catalog/skills", "POST /api/v1/catalog/skills/{id}/versions/{version}/publish",
+		"POST /api/v1/catalog/agents", "POST /api/v1/catalog/agents/{id}/versions/{version}/publish":
 		return role == "builder"
 	case executeWorkflowRoute, "POST /api/v1/executions/{runID}/resume", "POST /api/v1/executions/{runID}/cancel":
 		return role == "operator"

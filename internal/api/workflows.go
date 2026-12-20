@@ -31,6 +31,7 @@ type TaskRequest struct {
 	Dependencies     []string               `json:"dependencies"`
 	Provider         string                 `json:"provider"`
 	Model            string                 `json:"model"`
+	AgentID          string                 `json:"agentId,omitempty"`
 	SystemPrompt     *string                `json:"systemPrompt"`
 	OutputSchema     map[string]string      `json:"outputSchema"`
 	FailurePolicy    core.FailurePolicy     `json:"failurePolicy"`
@@ -113,6 +114,8 @@ func makeDefinition(id string, req CreateWorkflowRequest) (store.Definition, err
 			}
 			task.WithAgentID(agent.ID)
 			def.Agents = append(def.Agents, store.AgentToRecord(agent))
+		} else if strings.TrimSpace(tr.AgentID) != "" {
+			task.WithAgentID(strings.TrimSpace(tr.AgentID))
 		}
 		if err := workflow.AddTask(task); err != nil {
 			return def, fmt.Errorf("task %s: %w", task.ID, err)
@@ -230,6 +233,37 @@ func (s *Server) handleExecuteWorkflow(w http.ResponseWriter, r *http.Request) {
 	if !ok || s.replayExecution(w, r, runID) {
 		return
 	}
+	var runInput *core.RunInput
+	if r.Body != nil {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			var limit *http.MaxBytesError
+			if errors.As(err, &limit) {
+				writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			} else {
+				writeError(w, http.StatusBadRequest, "failed to read request body")
+			}
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			var body struct {
+				Input *core.RunInput `json:"input"`
+			}
+			dec := json.NewDecoder(strings.NewReader(string(raw)))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&body); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid execution input body")
+				return
+			}
+			if body.Input != nil {
+				if err := body.Input.Validate(s.store.WorkspaceID()); err != nil {
+					writeError(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				runInput = body.Input
+			}
+		}
+	}
 	reservation, err := s.executor.ReserveExecution(s.ctx, id)
 	if err != nil {
 		if !s.replayExecution(w, r, runID) {
@@ -259,7 +293,7 @@ func (s *Server) handleExecuteWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	run, err := reservation.PrepareRun(r.Context(), runID, workflow)
+	run, err := reservation.PrepareRun(executor.WithRunInput(r.Context(), runInput), runID, workflow)
 	if err != nil {
 		if !s.replayExecution(w, r, runID) {
 			s.writeStoreError(w, err)
