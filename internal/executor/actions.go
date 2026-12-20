@@ -299,6 +299,44 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "docs.create" || task.Name == "docs.edit") {
+		desc.Governed = true
+		dp, err := parseDocsParams(task.Input, task.Name)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "file"
+			desc.Operation = task.Name
+			desc.Scope = "workspace:" + ws + ":docs:write"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			if dp.DocumentID != "" {
+				desc.Destination = "docs:" + dp.DocumentID
+			} else {
+				desc.Destination = "docs:create/" + dp.Title
+			}
+		}
+		previewData = map[string]any{
+			"connectorId":        dp.ConnectorID,
+			"documentId":         dp.DocumentID,
+			"title":              dp.Title,
+			"requiredRevisionId": dp.RequiredRevisionID,
+			"requestCount":       len(dp.Requests),
+		}
+		digestPayload = map[string]any{
+			"connectorId":        dp.ConnectorID,
+			"documentId":         dp.DocumentID,
+			"title":              dp.Title,
+			"requiredRevisionId": dp.RequiredRevisionID,
+			"insertIndex":        dp.InsertIndex,
+			"insertText":         dp.InsertText,
+			"requests":           dp.Requests,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
 		if task.AgentID != "" && execCtx != nil {
@@ -390,8 +428,9 @@ func computeParamDigest(category, operation, destination, scope string, params a
 func isSensitiveKey(key string) bool {
 	lower := strings.ToLower(key)
 	for _, marker := range []string{
-		"secret", "token", "password", "passwd", "api_key", "apikey",
-		"authorization", "credential", "private_key", "cookie", "signature",
+		"secret", "token", "password", "passwd", "api_key", "api-key", "apikey",
+		"authorization", "credential", "private_key", "private-key", "code_verifier",
+		"cookie", "signature",
 	} {
 		if strings.Contains(lower, marker) {
 			return true

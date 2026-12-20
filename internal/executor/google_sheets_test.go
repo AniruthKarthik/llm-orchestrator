@@ -187,4 +187,24 @@ func TestGoogleSheetsReadAnalyzeWriteScopesIdempotencyAndErrors(t *testing.T) {
 	if err := exec.Execute(ctx, testWorkflow(t, "wf-echo", echoTask)); err == nil || strings.Contains(err.Error(), token) {
 		t.Fatalf("expected sanitized secret-echo error, got %v", err)
 	}
+
+	// 7. Approval preview redacts hyphenated api-key, private-key, and code_verifier.
+	pvTask := core.NewTask("pv", "wf-pv", "custom.action", "", map[string]any{
+		"x-api-key":     "hdr-secret-99",
+		"private-key":   "pem-secret-99",
+		"code_verifier": "pkce-secret-99",
+		"safe":          "visible",
+	}, nil)
+	desc, err := exec.describeAction(ctx, nil, testWorkflow(t, "wf-pv", pvTask), pvTask, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"hdr-secret-99", "pem-secret-99", "pkce-secret-99"} {
+		if strings.Contains(desc.Preview, leak) {
+			t.Fatalf("approval preview leaked %q: %s", leak, desc.Preview)
+		}
+	}
+	if !strings.Contains(desc.Preview, "visible") {
+		t.Fatalf("approval preview dropped safe field: %s", desc.Preview)
+	}
 }

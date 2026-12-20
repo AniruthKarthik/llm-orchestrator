@@ -112,6 +112,10 @@ func NewExecutor(
 	registry.Register("gmail.fetch", gmailWorker{executor: exec, operation: "gmail.fetch"})
 	registry.Register("gmail.draft", gmailWorker{executor: exec, operation: "gmail.draft"})
 	registry.Register("gmail.send", gmailWorker{executor: exec, operation: "gmail.send"})
+	registry.Register("docs.create", docsWorker{executor: exec, operation: "docs.create"})
+	registry.Register("docs.read", docsWorker{executor: exec, operation: "docs.read"})
+	registry.Register("docs.edit", docsWorker{executor: exec, operation: "docs.edit"})
+	registry.Register("docs.export", docsWorker{executor: exec, operation: "docs.export"})
 	return exec
 }
 
@@ -760,6 +764,10 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	}
 	if task.Name == "gmail.search" || task.Name == "gmail.fetch" || task.Name == "gmail.draft" || task.Name == "gmail.send" {
 		w := gmailWorker{executor: e, operation: task.Name}
+		return w.Execute, nil
+	}
+	if task.Name == "docs.create" || task.Name == "docs.read" || task.Name == "docs.edit" || task.Name == "docs.export" {
+		w := docsWorker{executor: e, operation: task.Name}
 		return w.Execute, nil
 	}
 	registry := e.agentRegistry

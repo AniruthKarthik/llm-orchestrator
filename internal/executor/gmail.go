@@ -253,7 +253,6 @@ type gmailWorker struct {
 }
 
 func (w gmailWorker) Execute(ctx context.Context, execCtx *ExecutionContext, task *core.Task) (map[string]any, error) {
-	isSendOrDraft := w.operation == "gmail.send" || w.operation == "gmail.draft"
 	params, err := parseGmailParams(task.Input, w.operation)
 	if err != nil {
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "gmail", w.operation, "", observer.RedactString(err.Error()))
@@ -277,7 +276,6 @@ func (w gmailWorker) Execute(ctx context.Context, execCtx *ExecutionContext, tas
 	case "gmail.send":
 		return w.execSend(ctx, execCtx, task, client, token, params)
 	default:
-		_ = isSendOrDraft
 		return nil, fmt.Errorf("%w: unsupported gmail operation %q", ErrNotApplied, w.operation)
 	}
 }
@@ -449,9 +447,13 @@ func (w gmailWorker) execFetch(ctx context.Context, execCtx *ExecutionContext, t
 					if mimeType == "" {
 						mimeType = "application/octet-stream"
 					}
+					attName := path.Base(strings.ReplaceAll(filename, "\\", "/"))
+					if attName == "" || attName == "." || attName == ".." || attName == "/" {
+						attName = "attachment"
+					}
 					saved, sErr := w.executor.store.PutFile(ctx, store.FileRecord{
 						Handle:    core.FileHandle{WorkspaceID: w.executor.store.WorkspaceID(), ID: core.NewID()},
-						Name:      path.Base(filename),
+						Name:      attName,
 						MediaType: mimeType,
 						CreatedBy: actor,
 						RunID:     task.RunID,
