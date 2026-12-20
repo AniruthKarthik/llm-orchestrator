@@ -311,6 +311,10 @@ func terminateRunWork(ctx context.Context, tx pgx.Tx, runID, message string, now
 		WHERE run_id=$1 AND status='RESERVED'`, runID, now); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE worker_assignments SET status='CANCELED', lease_epoch=lease_epoch+1, error=$2, finished_at=$3
+		WHERE run_id=$1 AND status IN ('QUEUED','CLAIMED')`, runID, message, now); err != nil {
+		return err
+	}
 	_, err = tx.Exec(ctx, `UPDATE tasks SET status='CANCELED',error=$2,finished_at=$3
 		WHERE EXISTS (SELECT FROM workflows w WHERE w.id=tasks.workflow_id AND w.run_id=$1)
 		AND tasks.status NOT IN ('COMPLETED','FAILED','CANCELED','SKIPPED')`, runID, message, now)

@@ -16,6 +16,8 @@ type MemoryStore struct {
 	effects       map[string]ActionEffect
 	budget        BudgetPolicy
 	reservations  map[string]UsageReservation
+	workers       map[string]ExternalWorker
+	assignments   map[string]WorkerAssignment
 	credentials   map[string][]byte
 	members       map[string]Member
 	workspace     string
@@ -44,6 +46,8 @@ func NewMemoryStore() *MemoryStore {
 		files: make(map[string][]FileRecord), revokedFiles: make(map[string]bool),
 		effects:      make(map[string]ActionEffect),
 		reservations: make(map[string]UsageReservation),
+		workers:      make(map[string]ExternalWorker),
+		assignments:  make(map[string]WorkerAssignment),
 		credentials:  make(map[string][]byte),
 		members:     make(map[string]Member),
 		workspace:   DefaultWorkspace,

@@ -47,6 +47,21 @@ func (s *Server) authMiddleware(routes *http.ServeMux, next http.Handler) http.H
 			}
 			return
 		}
+		if workerReq, ok := s.workerRequest(r); ok {
+			_, pattern := routes.Handler(r)
+			switch pattern {
+			case workerClaimRoute, workerResultRoute:
+				next.ServeHTTP(w, workerReq)
+			default:
+				writeError(w, http.StatusForbidden, "external worker credential does not allow this operation")
+			}
+			return
+		}
+		_, routePattern := routes.Handler(r)
+		if routePattern == workerClaimRoute || routePattern == workerResultRoute {
+			writeError(w, http.StatusUnauthorized, "worker credential required")
+			return
+		}
 		digest := ""
 		if key := headerKey(r); key != "" {
 			digest = s.credentialDigest(key)

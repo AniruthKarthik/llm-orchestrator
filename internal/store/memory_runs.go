@@ -239,6 +239,12 @@ func (m *MemoryStore) InterruptRuns(ctx context.Context) (int, error) {
 				m.reservations[id] = res
 			}
 		}
+		for id, a := range m.assignments {
+			if a.RunID == r.record.ID && (a.Status == AssignmentQueued || a.Status == AssignmentClaimed) {
+				a.Status, a.LeaseEpoch, a.Error, a.FinishedAt = AssignmentCanceled, a.LeaseEpoch+1, interruptionMessage, &now
+				m.assignments[id] = a
+			}
+		}
 		wf := m.workflows[r.record.WorkflowID]
 		if wf.RunID == r.record.ID {
 			wf.Status, wf.FinishedAt = string(core.WorkflowFailed), &now

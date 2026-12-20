@@ -1,16 +1,16 @@
 services:
   # ─── PostgreSQL ─────────────────────────────────────────────────────────────
   postgres:
-    image: postgres:16-alpine
+    image: postgres:17-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_USER: orch
-      POSTGRES_PASSWORD: orch_secret
-      POSTGRES_DB: llm_orch
+      POSTGRES_USER: "${POSTGRES_USER:-orch}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env or environment}"
+      POSTGRES_DB: "${POSTGRES_DB:-llm_orch}"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U orch -d llm_orch"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-orch} -d ${POSTGRES_DB:-llm_orch}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -23,6 +23,11 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -30,24 +35,27 @@ services:
       WORKSPACES_JSON: "${WORKSPACES_JSON:-}"
       WORKSPACE_ID: "${WORKSPACE_ID:-default}"
       SERVER_PORT: ":8080"
-      DATABASE_URL: "postgres://orch:orch_secret@postgres:5432/llm_orch?sslmode=disable"
+      # Set POSTGRES_SSLMODE=verify-full (or require) with TLS certificates in production.
+      DATABASE_URL: "postgres://${POSTGRES_USER:-orch}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-llm_orch}?sslmode=${POSTGRES_SSLMODE:-disable}"
       MIGRATIONS_PATH: migrations
-      LOG_LEVEL: info
+      LOG_LEVEL: "${LOG_LEVEL:-info}"
       DEPLOYMENT_MODE: "${DEPLOYMENT_MODE:-development}"
       ALLOWED_ORIGIN: "${ALLOWED_ORIGIN:-*}"
+      ALLOW_MEMORY_FALLBACK: "false"
+      ENABLE_COMPOSE_EDITING: "false"
       API_KEY: "${API_KEY:-}"
       OIDC_ISSUER: "${OIDC_ISSUER:-}"
       OIDC_CLIENT_ID: "${OIDC_CLIENT_ID:-}"
       OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET:-}"
       WORKFLOW_OVERLAP_JSON: "${WORKFLOW_OVERLAP_JSON:-}"
-      WORKFLOW_TRIGGER_KEYS_JSON: "${WORKFLOW_OVERLAP_JSON: "${WORKFLOW_OVERLAP_JSON:-}"
-      WORKFLOW_TRIGGER_KEYS_JSON:-}"
-      # Provider keys — use Docker secrets or env_file in production:
+      WORKFLOW_TRIGGER_KEYS_JSON: "${WORKFLOW_TRIGGER_KEYS_JSON:-}"
+      MODEL_PRICING_JSON: "${MODEL_PRICING_JSON:-}"
+      # Vault & provider keys — use Docker secrets or restricted env_file in production:
       VAULT_KEY: "${VAULT_KEY:-}"
-      GROQ_API_KEY: "${GROQ_API_KEY}"
-      OPENAI_API_KEY: "${OPENAI_API_KEY}"
-      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
-      GEMINI_API_KEY: "${GEMINI_API_KEY}"
+      GROQ_API_KEY: "${GROQ_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
     ports:
       - "127.0.0.1:8080:8080"
     healthcheck:

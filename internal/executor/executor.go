@@ -729,6 +729,11 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 		if worker, ok := e.registry.Get(task.Name); ok {
 			return worker.Execute, nil
 		}
+		if remote, err := e.findRemoteWorker(ctx, task.Name); err != nil {
+			return nil, err
+		} else if remote != nil {
+			return remote.Execute, nil
+		}
 		var err error
 		ids, err = router.Route(ctx, task, registry.List())
 		if err != nil {
