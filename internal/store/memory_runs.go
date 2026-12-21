@@ -187,11 +187,23 @@ func (m *MemoryStore) FinishRun(ctx context.Context, workflow WorkflowRecord, st
 				m.effects[key] = effect
 			}
 		}
+		if workflow.FinishedAt != nil {
+			m.releaseRunReservationsLocked(workflow.RunID, *workflow.FinishedAt)
+		}
 	}
 	if r.record.Projected && m.workflows[workflow.ID].RunID == workflow.RunID {
 		m.workflows[workflow.ID] = copyWorkflow(workflow)
 	}
 	return nil
+}
+
+func (m *MemoryStore) releaseRunReservationsLocked(runID string, now time.Time) {
+	for id, res := range m.reservations {
+		if res.RunID == runID && res.Status == ReservationReserved && !res.RetainOnFailure {
+			res.Status, res.UpdatedAt = ReservationReleased, now
+			m.reservations[id] = res
+		}
+	}
 }
 
 func (m *MemoryStore) InterruptRuns(ctx context.Context) (int, error) {
@@ -236,12 +248,7 @@ func (m *MemoryStore) InterruptRuns(ctx context.Context) (int, error) {
 				m.effects[key] = effect
 			}
 		}
-		for id, res := range m.reservations {
-			if res.RunID == r.record.ID && res.Status == ReservationReserved {
-				res.Status, res.UpdatedAt = ReservationReleased, now
-				m.reservations[id] = res
-			}
-		}
+		m.releaseRunReservationsLocked(r.record.ID, now)
 		for id, a := range m.assignments {
 			if a.RunID == r.record.ID && (a.Status == AssignmentQueued || a.Status == AssignmentClaimed) {
 				a.Status, a.LeaseEpoch, a.Error, a.FinishedAt = AssignmentCanceled, a.LeaseEpoch+1, interruptionMessage, &now

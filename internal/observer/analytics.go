@@ -12,8 +12,15 @@ import (
 )
 
 type ModelRate struct {
-	InputUSDPerMillion  float64 `json:"inputUsdPerMillion"`
-	OutputUSDPerMillion float64 `json:"outputUsdPerMillion"`
+	InputUSDPerMillion  float64    `json:"inputUsdPerMillion"`
+	OutputUSDPerMillion float64    `json:"outputUsdPerMillion"`
+	Image               *ImageRate `json:"image,omitempty"`
+	ImageOnly           bool       `json:"-"`
+}
+
+type ImageRate struct {
+	USDMicrosPerRequest *int64 `json:"usdMicrosPerRequest,omitempty"`
+	MaxTokens           *int64 `json:"maxTokens,omitempty"`
 }
 
 type modelAnalytics struct {
@@ -42,8 +49,9 @@ func ParseModelPricing(raw string) (map[string]ModelRate, error) {
 		return nil, nil
 	}
 	var config map[string]struct {
-		Input  *float64 `json:"inputUsdPerMillion"`
-		Output *float64 `json:"outputUsdPerMillion"`
+		Input  *float64   `json:"inputUsdPerMillion"`
+		Output *float64   `json:"outputUsdPerMillion"`
+		Image  *ImageRate `json:"image"`
 	}
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -56,11 +64,25 @@ func ParseModelPricing(raw string) (map[string]ModelRate, error) {
 	rates := make(map[string]ModelRate, len(config))
 	for id, price := range config {
 		provider, model, found := strings.Cut(id, "/")
-		if !found || provider == "" || model == "" || price.Input == nil || price.Output == nil ||
+		if !found || provider == "" || model == "" {
+			return nil, fmt.Errorf("invalid price key %q", id)
+		}
+		if image := price.Image; image != nil {
+			if (image.USDMicrosPerRequest == nil && image.MaxTokens == nil) ||
+				(image.USDMicrosPerRequest != nil && (*image.USDMicrosPerRequest < 0 || *image.USDMicrosPerRequest > 1_000_000_000)) ||
+				(image.MaxTokens != nil && (*image.MaxTokens < 0 || *image.MaxTokens > 1_000_000_000)) {
+				return nil, fmt.Errorf("invalid image pricing or token bound for %q", id)
+			}
+			if price.Input == nil && price.Output == nil {
+				rates[id] = ModelRate{Image: image, ImageOnly: true}
+				continue
+			}
+		}
+		if price.Input == nil || price.Output == nil ||
 			*price.Input < 0 || *price.Output < 0 || *price.Input > 1_000_000 || *price.Output > 1_000_000 {
 			return nil, fmt.Errorf("invalid or incomplete price for %q", id)
 		}
-		rates[id] = ModelRate{InputUSDPerMillion: *price.Input, OutputUSDPerMillion: *price.Output}
+		rates[id] = ModelRate{InputUSDPerMillion: *price.Input, OutputUSDPerMillion: *price.Output, Image: price.Image}
 	}
 	return rates, nil
 }
@@ -93,8 +115,15 @@ func ModelUsage(run store.RunDetail, entries []store.EventRecord, rates map[stri
 		if value, known := metricNumber(entry.Payload, "latency_ms"); known {
 			group.observations = append(group.observations, value)
 		}
-		if rate, known := rates[key.provider+"/"+key.model]; known && inputKnown && outputKnown {
-			cost := (input*rate.InputUSDPerMillion + output*rate.OutputUSDPerMillion) / 1_000_000
+		var cost float64
+		var priced bool
+		if entry.Payload["operation"] == "image.generate" {
+			cost, priced = metricNumber(entry.Payload, "estimated_usd_micros")
+			cost /= 1_000_000
+		} else if rate, known := rates[key.provider+"/"+key.model]; known && !rate.ImageOnly && inputKnown && outputKnown {
+			cost, priced = (input*rate.InputUSDPerMillion+output*rate.OutputUSDPerMillion)/1_000_000, true
+		}
+		if priced {
 			if group.EstimatedUSD == nil {
 				group.EstimatedUSD = new(float64)
 			}
@@ -130,6 +159,8 @@ func metricNumber(payload map[string]any, key string) (float64, bool) {
 	var n float64
 	switch value := payload[key].(type) {
 	case int:
+		n = float64(value)
+	case int64:
 		n = float64(value)
 	case float64:
 		n = value

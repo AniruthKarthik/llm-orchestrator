@@ -10,13 +10,13 @@ import (
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
-	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
@@ -266,6 +266,26 @@ func (w imageGenerateWorker) Execute(ctx context.Context, execCtx *ExecutionCont
 		return nil, fmt.Errorf("%w: provider %q does not implement ImageGenerator", ErrNotApplied, providerName)
 	}
 
+	actor := ActorFrom(ctx)
+	if execCtx != nil && execCtx.requestedBy != "" {
+		actor = execCtx.requestedBy
+	}
+	hook := executorBudgetHook{executor: w.executor, actor: actor}
+	estimate := store.UsageReservation{UnknownTokenBound: true, RetainOnFailure: true}
+	if rate := w.executor.ModelPricing()[providerName+"/"+modelName].Image; rate != nil {
+		if rate.USDMicrosPerRequest != nil {
+			estimate.Priced, estimate.ReservedUSDMicros = true, *rate.USDMicrosPerRequest
+		}
+		if rate.MaxTokens != nil {
+			estimate.UnknownTokenBound, estimate.ReservedTokens = false, *rate.MaxTokens
+		}
+	}
+	reservation, err := hook.reserve(ctx, task, providerName, modelName, estimate)
+	if err != nil {
+		return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: errors.Join(ErrNotApplied, err)}
+	}
+
+	started := time.Now()
 	resp, err := gen.GenerateImage(ctx, providers.ImageGenerateRequest{
 		Model:    modelName,
 		Prompt:   params.Prompt,
@@ -273,12 +293,33 @@ func (w imageGenerateWorker) Execute(ctx context.Context, execCtx *ExecutionCont
 		MIMEType: params.MIMEType,
 		Metadata: map[string]any{"workflowId": task.WorkflowID, "taskId": task.ID},
 	})
+	latency := time.Since(started)
+	rejected := providerRequestRejected(err)
+	var input, output, total int64
+	if resp != nil && !rejected {
+		input, output, total = usageTokens(resp.Usage)
+	}
+	if settleErr := hook.finishProviderUsage(ctx, reservation, total, reservation.ReservedUSDMicros, err); settleErr != nil {
+		return nil, fmt.Errorf("%w: persist image usage: %v", ErrOutcomeUncertain, settleErr)
+	}
+	if task.RunID != "" && !rejected {
+		payload := map[string]any{
+			"operation": "image.generate", "provider": providerName, "model": modelName, "actor": actor, "attempt": task.Attempt,
+			"latency_ms": float64(latency) / float64(time.Millisecond),
+		}
+		if total > 0 {
+			payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"] = int(input), int(output), int(total)
+		}
+		if reservation.Priced {
+			payload["estimated_usd_micros"] = reservation.ReservedUSDMicros
+		}
+		ev := events.NewEvent(events.TaskTokenUsage, task.WorkflowID, task.ID, payload)
+		ev.RunID = task.RunID
+		w.executor.publishEvent(ctx, ev)
+	}
 	if err != nil {
-		var failure *providers.GenerationFailure
-		var rejection *providers.ResponseError
 		outcome := ErrOutcomeUncertain
-		if (errors.As(err, &failure) && failure.Kind == providers.FailureConfiguration) ||
-			(errors.As(err, &rejection) && rejection.Status >= http.StatusBadRequest && rejection.Status < http.StatusInternalServerError && rejection.Status != http.StatusRequestTimeout) {
+		if rejected {
 			outcome = ErrNotApplied
 		}
 		return nil, fmt.Errorf("%w: image generation failed: %s", outcome, observer.RedactString(err.Error()))
@@ -293,9 +334,8 @@ func (w imageGenerateWorker) Execute(ctx context.Context, execCtx *ExecutionCont
 	if _, _, err := image.Decode(bytes.NewReader(resp.Data)); err != nil {
 		return nil, fmt.Errorf("%w: failed to decode generated image: %v", ErrOutcomeUncertain, err)
 	}
-	actor := "system"
-	if execCtx != nil && execCtx.requestedBy != "" {
-		actor = execCtx.requestedBy
+	if actor == "" {
+		actor = "system"
 	}
 	name := filepath.Base(params.Name)
 	rec, err := w.executor.store.PutFile(ctx, store.FileRecord{

@@ -271,7 +271,11 @@ type scopedImageProvider struct {
 func (p *scopedImageProvider) GenerateImage(ctx context.Context, req providers.ImageGenerateRequest) (*providers.ImageGenerateResponse, error) {
 	result, err := p.generator.GenerateImage(ctx, req)
 	if err != nil {
-		return nil, &redactedError{err, p.secret}
+		var usageOnly *providers.ImageGenerateResponse
+		if result != nil && result.Usage.TotalTokens > 0 || (result != nil && (result.Usage.PromptTokens > 0 || result.Usage.CompletionTokens > 0)) {
+			usageOnly = &providers.ImageGenerateResponse{Usage: result.Usage}
+		}
+		return usageOnly, &redactedError{err, p.secret}
 	}
 	if result != nil && (bytes.Contains(result.Data, []byte(p.secret)) || strings.Contains(result.Model, p.secret) || strings.Contains(result.MIMEType, p.secret)) {
 		return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("provider returned sensitive image data")}

@@ -13,7 +13,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 dump_file="$tmp/orchestrator.dump"
-expected_version="${EXPECTED_MIGRATION_VERSION:-34}"
+expected_version="${EXPECTED_MIGRATION_VERSION:-35}"
 
 echo "Backing up source database..."
 pg_dump --format=custom --no-owner --no-privileges --file="$dump_file" "$SOURCE_DB_URL"

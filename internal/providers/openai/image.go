@@ -66,15 +66,20 @@ func (p *OpenAIProvider) GenerateImage(ctx context.Context, req providers.ImageG
 			Total  int `json:"total_tokens"`
 		} `json:"usage"`
 	}
-	if int64(len(raw)) > limit || json.Unmarshal(raw, &result) != nil || len(result.Data) != 1 {
+	if int64(len(raw)) > limit || json.Unmarshal(raw, &result) != nil {
 		return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("invalid or oversized image response")}
+	}
+	usage := providers.TokenUsage{PromptTokens: result.Usage.Input, CompletionTokens: result.Usage.Output, TotalTokens: result.Usage.Total}
+	if len(result.Data) != 1 {
+		return &providers.ImageGenerateResponse{Model: req.Model, MIMEType: mimeType, Usage: usage},
+			&providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("invalid or oversized image response")}
 	}
 	data, err := base64.StdEncoding.Strict().DecodeString(result.Data[0].Base64)
 	if err != nil || len(data) == 0 || len(data) > core.MaxImageFileBytes {
-		return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("invalid or oversized embedded image")}
+		return &providers.ImageGenerateResponse{Model: req.Model, MIMEType: mimeType, Usage: usage},
+			&providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("invalid or oversized embedded image")}
 	}
 	return &providers.ImageGenerateResponse{
-		Model: req.Model, MIMEType: mimeType, Data: data,
-		Usage: providers.TokenUsage{PromptTokens: result.Usage.Input, CompletionTokens: result.Usage.Output, TotalTokens: result.Usage.Total},
+		Model: req.Model, MIMEType: mimeType, Data: data, Usage: usage,
 	}, nil
 }

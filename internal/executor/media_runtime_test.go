@@ -52,6 +52,12 @@ func TestM01ManagedImageGenerationAndVisionRouting(t *testing.T) {
 				return
 			case "Malformed diagram":
 				result = imageBytes[:len(imageBytes)-12]
+			case "Corrupt image payload":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data":  []map[string]string{{"b64_json": "not-base64"}},
+					"usage": map[string]int{"input_tokens": 20, "output_tokens": 130, "total_tokens": 150},
+				})
+				return
 			case "A diagram":
 			default:
 				t.Errorf("unexpected prompt %q", body.Prompt)
@@ -130,6 +136,7 @@ func TestM01ManagedImageGenerationAndVisionRouting(t *testing.T) {
 	}{
 		{"image-rejected", "Rejected diagram", ErrNotApplied},
 		{"image-malformed", "Malformed diagram", store.ErrEffectUncertain},
+		{"image-corrupt", "Corrupt image payload", store.ErrEffectUncertain},
 	} {
 		wf := testWorkflow(t, tc.id)
 		gen := core.NewTask("generate", wf.ID, "image.generate", "", map[string]any{"prompt": tc.prompt}, nil)
@@ -140,6 +147,10 @@ func TestM01ManagedImageGenerationAndVisionRouting(t *testing.T) {
 		if err := e.Execute(ctx, wf); !errors.Is(err, tc.want) || gen.Output["file"] != nil {
 			t.Fatalf("%s: want %v without a file handle, got %v", tc.id, tc.want, err)
 		}
+	}
+	summary, err := db.GetBudgetSummary(ctx, time.Now())
+	if err != nil || summary.UsedTokens != 150 {
+		t.Fatalf("corrupt image discarded the provider's usage: %+v (%v)", summary, err)
 	}
 }
 

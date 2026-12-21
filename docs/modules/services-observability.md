@@ -25,3 +25,5 @@ The metrics API (`internal/api/observability.go`) uses grouped workflow and queu
 | CLI usage summary and replay | A local successful CLI execution computes its usage summary from the memory run. CLI trace/replay fetches the recorded history from the server's trace API |
 
 A provider failure before a usable response can leave no usage record. A successful response followed by a task validation or commit failure can leave a usage record and a failed task. Compare attempt history, usage records and task state together when investigating totals.
+
+Decision and image workers reserve each call before dispatch and settle usage before processing the result. Decision calls use the model's text rates. `image.generate` uses the configured per-request estimate, which is stored in its run usage event so later pricing edits preserve the historical estimate. Workspace summaries use the usage reservation ledger, including calls from synchronous decision evaluation without a run ID. See [configuration](../configuration.md).

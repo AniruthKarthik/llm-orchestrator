@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
@@ -110,10 +111,10 @@ func (w decisionWorker) Execute(ctx context.Context, execCtx *ExecutionContext, 
 	}
 	res, err := w.executor.ExecuteDecision(ctx, execCtx, task, spec, task.Input)
 	out := resultToMap(res)
-	if err != nil {
-		return out, err
+	if errors.Is(err, store.ErrBudgetExhausted) && len(res.Votes) == 1 {
+		err = errors.Join(ErrNotApplied, err)
 	}
-	return out, nil
+	return out, err
 }
 
 type decisionEvalWorker struct {
@@ -464,21 +465,19 @@ func (e *Executor) resolveAgentDecisionTarget(ctx context.Context, execCtx *Exec
 	}, nil
 }
 
-func (e *Executor) runSingleDecision(ctx context.Context, target decisionTarget, spec core.DecisionSpec, payload map[string]any, reviewerLabel string) (DecisionVote, error) {
+func (e *Executor) runSingleDecision(ctx context.Context, task *core.Task, actor string, target decisionTarget, spec core.DecisionSpec, payload map[string]any, reviewerLabel string) (DecisionVote, error) {
 	sysPrompt, userPrompt := buildDecisionPrompt(spec, payload)
 	if target.systemPrompt != "" {
 		sysPrompt = target.systemPrompt + "\n\n" + sysPrompt
 	}
-	resp, err := target.provider.Generate(ctx, providers.GenerateRequest{
+	req := providers.GenerateRequest{
 		Model: target.model,
 		Messages: []providers.Message{
 			{Role: "system", Content: sysPrompt},
 			{Role: "user", Content: userPrompt},
 		},
 		Temperature: 0,
-	})
-	if target.connectionID != "" {
-		e.modelPool.RecordOutcome(target.connectionID, err)
+		MaxTokens:   512,
 	}
 	vote := DecisionVote{
 		Reviewer:     reviewerLabel,
@@ -487,12 +486,48 @@ func (e *Executor) runSingleDecision(ctx context.Context, target decisionTarget,
 		Version:      target.version,
 		ConnectionID: target.connectionID,
 	}
+	hook := executorBudgetHook{executor: e, actor: actor}
+	rate, priced := e.textModelRate(target.providerName, target.model)
+	reservation, err := hook.reserveText(ctx, task, target.providerName, req, rate, priced)
+	if err != nil {
+		vote.Outcome, vote.Error = DecisionOutcomeInvalid, observer.RedactString(err.Error())
+		return vote, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: errors.Join(errModelUsageAccounting, err)}
+	}
+	started := time.Now()
+	resp, err := target.provider.Generate(ctx, req)
+	latency := time.Since(started)
+	if err == nil && resp == nil {
+		err = &providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("decision provider returned no result")}
+	}
+	if target.connectionID != "" {
+		e.modelPool.RecordOutcome(target.connectionID, err)
+	}
+	var input, output, total int64
+	micros := reservation.ReservedUSDMicros
+	if resp != nil && err == nil {
+		input, output, total = usageTokens(resp.Usage)
+		if priced && total > 0 && input+output == total {
+			micros = computeMicros(input, output, rate)
+		}
+	}
+	if settleErr := hook.finishProviderUsage(ctx, reservation, total, micros, err); settleErr != nil {
+		err = &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: errors.Join(errModelUsageAccounting, settleErr, err)}
+	}
 	if err != nil {
 		vote.Outcome = DecisionOutcomeInvalid
 		vote.Error = observer.RedactString(err.Error())
 		return vote, err
 	}
-	if resp != nil && resp.Model != "" {
+	if total > 0 && task.RunID != "" {
+		ev := events.NewEvent(events.TaskTokenUsage, task.WorkflowID, task.ID, map[string]any{
+			"provider": target.providerName, "model": target.model, "connection_id": target.connectionID,
+			"prompt_tokens": int(input), "completion_tokens": int(output), "total_tokens": int(total),
+			"latency_ms": float64(latency) / float64(time.Millisecond), "actor": actor, "attempt": task.Attempt,
+		})
+		ev.RunID = task.RunID
+		e.publishEvent(ctx, ev)
+	}
+	if resp.Model != "" {
 		vote.Model = resp.Model
 	}
 	parsed, err := parseDecisionOutput(resp.Content, spec)
@@ -551,11 +586,11 @@ func (e *Executor) ExecuteDecision(ctx context.Context, execCtx *ExecutionContex
 	if err != nil {
 		return DecisionResult{}, err
 	}
-	primary, err := e.runSingleDecision(ctx, target, spec, payload, "primary")
-	actor := ""
-	if execCtx != nil {
+	actor := ActorFrom(ctx)
+	if execCtx != nil && execCtx.requestedBy != "" {
 		actor = execCtx.requestedBy
 	}
+	primary, err := e.runSingleDecision(ctx, task, actor, target, spec, payload, "primary")
 	res := DecisionResult{
 		Outcome:      primary.Outcome,
 		Decision:     primary.Decision,
@@ -617,14 +652,19 @@ func (e *Executor) ExecuteDecision(ctx context.Context, execCtx *ExecutionContex
 				res.Consensus = false
 				continue
 			}
-			vote, _ := e.runSingleDecision(ctx, rTarget, spec, payload, label)
+			vote, callErr := e.runSingleDecision(ctx, task, actor, rTarget, spec, payload, label)
 			res.Votes = append(res.Votes, vote)
+			if errors.Is(callErr, errModelUsageAccounting) {
+				retErr = callErr
+				res.Outcome, res.Decision, res.Consensus, res.Invalid, res.Error = DecisionOutcomeInvalid, nil, false, true, vote.Error
+				break
+			}
 			if vote.Outcome != primary.Outcome || !decisionValuesEqual(vote.Decision, primary.Decision) {
 				res.Disagreed = true
 				res.Consensus = false
 			}
 		}
-		if res.Disagreed {
+		if res.Disagreed && retErr == nil {
 			res.Decision = nil
 			switch spec.OnDisagree {
 			case "abstain":
@@ -675,6 +715,9 @@ func (e *Executor) EvaluateDecisionFixture(ctx context.Context, execCtx *Executi
 			return report, err
 		}
 		res, err := e.ExecuteDecision(ctx, execCtx, task, spec, ex.Input)
+		if errors.Is(err, errModelUsageAccounting) {
+			return report, err
+		}
 		if report.Provider == "" {
 			report.Provider, report.Model, report.Version, report.ConnectionID = res.Provider, res.Model, res.Version, res.ConnectionID
 		}

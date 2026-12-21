@@ -315,7 +315,7 @@ func terminateRunWork(ctx context.Context, tx pgx.Tx, runID, message string, now
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE usage_reservations SET status='RELEASED', updated_at=$2
-		WHERE run_id=$1 AND status='RESERVED'`, runID, now); err != nil {
+		WHERE run_id=$1 AND status='RESERVED' AND NOT retain_on_failure`, runID, now); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE worker_assignments SET status='CANCELED', lease_epoch=lease_epoch+1, error=$2, finished_at=$3

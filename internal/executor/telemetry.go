@@ -2,7 +2,9 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"math"
+	"net/http"
 	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
@@ -16,6 +18,8 @@ type executorBudgetHook struct {
 	executor *Executor
 	actor    string
 }
+
+var errModelUsageAccounting = errors.New("model usage accounting failed")
 
 func (e *Executor) Alerts() *observer.AlertTracker {
 	e.mu.RLock()
@@ -41,6 +45,11 @@ func (e *Executor) ModelPricing() map[string]observer.ModelRate {
 	return e.modelPricing
 }
 
+func (e *Executor) textModelRate(provider, model string) (observer.ModelRate, bool) {
+	rate, found := e.ModelPricing()[provider+"/"+model]
+	return rate, found && !rate.ImageOnly
+}
+
 func estimateRequestTokens(req providers.GenerateRequest) (int64, int64) {
 	var chars int64
 	for _, msg := range req.Messages {
@@ -63,27 +72,56 @@ func (h executorBudgetHook) Reserve(ctx context.Context, provider, model string,
 	if task.RunID == "" {
 		return "", nil
 	}
+	rate, priced := h.executor.textModelRate(provider, model)
+	saved, err := h.reserveText(ctx, task, provider, req, rate, priced)
+	return saved.ID, err
+}
+
+func (h executorBudgetHook) reserveText(ctx context.Context, task *core.Task, provider string, req providers.GenerateRequest, rate observer.ModelRate, priced bool) (store.UsageReservation, error) {
 	inTokens, outTokens := estimateRequestTokens(req)
-	rate, priced := h.executor.ModelPricing()[provider+"/"+model]
 	var reservedMicros int64
 	if priced {
 		reservedMicros = computeMicros(inTokens, outTokens, rate)
 	}
-	res := store.UsageReservation{
-		ID:                "usage-" + core.NewID(),
-		RunID:             task.RunID,
-		WorkflowID:        task.WorkflowID,
-		TaskID:            task.ID,
+	return h.reserve(ctx, task, provider, req.Model, store.UsageReservation{
 		ReservedTokens:    inTokens + outTokens,
 		ReservedUSDMicros: reservedMicros,
 		Priced:            priced,
-	}
+		RetainOnFailure:   true,
+	})
+}
+
+func (h executorBudgetHook) reserve(ctx context.Context, task *core.Task, provider, model string, res store.UsageReservation) (store.UsageReservation, error) {
+	res.ID, res.RunID, res.WorkflowID, res.TaskID = "usage-"+core.NewID(), task.RunID, task.WorkflowID, task.ID
 	saved, err := h.executor.store.ReserveUsage(ctx, res)
 	if err != nil {
 		h.executor.recordBudgetAlert(ctx, task.WorkflowID, task.RunID, task.ID, h.actor, provider, model, task.Attempt, err.Error())
-		return "", err
 	}
-	return saved.ID, nil
+	return saved, err
+}
+
+func providerRequestRejected(err error) bool {
+	var failure *providers.GenerationFailure
+	var response *providers.ResponseError
+	return (errors.As(err, &failure) && failure.Kind == providers.FailureConfiguration) ||
+		(errors.As(err, &response) && response.Status >= http.StatusBadRequest && response.Status < http.StatusInternalServerError && response.Status != http.StatusRequestTimeout)
+}
+
+func usageTokens(usage providers.TokenUsage) (input, output, total int64) {
+	input, output = int64(max(0, usage.PromptTokens)), int64(max(0, usage.CompletionTokens))
+	return input, output, max(int64(usage.TotalTokens), input+output)
+}
+
+func (h executorBudgetHook) finishProviderUsage(ctx context.Context, reservation store.UsageReservation, tokens, micros int64, callErr error) error {
+	persist, cancel := persistenceContext(ctx)
+	defer cancel()
+	if providerRequestRejected(callErr) {
+		return h.executor.store.ReleaseUsage(persist, reservation.ID)
+	}
+	if tokens <= 0 {
+		tokens, micros = reservation.ReservedTokens, reservation.ReservedUSDMicros
+	}
+	return h.executor.store.SettleUsage(persist, reservation.ID, tokens, micros, reservation.Priced)
 }
 
 func (h executorBudgetHook) Settle(ctx context.Context, reservationID, provider, model string, usage providers.TokenUsage) {
@@ -93,8 +131,7 @@ func (h executorBudgetHook) Settle(ctx context.Context, reservationID, provider,
 	if total == 0 {
 		total = inTokens + outTokens
 	}
-	rates := h.executor.ModelPricing()
-	rate, priced := rates[provider+"/"+model]
+	rate, priced := h.executor.textModelRate(provider, model)
 	var micros int64
 	if priced {
 		micros = computeMicros(inTokens, outTokens, rate)

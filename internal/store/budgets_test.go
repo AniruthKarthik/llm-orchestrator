@@ -50,6 +50,10 @@ func TestBudgetConcurrentEnforcement(t *testing.T) {
 			if _, err := s.ReserveUsage(ctx, unpriced); !errors.Is(err, ErrBudgetExhausted) {
 				t.Fatalf("unpriced request bypassed the configured spend limit: %v", err)
 			}
+			unbounded := UsageReservation{ID: "unknown-tokens", RunID: "r1", WorkflowID: "wf", Priced: true, UnknownTokenBound: true}
+			if _, err := s.ReserveUsage(ctx, unbounded); !errors.Is(err, ErrBudgetExhausted) {
+				t.Fatalf("request with no token bound bypassed the configured daily token limit: %v", err)
+			}
 			free := UsageReservation{ID: "free", RunID: "r1", WorkflowID: "wf", ReservedTokens: 30, Priced: true}
 			if _, err := s.ReserveUsage(ctx, free); err != nil {
 				t.Fatalf("explicit zero price was rejected: %v", err)
@@ -167,18 +171,35 @@ func TestBudgetConcurrentEnforcement(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			failed := queued[loser]
+			for _, claim := range []WorkflowRecord{wf, failed} {
+				if _, err := s.ReserveUsage(ctx, UsageReservation{
+					ID: "metered-" + claim.RunID, RunID: claim.RunID, WorkflowID: claim.ID, ReservedTokens: 10, ReservedUSDMicros: 20,
+					Priced: true, RetainOnFailure: true,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			failed.Status, failed.FinishedAt = RunFailed, &now
+			if err := s.FinishRun(ctx, failed, RunFailed, "result unavailable"); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := s.InterruptRuns(ctx); err != nil {
 				t.Fatal(err)
 			}
 			after, err := s.GetBudgetSummary(ctx, time.Now().UTC())
-			if err != nil || after.ReservedTokens != 600 {
-				t.Fatalf("interrupted run leaked reservation: %+v (%v)", after, err)
+			if err != nil || after.ReservedTokens != 620 || after.ReservedUSDMicros != 340 {
+				t.Fatalf("run cleanup did not preserve uncertain charges alongside existing reservations: %+v (%v)", after, err)
 			}
 			if _, err := s.SetBudget(ctx, BudgetPolicy{MaxTokensPerDay: 1000, UpdatedBy: "owner"}); err != nil {
 				t.Fatal(err)
 			}
+			unpriced.RunID = ""
 			if _, err := s.ReserveUsage(ctx, unpriced); err != nil {
-				t.Fatalf("unpriced usage without a spend limit was rejected: %v", err)
+				t.Fatalf("unpriced ad hoc usage without a spend limit was rejected: %v", err)
+			}
+			if err := s.SettleUsage(ctx, unpriced.ID, 20, 0, false); err != nil {
+				t.Fatalf("ad hoc usage could not settle: %v", err)
 			}
 		})
 	}

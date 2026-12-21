@@ -36,6 +36,8 @@ type UsageReservation struct {
 	ReservedUSDMicros int64     `json:"reservedUsdMicros"`
 	ActualUSDMicros   int64     `json:"actualUsdMicros"`
 	Priced            bool      `json:"priced"`
+	UnknownTokenBound bool      `json:"-"`
+	RetainOnFailure   bool      `json:"retainOnFailure,omitempty"`
 	Status            string    `json:"status"`
 	CreatedAt         time.Time `json:"createdAt"`
 	UpdatedAt         time.Time `json:"updatedAt"`
@@ -70,6 +72,16 @@ func validateBudgetPolicy(p BudgetPolicy) error {
 	}
 	if p.MaxSpendUSDMicros < 0 || p.MaxSpendUSDMicros > 1e15 {
 		return fmt.Errorf("%w: maxSpendUsdMicros out of bounds", ErrInvalid)
+	}
+	return nil
+}
+
+func (p BudgetPolicy) validateUsageBounds(req UsageReservation) error {
+	if p.MaxTokensPerDay > 0 && req.UnknownTokenBound {
+		return fmt.Errorf("%w: a workspace token limit requires a configured token bound for this model operation", ErrBudgetExhausted)
+	}
+	if p.MaxSpendUSDMicros > 0 && !req.Priced {
+		return fmt.Errorf("%w: a workspace spend limit requires configured model pricing for this operation", ErrBudgetExhausted)
 	}
 	return nil
 }
@@ -157,7 +169,7 @@ func (m *MemoryStore) checkRunQuotaLocked() error {
 }
 
 func (m *MemoryStore) ReserveUsage(ctx context.Context, req UsageReservation) (UsageReservation, error) {
-	if req.ID == "" || req.RunID == "" || req.WorkflowID == "" || req.ReservedTokens < 0 || req.ReservedUSDMicros < 0 {
+	if req.ID == "" || req.WorkflowID == "" || req.ReservedTokens < 0 || req.ReservedUSDMicros < 0 {
 		return UsageReservation{}, fmt.Errorf("%w: invalid usage reservation", ErrInvalid)
 	}
 	m.mutex.Lock()
@@ -172,8 +184,8 @@ func (m *MemoryStore) ReserveUsage(ctx context.Context, req UsageReservation) (U
 	if existing, ok := m.reservations[req.ID]; ok {
 		return existing, nil
 	}
-	if m.budget.MaxSpendUSDMicros > 0 && !req.Priced {
-		return UsageReservation{}, fmt.Errorf("%w: a workspace spend limit requires configured model pricing", ErrBudgetExhausted)
+	if err := m.budget.validateUsageBounds(req); err != nil {
+		return UsageReservation{}, err
 	}
 	summary := m.budgetSummaryLocked(now)
 	if m.budget.MaxTokensPerDay > 0 && summary.UsedTokens+summary.ReservedTokens+req.ReservedTokens > m.budget.MaxTokensPerDay {
@@ -343,7 +355,7 @@ func checkPostgresRunQuota(ctx context.Context, tx pgx.Tx, limit int, claimingRu
 
 func (s *PostgresStore) ReserveUsage(ctx context.Context, req UsageReservation) (out UsageReservation, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
-	if req.ID == "" || req.RunID == "" || req.WorkflowID == "" || req.ReservedTokens < 0 || req.ReservedUSDMicros < 0 {
+	if req.ID == "" || req.WorkflowID == "" || req.ReservedTokens < 0 || req.ReservedUSDMicros < 0 {
 		return UsageReservation{}, fmt.Errorf("%w: invalid usage reservation", ErrInvalid)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -359,11 +371,11 @@ func (s *PostgresStore) ReserveUsage(ctx context.Context, req UsageReservation) 
 		}
 		var existing UsageReservation
 		var day time.Time
-		err = tx.QueryRow(ctx, `SELECT id, run_id, workflow_id, task_id, day, reserved_tokens, actual_tokens, reserved_usd_micros, actual_usd_micros, priced, status, created_at, updated_at
+		err = tx.QueryRow(ctx, `SELECT id, run_id, workflow_id, task_id, day, reserved_tokens, actual_tokens, reserved_usd_micros, actual_usd_micros, priced, retain_on_failure, status, created_at, updated_at
 			FROM usage_reservations WHERE id=$1`, req.ID).Scan(
 			&existing.ID, &existing.RunID, &existing.WorkflowID, &existing.TaskID, &day,
 			&existing.ReservedTokens, &existing.ActualTokens, &existing.ReservedUSDMicros, &existing.ActualUSDMicros,
-			&existing.Priced, &existing.Status, &existing.CreatedAt, &existing.UpdatedAt,
+			&existing.Priced, &existing.RetainOnFailure, &existing.Status, &existing.CreatedAt, &existing.UpdatedAt,
 		)
 		if err == nil {
 			existing.Day = day.UTC().Format("2006-01-02")
@@ -373,8 +385,8 @@ func (s *PostgresStore) ReserveUsage(ctx context.Context, req UsageReservation) 
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		if policy.MaxSpendUSDMicros > 0 && !req.Priced {
-			return fmt.Errorf("%w: a workspace spend limit requires configured model pricing", ErrBudgetExhausted)
+		if err := policy.validateUsageBounds(req); err != nil {
+			return err
 		}
 		var usedTokens, reservedTokens, usedMicros, reservedMicros int64
 		if err := tx.QueryRow(ctx, `SELECT
@@ -396,9 +408,9 @@ func (s *PostgresStore) ReserveUsage(ctx context.Context, req UsageReservation) 
 		req.CreatedAt = now
 		req.UpdatedAt = now
 		if _, err := tx.Exec(ctx, `INSERT INTO usage_reservations
-			(id, run_id, workflow_id, task_id, day, reserved_tokens, reserved_usd_micros, priced, status, created_at, updated_at)
-			VALUES ($1,$2,$3,$4,$5::date,$6,$7,$8,'RESERVED',$9,$9)`,
-			req.ID, req.RunID, req.WorkflowID, req.TaskID, req.Day, req.ReservedTokens, req.ReservedUSDMicros, req.Priced, now); err != nil {
+			(id, run_id, workflow_id, task_id, day, reserved_tokens, reserved_usd_micros, priced, retain_on_failure, status, created_at, updated_at)
+			VALUES ($1,$2,$3,$4,$5::date,$6,$7,$8,$9,'RESERVED',$10,$10)`,
+			req.ID, req.RunID, req.WorkflowID, req.TaskID, req.Day, req.ReservedTokens, req.ReservedUSDMicros, req.Priced, req.RetainOnFailure, now); err != nil {
 			return err
 		}
 		out = req
