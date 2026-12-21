@@ -131,7 +131,7 @@ export function SchedulesPanel({ canManage }: { canManage: boolean }) {
                 <div>
                   <span className="font-medium">{s.name || s.id}</span>{' '}
                   <span className="text-muted-foreground">({s.workflowId})</span>{' '}
-                  <span className={`text-xs px-2 py-0.5 rounded ${s.enabled ? 'bg-emerald-500/15 text-emerald-600' : 'bg-amber-500/15 text-amber-600'}`}>
+                  <span className={`text-xs px-2 py-0.5 rounded-sm border ${s.enabled ? 'bg-success-bg text-success-text border-success-border' : 'bg-warning-bg text-warning-text border-warning-border'}`}>
                     {s.enabled ? 'Active' : 'Paused'}
                   </span>
                 </div>

@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
-import { CheckCircle2, Clock, AlertCircle, PlayCircle, Trash2, Plus, XCircle } from 'lucide-react';
+import { CheckCircle2, Clock, AlertCircle, PlayCircle, Trash2, Plus, XCircle, ShieldAlert } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { StatusBadge } from '@/components/ui/primitives';
 
@@ -10,6 +10,7 @@ export type TaskNodeData = {
   description?: string;
   provider?: string;
   model?: string;
+  requiresApproval?: boolean;
   onEdit?: () => void;
   onDelete?: (id: string) => void;
   onAddChild?: (id: string) => void;
@@ -73,6 +74,14 @@ const TaskNode = ({ id, data, selected }: NodeProps<Node<TaskNodeData>>) => {
           <span className="font-mono text-[9.5px] font-medium uppercase tracking-[0.11em] text-foreground/80 truncate">
             {data.provider || 'unassigned'}
           </span>
+          {data.requiresApproval && (
+            <span
+              title="Requires manual approval before execution"
+              className="inline-flex items-center gap-0.5 font-mono text-[8.5px] uppercase tracking-wider px-1 py-0.5 rounded-sm bg-gold-soft border border-gold-border text-warning-text shrink-0"
+            >
+              <ShieldAlert size={9} /> Gate
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-0.5 shrink-0">
           {data.onAddChild && (
@@ -116,9 +125,15 @@ const TaskNode = ({ id, data, selected }: NodeProps<Node<TaskNodeData>>) => {
         )}
 
         <div className="pt-2 border-t border-border/60 flex items-center justify-between gap-2">
-          <span className="font-mono text-[10px] text-muted-foreground truncate">
-            {data.model || '—'}
-          </span>
+          {data.provider && data.model ? (
+            <span className="font-mono text-[10px] text-muted-foreground truncate">
+              {data.model}
+            </span>
+          ) : (
+            <span className="font-mono text-[9.5px] text-warning-text inline-flex items-center gap-1 truncate">
+              <AlertCircle size={10} className="shrink-0" /> No model
+            </span>
+          )}
           <StatusBadge status={status || 'PENDING'} className="text-[9px] px-1.5 py-0.5" />
         </div>
       </div>

@@ -13,8 +13,11 @@ import {
   Clock,
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { formatDistanceToNow } from 'date-fns';
+import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts';
 import { cn } from '@/lib/utils';
 import { PageHeader, StatusBadge, EmptyState } from '@/components/ui/primitives';
+import { Skeleton } from '@/components/ui/Skeleton';
 
 function UtilizationBar({ used, limit }: { used: number; limit: number }) {
   if (!limit || limit <= 0) {
@@ -49,12 +52,17 @@ export default function DashboardPage() {
   const failedWf = metrics?.failedWorkflows ?? 0;
 
   const ledgerStats = [
-    { label: 'Active Workflows', value: activeWf, note: 'executing now', icon: <Activity size={13} />, accent: 'text-info-text bg-info-bg border-info-border', topBar: 'bg-info-text' },
-    { label: 'Tasks in Queue', value: metrics?.tasksInQueue ?? 0, note: 'pending & running', icon: <Clock size={13} />, accent: 'text-warning-text bg-warning-bg border-warning-border', topBar: 'bg-gold' },
-    { label: 'Published Agents', value: agents.data.length, note: 'catalog specialists', icon: <Package size={13} />, accent: 'text-primary bg-accent border-primary/25', topBar: 'bg-primary' },
-    { label: 'Providers Online', value: metrics?.providersOnline ?? 0, note: 'configured adapters', icon: <GitBranch size={13} />, accent: 'text-success-text bg-success-bg border-success-border', topBar: 'bg-success-text' },
-    { label: 'Session Events', value: events.length, note: 'streamed live', icon: <AlertTriangle size={13} />, accent: 'text-foreground bg-secondary border-border-strong/60', topBar: 'bg-border-strong' },
+    { to: '/executions', label: 'Active Workflows', value: activeWf, note: 'executing now', icon: <Activity size={13} />, accent: 'text-info-text bg-info-bg border-info-border', topBar: 'bg-info-text' },
+    { to: '/queues', label: 'Tasks in Queue', value: metrics?.tasksInQueue ?? 0, note: 'pending & running', icon: <Clock size={13} />, accent: 'text-warning-text bg-warning-bg border-warning-border', topBar: 'bg-gold' },
+    { to: '/agents', label: 'Published Agents', value: agents.data.length, note: 'catalog specialists', icon: <Package size={13} />, accent: 'text-primary bg-accent border-primary/25', topBar: 'bg-primary' },
+    { to: '/providers', label: 'Providers Online', value: metrics?.providersOnline ?? 0, note: 'configured adapters', icon: <GitBranch size={13} />, accent: 'text-success-text bg-success-bg border-success-border', topBar: 'bg-success-text' },
+    { to: '/executions', label: 'Session Events', value: events.length, note: 'streamed live', icon: <AlertTriangle size={13} />, accent: 'text-foreground bg-secondary border-border-strong/60', topBar: 'bg-border-strong' },
   ];
+
+  const modelChartData = (metrics?.tokenUsage?.byModel ?? []).slice(0, 6).map((m) => ({
+    name: m.model.length > 18 ? `${m.model.slice(0, 17)}…` : m.model,
+    tokens: m.totalTokens,
+  }));
 
   const completionRatio = totalWf > 0 ? Math.round((completedWf / totalWf) * 100) : 0;
   const activeRatio = totalWf > 0 ? Math.round((activeWf / totalWf) * 100) : 0;
@@ -89,25 +97,36 @@ export default function DashboardPage() {
         }
       />
 
-      {/* Elevated Typographic Folio Ledger */}
+      {/* Elevated Clickable Typographic Folio Ledger */}
       <section aria-label="Key metrics" className="editorial-card-static overflow-hidden">
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-border">
           {ledgerStats.map((stat) => (
-            <div key={stat.label} className="group relative px-5 py-5 flex flex-col justify-between gap-3 hover:bg-secondary/35 transition-colors">
+            <Link
+              key={stat.label}
+              to={stat.to}
+              className="group relative px-5 py-5 flex flex-col justify-between gap-3 hover:bg-secondary/40 transition-colors"
+            >
               <span aria-hidden="true" className={cn('absolute top-0 inset-x-0 h-[2px] opacity-0 group-hover:opacity-100 transition-opacity', stat.topBar)} />
               <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
+                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground group-hover:text-foreground transition-colors">
                   {stat.label}
                 </span>
                 <span className={cn('w-6 h-6 rounded-sm border flex items-center justify-center shrink-0', stat.accent)}>
                   {stat.icon}
                 </span>
               </div>
-              <span className="font-display text-[42px] font-medium text-foreground tabular-nums leading-none tracking-[-0.03em]">
-                {stat.value}
+              {metricsLoading && !metrics ? (
+                <Skeleton className="h-10 w-16" />
+              ) : (
+                <span className="font-display text-[42px] font-medium text-foreground tabular-nums leading-none tracking-[-0.03em]">
+                  {stat.value}
+                </span>
+              )}
+              <span className="text-[11px] text-muted-foreground inline-flex items-center justify-between gap-1">
+                <span>{stat.note}</span>
+                <ArrowUpRight size={11} className="opacity-0 group-hover:opacity-100 text-primary transition-opacity" />
               </span>
-              <span className="text-[11px] text-muted-foreground">{stat.note}</span>
-            </div>
+            </Link>
           ))}
         </div>
       </section>
@@ -355,6 +374,37 @@ export default function DashboardPage() {
                   )}
                 </div>
               </div>
+
+              {modelChartData.length > 0 && (
+                <div className="editorial-card-static p-5 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground font-semibold">
+                      Token usage by model
+                    </span>
+                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                      {(metrics.tokenUsage?.totalTokens ?? 0).toLocaleString()} total tokens
+                    </span>
+                  </div>
+                  <div className="h-44 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={modelChartData} margin={{ top: 6, right: 8, bottom: 0, left: 0 }}>
+                        <XAxis dataKey="name" tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }} axisLine={{ stroke: 'var(--border)' }} tickLine={false} />
+                        <YAxis tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }} axisLine={false} tickLine={false} width={44} />
+                        <Tooltip
+                          contentStyle={{
+                            backgroundColor: 'var(--popover)',
+                            borderColor: 'var(--border-strong)',
+                            borderRadius: '0.375rem',
+                            fontSize: '11px',
+                            color: 'var(--foreground)',
+                          }}
+                        />
+                        <Bar dataKey="tokens" fill="var(--primary)" radius={[3, 3, 0, 0]} maxBarSize={48} />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+              )}
             </section>
           )}
 
@@ -418,8 +468,16 @@ export default function DashboardPage() {
             </div>
 
             {workflows.isLoading ? (
-              <div className="p-10 flex justify-center">
-                <Loader2 size={18} className="animate-spin text-primary" />
+              <div className="p-4 space-y-3" role="status" aria-label="Loading recent workflows">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <div key={i} className="flex items-center justify-between gap-3">
+                    <div className="space-y-1.5 flex-1">
+                      <Skeleton className="h-4 w-3/4" />
+                      <Skeleton className="h-3 w-1/2" />
+                    </div>
+                    <Skeleton className="h-5 w-16" />
+                  </div>
+                ))}
               </div>
             ) : workflows.data.length === 0 ? (
               <EmptyState
@@ -437,9 +495,12 @@ export default function DashboardPage() {
                     >
                       <div className="min-w-0 space-y-1">
                         <div className="font-medium text-sm text-foreground truncate group-hover:text-primary transition-colors">{wf.name}</div>
-                        <div className="font-mono text-[10px] text-muted-foreground tabular-nums inline-flex items-center gap-1">
+                        <div
+                          title={new Date(wf.createdAt).toLocaleString()}
+                          className="font-mono text-[10px] text-muted-foreground tabular-nums inline-flex items-center gap-1"
+                        >
                           <Clock size={10} />
-                          {new Date(wf.createdAt).toLocaleString()}
+                          {formatDistanceToNow(new Date(wf.createdAt), { addSuffix: true })}
                         </div>
                       </div>
                       <StatusBadge status={wf.status} />

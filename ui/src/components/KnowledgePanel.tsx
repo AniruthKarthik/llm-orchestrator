@@ -134,7 +134,7 @@ export function KnowledgePanel({ canManage }: { canManage: boolean }) {
             <p className="text-muted-foreground">{searchMsg || 'No authorized evidence found.'}</p>
           ) : hits.map((h) => (
             <div key={h.citation} className="space-y-0.5">
-              <div className="font-medium">{h.title || h.documentId} <span className="text-muted-foreground">{h.citation}</span> {h.stale && <span className="text-amber-600">(stale)</span>}</div>
+              <div className="font-medium">{h.title || h.documentId} <span className="text-muted-foreground">{h.citation}</span> {h.stale && <span className="text-warning-text">(stale)</span>}</div>
               <p className="text-muted-foreground">{h.snippet}</p>
             </div>
           ))}

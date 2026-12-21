@@ -95,7 +95,7 @@ export function VoiceSessionsPanel({ canManage }: { canManage: boolean }) {
           </button>
         )}
       </div>
-      {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+      {error && <p role="alert" className="text-sm text-danger-text">{error}</p>}
       {sessions.length === 0 ? (
         <p className="text-sm text-muted-foreground italic">No active or retained voice sessions.</p>
       ) : (
@@ -113,7 +113,7 @@ export function VoiceSessionsPanel({ canManage }: { canManage: boolean }) {
                 {vs.transcript && <p className="text-xs text-foreground">Caller: {vs.transcript}</p>}
                 {vs.responseText && <p className="text-xs text-muted-foreground">Reply: {vs.responseText}</p>}
                 {vs.handoffTarget && (
-                  <p className="text-xs text-amber-700 dark:text-amber-400">
+                  <p className="text-xs text-warning-text">
                     Handoff → {vs.handoffTarget}{vs.handoffReason ? ` (${vs.handoffReason})` : ''}
                   </p>
                 )}
@@ -136,7 +136,7 @@ export function VoiceSessionsPanel({ canManage }: { canManage: boolean }) {
                     type="button"
                     disabled={busy !== ''}
                     onClick={() => void act(vs.callId, 'cancel')}
-                    className="rounded border border-red-500/40 px-2.5 py-1 text-xs text-red-600 hover:bg-red-500/10 disabled:opacity-50"
+                    className="rounded border border-danger-border px-2.5 py-1 text-xs text-danger-text hover:bg-danger-bg disabled:opacity-50"
                   >
                     Cancel
                   </button>

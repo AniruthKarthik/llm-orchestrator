@@ -346,18 +346,37 @@ function RunDetails({ runId }: { runId: string }) {
               {analytics.unpricedCalls > 0 && ` · ${analytics.unpricedCalls} unpriced calls`}
             </span>
           </div>
-          {analytics.models.length > 0 && (
-            <ul className="space-y-1 pt-1 border-t border-border">
-              {analytics.models.map((model) => (
-                <li key={`${model.provider}/${model.model}`} className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                  <span className="text-foreground font-semibold">{model.provider ? `${model.provider}/` : ''}{model.model}</span>
-                  {' · '}{model.calls} calls · {model.inputTokens} in / {model.outputTokens} out tokens
-                  {model.p50Ms !== undefined && ` · p50 ${Math.round(model.p50Ms)} ms`}
-                  {model.p95Ms !== undefined && ` · p95 ${Math.round(model.p95Ms)} ms`}
-                </li>
-              ))}
-            </ul>
-          )}
+          {analytics.models.length > 0 && (() => {
+            const maxLatency = Math.max(1, ...analytics.models.map((m) => m.p95Ms ?? m.p50Ms ?? 0));
+            return (
+              <ul className="space-y-2 pt-2 border-t border-border">
+                {analytics.models.map((model) => {
+                  const barPct = model.p95Ms !== undefined
+                    ? Math.max(4, Math.round((model.p95Ms / maxLatency) * 100))
+                    : model.p50Ms !== undefined
+                      ? Math.max(4, Math.round((model.p50Ms / maxLatency) * 100))
+                      : 0;
+                  return (
+                    <li key={`${model.provider}/${model.model}`} className="font-mono text-[11px] text-muted-foreground tabular-nums space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-foreground font-semibold">{model.provider ? `${model.provider}/` : ''}{model.model}</span>
+                        <span>
+                          {model.calls} calls · {model.inputTokens} in / {model.outputTokens} out
+                          {model.p50Ms !== undefined && ` · p50 ${Math.round(model.p50Ms)} ms`}
+                          {model.p95Ms !== undefined && ` · p95 ${Math.round(model.p95Ms)} ms`}
+                        </span>
+                      </div>
+                      {barPct > 0 && (
+                        <div className="h-1.5 w-full rounded-sm bg-secondary overflow-hidden">
+                          <div className="h-full bg-gradient-to-r from-primary to-gold" style={{ width: `${barPct}%` }} />
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            );
+          })()}
         </section>
       )}
 

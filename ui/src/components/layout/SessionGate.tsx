@@ -69,13 +69,7 @@ export function SessionGate({ children }: { children: ReactNode }) {
   return (
     <main className="min-h-screen grid grid-cols-1 lg:grid-cols-12 bg-background">
       {/* Left Editorial Brand Cover */}
-      <aside
-        className="hidden lg:flex lg:col-span-6 xl:col-span-7 flex-col justify-between p-12 xl:p-16 text-[#f3efe6] relative overflow-hidden"
-        style={{
-          background:
-            'radial-gradient(ellipse 80% 70% at 15% 18%, rgba(28, 122, 102, 0.55), transparent 62%), radial-gradient(ellipse 55% 50% at 88% 92%, rgba(196, 138, 49, 0.22), transparent 62%), linear-gradient(155deg, #0f463b 0%, #0a3029 52%, #07221d 100%)',
-        }}
-      >
+      <aside className="session-cover hidden lg:flex lg:col-span-6 xl:col-span-7 flex-col justify-between p-12 xl:p-16 text-[#f3efe6] relative overflow-hidden">
         <div
           aria-hidden="true"
           className="absolute inset-0 opacity-[0.09]"
@@ -92,13 +86,10 @@ export function SessionGate({ children }: { children: ReactNode }) {
             <div className="w-9 h-9 rounded-sm bg-gradient-to-br from-[#f8f4eb] to-[#e4dac4] text-[#0b342c] flex items-center justify-center shadow-[0_8px_20px_-6px_rgba(0,0,0,0.45)] ring-1 ring-[#e5c68f]/40">
               <Layers size={17} />
             </div>
-            <div className="leading-none">
-              <div className="font-display text-lg font-medium tracking-tight text-[#fdfbf7]">LLM Orchestrator</div>
-              <div className="font-mono text-[9px] uppercase tracking-[0.2em] text-[#a5cbbd] mt-1">Atelier Edition</div>
-            </div>
+            <div className="font-display text-lg font-medium tracking-tight text-[#fdfbf7]">LLM Orchestrator</div>
           </div>
           <span className="font-mono text-[9.5px] uppercase tracking-[0.16em] text-[#e5c68f] border border-[#e5c68f]/35 bg-[#e5c68f]/10 px-2.5 py-1 rounded-sm">
-            v2 · Control Plane
+            Control Plane
           </span>
         </div>
 

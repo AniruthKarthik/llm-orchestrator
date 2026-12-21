@@ -1,9 +1,26 @@
 import { useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 
+const DISMISS_KEY = 'orch:in-memory-banner-dismissed';
+
 export function InMemoryBanner() {
-  const [dismissed, setDismissed] = useState(false);
+  const [dismissed, setDismissed] = useState(() => {
+    try {
+      return window.sessionStorage.getItem(DISMISS_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   if (dismissed) return null;
+
+  const dismiss = () => {
+    setDismissed(true);
+    try {
+      window.sessionStorage.setItem(DISMISS_KEY, '1');
+    } catch {
+      // ignore storage restrictions
+    }
+  };
 
   return (
     <div
@@ -26,7 +43,7 @@ export function InMemoryBanner() {
       </span>
       <button
         type="button"
-        onClick={() => setDismissed(true)}
+        onClick={dismiss}
         className="opacity-70 hover:opacity-100 p-1 rounded-sm hover:bg-card/60 transition-all"
         aria-label="Dismiss"
       >

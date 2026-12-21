@@ -16,6 +16,7 @@ import {
   Plus,
   Search,
   Layers,
+  HelpCircle,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useWebSocket } from '@/hooks/useWebSocket';
@@ -24,6 +25,7 @@ import { useStorageMode } from '@/hooks/useStorageMode';
 import { useTheme } from '@/hooks/useTheme';
 import { InMemoryBanner } from '@/components/ui/InMemoryBanner';
 import { CommandPalette } from '@/components/layout/CommandPalette';
+import { HelpModal } from '@/components/layout/HelpModal';
 import { toast } from '@/store/useToastStore';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
 
@@ -150,12 +152,28 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
   const storageMode = useStorageMode();
   const { theme, toggleTheme } = useTheme();
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [helpTopic, setHelpTopic] = useState<string | undefined>(undefined);
+
+  const openHelp = (topicId?: string) => {
+    setHelpTopic(topicId);
+    setHelpOpen(true);
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setHelpOpen(false);
         setCmdOpen((o) => !o);
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const isEditable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable;
+      if (!isEditable && e.key === '?' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setCmdOpen(false);
+        setHelpOpen((o) => !o);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -166,23 +184,32 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
     return addListener((e) => {
       switch (e.type) {
         case 'WORKFLOW_STARTED':
-          toast.info('Workflow execution started');
+          toast.info('Workflow execution started', e.runId ? { label: 'Open run', to: `/executions?run=${encodeURIComponent(e.runId)}` } : undefined);
           break;
         case 'WORKFLOW_COMPLETED':
-          toast.success('Workflow completed successfully');
+          toast.success('Workflow completed successfully', e.runId ? { label: 'View trace', to: `/executions?run=${encodeURIComponent(e.runId)}` } : undefined);
           break;
         case 'WORKFLOW_FAILED': {
           const error = e.payload?.error;
-          toast.error(`Workflow failed: ${typeof error === 'string' ? error : 'Unknown error'}`);
+          toast.error(
+            `Workflow failed: ${typeof error === 'string' ? error : 'Unknown error'}`,
+            e.runId ? { label: 'Inspect run', to: `/executions?run=${encodeURIComponent(e.runId)}` } : { label: 'Executions', to: '/executions' }
+          );
           break;
         }
         case 'TASK_FAILED': {
           const error = e.payload?.error;
-          toast.error(`Task ${e.taskId} failed: ${typeof error === 'string' ? error : 'Unknown error'}`);
+          toast.error(
+            `Task ${e.taskId} failed: ${typeof error === 'string' ? error : 'Unknown error'}`,
+            e.runId ? { label: 'Inspect run', to: `/executions?run=${encodeURIComponent(e.runId)}` } : { label: 'Executions', to: '/executions' }
+          );
           break;
         }
         case 'TASK_WAITING_FOR_APPROVAL':
-          toast.warning(`Task ${e.taskId} requires manual approval`);
+          toast.warning(
+            `Task ${e.taskId} requires manual approval`,
+            { label: 'Review approval', to: e.runId ? `/executions?run=${encodeURIComponent(e.runId)}` : '/executions' }
+          );
           break;
       }
     });
@@ -193,9 +220,10 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
 
   return (
     <div className="min-h-screen h-screen flex flex-col bg-background overflow-hidden text-sm">
-      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} />
+      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} onOpenHelp={openHelp} />
+      <HelpModal open={helpOpen} initialTopicId={helpTopic} onClose={() => setHelpOpen(false)} />
 
-      {/* Dual-tier full-width Editorial Masthead (no permanent left sidebar) */}
+      {/* Dual-tier top masthead */}
       <header
         className="bg-card/95 backdrop-blur-md shrink-0 z-30 relative"
         style={{ boxShadow: 'var(--shadow-masthead)' }}
@@ -211,14 +239,9 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
               <div className="w-8 h-8 rounded-sm bg-gradient-to-br from-primary to-primary-hover text-primary-foreground flex items-center justify-center shadow-[var(--shadow-primary)] ring-1 ring-white/15 group-hover:scale-[1.03] transition-transform">
                 <Layers size={15} />
               </div>
-              <div className="flex flex-col leading-none">
-                <span className="font-display text-[17px] font-semibold tracking-tight text-foreground">
-                  LLM Orchestrator
-                </span>
-                <span className="font-mono text-[8.5px] uppercase tracking-[0.2em] text-muted-foreground mt-0.5 hidden sm:block">
-                  Atelier Control Room
-                </span>
-              </div>
+              <span className="font-display text-[17px] font-semibold tracking-tight text-foreground">
+                LLM Orchestrator
+              </span>
             </Link>
             <span className="hidden md:inline-block h-5 w-px bg-border" aria-hidden="true" />
             <span
@@ -240,17 +263,17 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
             </span>
           </div>
 
-          {/* Center Quick Jump trigger */}
+          {/* Center Global Search trigger */}
           <button
             type="button"
             onClick={() => setCmdOpen(true)}
-            className="hidden lg:flex items-center justify-between gap-6 h-8 w-80 px-3 rounded-md border border-input bg-background/80 hover:bg-card hover:border-border-strong text-xs text-muted-foreground transition-all shadow-[inset_0_1px_2px_rgba(25,23,20,0.04)]"
+            className="hidden lg:flex items-center justify-between gap-4 h-8 w-80 xl:w-[400px] px-3 rounded-md border border-input bg-background/80 hover:bg-card hover:border-border-strong text-xs text-muted-foreground transition-all shadow-[inset_0_1px_2px_rgba(25,23,20,0.04)]"
           >
-            <span className="inline-flex items-center gap-2">
-              <Search size={13} className="text-primary/80" />
-              Jump to page or action…
+            <span className="inline-flex items-center gap-2 truncate">
+              <Search size={13} className="text-primary/80 shrink-0" />
+              <span className="truncate">Search pages, agents, ENV, help…</span>
             </span>
-            <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded-sm border border-border-strong/70 bg-card text-muted-foreground shadow-2xs">
+            <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded-sm border border-border-strong/70 bg-card text-muted-foreground shadow-2xs shrink-0">
               ⌘K
             </kbd>
           </button>
@@ -260,13 +283,24 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
-              aria-label="Open quick navigation"
+              aria-label="Open global search"
               className="lg:hidden inline-flex items-center justify-center h-8 w-8 rounded-md border border-border bg-card text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
             >
               <Search size={14} />
             </button>
 
             <TokenUsagePopover />
+
+            <button
+              type="button"
+              onClick={() => openHelp('overview')}
+              aria-label="Open help guide"
+              title="Help & ENV reference (?)"
+              className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-secondary transition-all border border-border bg-card shadow-[var(--shadow-card)]"
+            >
+              <HelpCircle size={13} className="text-primary" />
+              <span className="hidden md:inline">Help</span>
+            </button>
 
             <button
               type="button"
@@ -291,38 +325,48 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
           </div>
         </div>
 
-        {/* Tier 2: Horizontal Underline Navigation Rail */}
-        <nav
-          aria-label="Primary navigation"
-          className="px-4 sm:px-6 flex items-center gap-1 overflow-x-auto h-10 bg-sidebar/85"
-        >
-          {navItems.map((item) => {
-            const active = isRouteActive(item.to);
-            return (
-              <Link
-                key={item.to}
-                to={item.to}
-                className={cn(
-                  'relative h-full inline-flex items-center gap-1.5 px-3 text-[12px] font-medium whitespace-nowrap transition-all',
-                  active
-                    ? 'text-foreground bg-primary-soft/55'
-                    : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
-                )}
-              >
-                <span className={cn('transition-colors', active ? 'text-primary' : 'text-muted-foreground')}>
-                  {item.icon}
-                </span>
-                <span>{item.label}</span>
-                {active && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute bottom-0 inset-x-0 h-[2px] bg-gradient-to-r from-primary via-primary to-gold"
-                  />
-                )}
-              </Link>
-            );
-          })}
-        </nav>
+        {/* Tier 2: Horizontal Underline Navigation Rail with mobile scroll-fade hints */}
+        <div className="relative bg-sidebar/85">
+          <nav
+            aria-label="Primary navigation"
+            className="px-4 sm:px-6 flex items-center gap-1 overflow-x-auto h-10"
+          >
+            {navItems.map((item) => {
+              const active = isRouteActive(item.to);
+              return (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  className={cn(
+                    'relative h-full inline-flex items-center gap-1.5 px-3 text-[12px] font-medium whitespace-nowrap transition-all shrink-0',
+                    active
+                      ? 'text-foreground bg-primary-soft/55'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
+                  )}
+                >
+                  <span className={cn('transition-colors', active ? 'text-primary' : 'text-muted-foreground')}>
+                    {item.icon}
+                  </span>
+                  <span>{item.label}</span>
+                  {active && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute bottom-0 inset-x-0 h-[2px] bg-gradient-to-r from-primary via-primary to-gold"
+                    />
+                  )}
+                </Link>
+              );
+            })}
+          </nav>
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 left-0 w-4 bg-gradient-to-r from-sidebar/90 to-transparent md:hidden"
+          />
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 right-0 w-6 bg-gradient-to-l from-sidebar/95 to-transparent md:hidden"
+          />
+        </div>
       </header>
 
       {/* Main Content — 100% edge-to-edge workspace with subtle ambient wash */}

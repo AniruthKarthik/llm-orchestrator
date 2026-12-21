@@ -1,9 +1,10 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import {
   ReactFlow,
   Background,
   Controls,
+  MiniMap,
   Panel,
   useNodesState,
   useEdgesState,
@@ -16,11 +17,17 @@ import {
   type Connection,
   type Edge,
   type Node,
+  type OnConnectStart,
+  type OnConnectEnd,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 
 import TaskNode from '@/components/builder/TaskNode';
-import { Save, Play, Plus, ArrowLeft, Settings2, Loader2, AlertCircle, Terminal, GitBranch, CheckCircle2, ShieldCheck, Package } from 'lucide-react';
+import {
+  Save, Play, Plus, ArrowLeft, Settings2, Loader2, AlertCircle, Terminal, GitBranch,
+  CheckCircle2, ShieldCheck, Package, Undo2, Redo2, LayoutGrid, Map as MapIcon,
+  ChevronRight, ChevronDown, Copy, Trash2, Unlink,
+} from 'lucide-react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { toast } from '@/store/useToastStore';
 import api from '@/api/client';
@@ -47,6 +54,52 @@ interface ExecutionPlan {
     requiresApproval?: boolean;
   }>;
   edges: Array<{ id: string; source: string; target: string }>;
+}
+
+function createStyledEdge(params: { id?: string; source: string; target: string }): Edge {
+  return {
+    id: params.id ?? `e-${params.source}-${params.target}`,
+    source: params.source,
+    target: params.target,
+    type: 'smoothstep',
+    animated: true,
+    selectable: true,
+    deletable: true,
+    interactionWidth: 24,
+    markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--color-primary)' },
+    style: { stroke: 'var(--color-primary)', strokeWidth: 2 },
+  };
+}
+
+function pointerClientXY(event: MouseEvent | TouchEvent): { x: number; y: number } | null {
+  if ('changedTouches' in event && event.changedTouches.length > 0) {
+    return { x: event.changedTouches[0].clientX, y: event.changedTouches[0].clientY };
+  }
+  if ('clientX' in event && typeof event.clientX === 'number') {
+    return { x: event.clientX, y: event.clientY };
+  }
+  return null;
+}
+
+function nodeIdAtPoint(x: number, y: number): string | null {
+  const els = document.elementsFromPoint(x, y);
+  for (const el of els) {
+    if (el.closest?.('.react-flow__panel')) return null;
+    const nodeEl = el.closest?.('.react-flow__node');
+    const nodeId = nodeEl?.getAttribute('data-id');
+    if (nodeId) return nodeId;
+  }
+  // Fallback for points right on a node's border or invalid opposite handle
+  const PAD = 8;
+  const nodeEls = document.querySelectorAll('.react-flow__node[data-id]');
+  for (let i = nodeEls.length - 1; i >= 0; i -= 1) {
+    const el = nodeEls[i];
+    const rect = el.getBoundingClientRect();
+    if (x >= rect.left - PAD && x <= rect.right + PAD && y >= rect.top - PAD && y <= rect.bottom + PAD) {
+      return el.getAttribute('data-id');
+    }
+  }
+  return null;
 }
 
 function canConnect(source: string, target: string, edges: Edge[]) {
@@ -169,6 +222,17 @@ function WorkflowBuilderPageInner() {
   const resultRequest = useRef<AbortController | null>(null);
   const [executionPlan, setExecutionPlan] = useState<ExecutionPlan | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
+  const [planOpen, setPlanOpen] = useState(true);
+  const [showMiniMap, setShowMiniMap] = useState(false);
+  const [savedSnapshot, setSavedSnapshot] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<
+    | { kind: 'node'; id: string; x: number; y: number }
+    | { kind: 'edge'; id: string; x: number; y: number }
+    | null
+  >(null);
+  const undoStack = useRef<Array<{ nodes: Node[]; edges: Edge[] }>>([]);
+  const redoStack = useRef<Array<{ nodes: Node[]; edges: Edge[] }>>([]);
+  const [historyMeta, setHistoryMeta] = useState({ canUndo: false, canRedo: false });
   const [selectedTaskResult, setSelectedTaskResult] = useState<unknown>(null);
   const [workflowSettings, setWorkflowSettings] = useState({ timeoutMs: 0, failurePolicy: undefined as string | undefined });
 
@@ -283,28 +347,228 @@ function WorkflowBuilderPageInner() {
     logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [execLogs]);
 
+  const nodesRef = useRef<Node[]>(nodes);
+  useEffect(() => { nodesRef.current = nodes; }, [nodes]);
+  const edgesRef = useRef<Edge[]>(edges);
+  useEffect(() => { edgesRef.current = edges; }, [edges]);
+
+  const syncHistoryMeta = useCallback(() => {
+    setHistoryMeta({ canUndo: undoStack.current.length > 0, canRedo: redoStack.current.length > 0 });
+  }, []);
+
+  const pushHistory = useCallback((curNodes: Node[], curEdges: Edge[]) => {
+    undoStack.current = [...undoStack.current.slice(-29), { nodes: curNodes, edges: curEdges }];
+    redoStack.current = [];
+    syncHistoryMeta();
+  }, [syncHistoryMeta]);
+
   const deleteTask = useCallback((id: string) => {
+    pushHistory(nodesRef.current, edgesRef.current);
     setNodes((nds) => nds.filter((node) => node.id !== id));
     setEdges((eds) => eds.filter((edge) => edge.source !== id && edge.target !== id));
     setSelectedNode((node) => node?.id === id ? null : node);
-  }, [setNodes, setEdges]);
+  }, [pushHistory, setNodes, setEdges]);
 
   const onConnect = useCallback((params: Connection) => {
-    setEdges((eds) =>
-      addEdge(
-        {
-          ...params,
-          type: 'smoothstep',
-          animated: true,
-          markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--color-primary)' },
-          style: { stroke: 'var(--color-primary)', strokeWidth: 2 },
-        },
-        eds
-      )
-    );
-  }, [setEdges]);
+    if (!params.source || !params.target) return;
+    if (!canConnect(params.source, params.target, edgesRef.current)) return;
+    pushHistory(nodesRef.current, edgesRef.current);
+    setEdges((eds) => {
+      if (!canConnect(params.source, params.target, eds)) return eds;
+      return addEdge(createStyledEdge({ source: params.source, target: params.target }), eds);
+    });
+  }, [pushHistory, setEdges]);
 
-  const { getViewport, screenToFlowPosition } = useReactFlow();
+  // Track active edge drag so dropping anywhere on another node rectangle connects cleanly
+  const dragOriginRef = useRef<{ nodeId: string; handleType: 'source' | 'target' } | null>(null);
+  const hoverNodeElRef = useRef<Element | null>(null);
+
+  const clearHoverHighlight = useCallback(() => {
+    if (hoverNodeElRef.current) {
+      hoverNodeElRef.current.classList.remove('drop-target-active');
+      hoverNodeElRef.current = null;
+    }
+  }, []);
+
+  const handleDragPointerMove = useCallback((event: PointerEvent | MouseEvent | TouchEvent) => {
+    const origin = dragOriginRef.current;
+    if (!origin) return;
+    const pt = pointerClientXY(event as MouseEvent | TouchEvent);
+    if (!pt) return;
+    const hoveredId = nodeIdAtPoint(pt.x, pt.y);
+    let nextEl: Element | null = null;
+    if (hoveredId && hoveredId !== origin.nodeId) {
+      const source = origin.handleType === 'source' ? origin.nodeId : hoveredId;
+      const target = origin.handleType === 'source' ? hoveredId : origin.nodeId;
+      if (canConnect(source, target, edgesRef.current)) {
+        nextEl = document.querySelector(`.react-flow__node[data-id="${CSS.escape(hoveredId)}"]`);
+      }
+    }
+    if (hoverNodeElRef.current !== nextEl) {
+      clearHoverHighlight();
+      if (nextEl) {
+        nextEl.classList.add('drop-target-active');
+        hoverNodeElRef.current = nextEl;
+      }
+    }
+  }, [clearHoverHighlight]);
+
+  useEffect(() => {
+    return () => {
+      window.removeEventListener('pointermove', handleDragPointerMove);
+      window.removeEventListener('touchmove', handleDragPointerMove);
+      clearHoverHighlight();
+    };
+  }, [handleDragPointerMove, clearHoverHighlight]);
+
+  const onConnectStart: OnConnectStart = useCallback((_event, params) => {
+    if (!params.nodeId || (params.handleType !== 'source' && params.handleType !== 'target')) return;
+    dragOriginRef.current = { nodeId: params.nodeId, handleType: params.handleType };
+    window.addEventListener('pointermove', handleDragPointerMove);
+    window.addEventListener('touchmove', handleDragPointerMove);
+  }, [handleDragPointerMove]);
+
+  const onConnectEnd: OnConnectEnd = useCallback((event, connectionState) => {
+    const origin = dragOriginRef.current;
+    dragOriginRef.current = null;
+    window.removeEventListener('pointermove', handleDragPointerMove);
+    window.removeEventListener('touchmove', handleDragPointerMove);
+    clearHoverHighlight();
+
+    // If React Flow already matched a valid handle directly, onConnect handled it
+    if (connectionState.isValid || !origin) return;
+
+    const pt = pointerClientXY(event);
+    if (!pt) return;
+    const droppedNodeId = nodeIdAtPoint(pt.x, pt.y);
+    if (!droppedNodeId || droppedNodeId === origin.nodeId) return;
+
+    const source = origin.handleType === 'source' ? origin.nodeId : droppedNodeId;
+    const target = origin.handleType === 'source' ? droppedNodeId : origin.nodeId;
+    if (!canConnect(source, target, edgesRef.current)) return;
+    pushHistory(nodesRef.current, edgesRef.current);
+    setEdges((eds) => {
+      if (!canConnect(source, target, eds)) return eds;
+      return addEdge(createStyledEdge({ source, target }), eds);
+    });
+  }, [clearHoverHighlight, handleDragPointerMove, pushHistory, setEdges]);
+
+  const { getViewport, screenToFlowPosition, fitView } = useReactFlow();
+
+  const handleUndo = useCallback(() => {
+    const prev = undoStack.current.pop();
+    if (!prev) return;
+    redoStack.current.push({ nodes: nodesRef.current, edges: edgesRef.current });
+    setNodes(prev.nodes);
+    setEdges(prev.edges);
+    setSelectedNode(null);
+    syncHistoryMeta();
+  }, [setEdges, setNodes, syncHistoryMeta]);
+
+  const handleRedo = useCallback(() => {
+    const next = redoStack.current.pop();
+    if (!next) return;
+    undoStack.current.push({ nodes: nodesRef.current, edges: edgesRef.current });
+    setNodes(next.nodes);
+    setEdges(next.edges);
+    setSelectedNode(null);
+    syncHistoryMeta();
+  }, [setEdges, setNodes, syncHistoryMeta]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+      } else if (e.key === 'Escape') {
+        setContextMenu(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleUndo, handleRedo]);
+
+  const isDirty = useMemo(() => {
+    try {
+      const current = JSON.stringify(
+        workflowPayload(savedWorkflowId ?? undefined, workflowName, workflowDesc, workflowSettings, nodes, edges)
+      );
+      if (savedSnapshot === null) return nodes.length > 0;
+      return current !== savedSnapshot;
+    } catch {
+      return true;
+    }
+  }, [savedWorkflowId, workflowName, workflowDesc, workflowSettings, nodes, edges, savedSnapshot]);
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDirty]);
+
+  const handleAutoLayout = useCallback(() => {
+    if (nodesRef.current.length === 0) return;
+    pushHistory(nodesRef.current, edgesRef.current);
+    const idSet = new Set(nodesRef.current.map((n) => n.id));
+    const depsMap = new Map<string, string[]>();
+    for (const e of edgesRef.current) {
+      if (idSet.has(e.source) && idSet.has(e.target)) {
+        const list = depsMap.get(e.target) ?? [];
+        list.push(e.source);
+        depsMap.set(e.target, list);
+      }
+    }
+    const levelById = new Map<string, number>();
+    const visiting = new Set<string>();
+    const getLvl = (nid: string): number => {
+      if (levelById.has(nid)) return levelById.get(nid)!;
+      if (visiting.has(nid)) return 0;
+      visiting.add(nid);
+      const deps = depsMap.get(nid) ?? [];
+      const lvl = deps.length === 0 ? 0 : 1 + Math.max(...deps.map(getLvl));
+      visiting.delete(nid);
+      levelById.set(nid, lvl);
+      return lvl;
+    };
+    const rowCounts = new Map<number, number>();
+    const sorted = [...nodesRef.current].sort((a, b) => getLvl(a.id) - getLvl(b.id) || a.id.localeCompare(b.id));
+    const posMap = new Map<string, { x: number; y: number }>();
+    for (const n of sorted) {
+      const col = getLvl(n.id);
+      const row = rowCounts.get(col) ?? 0;
+      rowCounts.set(col, row + 1);
+      posMap.set(n.id, { x: col * 376 + 60, y: row * 170 + 80 });
+    }
+    setNodes((nds) => nds.map((n) => ({ ...n, position: posMap.get(n.id) ?? n.position })));
+    requestAnimationFrame(() => void fitView({ padding: { top: '72px', right: planOpen ? '344px' : '56px', bottom: '56px', left: '56px' }, duration: 250 }));
+  }, [fitView, planOpen, pushHistory, setNodes]);
+
+  const displayEdges = useMemo(() => {
+    const approvalTargets = new Set(nodes.filter((n) => Boolean(n.data.requiresApproval)).map((n) => n.id));
+    return edges.map((edge) => {
+      if (!approvalTargets.has(edge.target)) return edge;
+      return {
+        ...edge,
+        label: 'Approval',
+        labelStyle: { fontSize: 9, fontFamily: 'IBM Plex Mono, monospace', fill: 'var(--warning-text)', fontWeight: 600 },
+        labelBgStyle: { fill: 'var(--warning-bg)', stroke: 'var(--gold-border)', strokeWidth: 1 },
+        labelBgPadding: [4, 2] as [number, number],
+        labelBgBorderRadius: 3,
+        markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--gold)' },
+        style: { ...edge.style, stroke: 'var(--gold)' },
+      };
+    });
+  }, [edges, nodes]);
 
   /** Returns true when a candidate {x,y} position for a 260×120 node
    *  does not overlap any existing node (with 20px padding). */
@@ -365,10 +629,11 @@ function WorkflowBuilderPageInner() {
   );
 
   const addChildNode = useCallback(function addChild(parentId: string) {
+    pushHistory(nodesRef.current, edgesRef.current);
     setNodes((nds) => {
       const parent = nds.find((n) => n.id === parentId);
-      // Default: 320px right of parent, same Y (left-to-right flow)
-      const baseX = parent ? parent.position.x + 320 : 250;
+      // Default: 376px right of parent, same Y (left-to-right flow)
+      const baseX = parent ? parent.position.x + 376 : 250;
       const baseY = parent ? parent.position.y : 200;
 
       // Shift down until there's free space
@@ -390,25 +655,15 @@ function WorkflowBuilderPageInner() {
 
       // Create the edge
       setEdges((eds) =>
-        addEdge(
-          {
-            id: `e-${parentId}-${childId}`,
-            source: parentId,
-            target: childId,
-            type: 'smoothstep',
-            animated: true,
-            markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--color-primary)' },
-            style: { stroke: 'var(--color-primary)', strokeWidth: 2 },
-          },
-          eds
-        )
+        addEdge(createStyledEdge({ source: parentId, target: childId }), eds)
       );
 
       return nds.concat(newNode);
     });
-  }, [deleteTask, isFreeSpace, setEdges, setNodes]);
+  }, [deleteTask, isFreeSpace, pushHistory, setEdges, setNodes]);
 
   const addNode = () => {
+    pushHistory(nodesRef.current, edgesRef.current);
     setNodes((nds) => {
       const pos = findSpawnPosition(nds);
       const newNode: Node = {
@@ -420,6 +675,31 @@ function WorkflowBuilderPageInner() {
       return nds.concat(newNode);
     });
   };
+
+  const duplicateNode = useCallback((nodeId: string) => {
+    const original = nodesRef.current.find((n) => n.id === nodeId);
+    if (!original) return;
+    pushHistory(nodesRef.current, edgesRef.current);
+    const copyId = `task-${Date.now()}`;
+    const copyNode: Node = {
+      id: copyId,
+      type: 'task',
+      position: { x: original.position.x + 48, y: original.position.y + 48 },
+      data: { ...original.data, label: `${String(original.data.label)} (copy)`, status: 'PENDING', onDelete: deleteTask, onAddChild: addChildNode },
+    };
+    setNodes((nds) => nds.concat(copyNode));
+    setSelectedNode(copyNode);
+  }, [addChildNode, deleteTask, pushHistory, setNodes]);
+
+  const disconnectNodeEdges = useCallback((nodeId: string) => {
+    pushHistory(nodesRef.current, edgesRef.current);
+    setEdges((eds) => eds.filter((e) => e.source !== nodeId && e.target !== nodeId));
+  }, [pushHistory, setEdges]);
+
+  const deleteEdgeById = useCallback((edgeId: string) => {
+    pushHistory(nodesRef.current, edgesRef.current);
+    setEdges((eds) => eds.filter((e) => e.id !== edgeId));
+  }, [pushHistory, setEdges]);
 
   const loadWorkflow = useCallback(async (wfId: string) => {
     workflowRequest.current?.abort();
@@ -464,7 +744,7 @@ function WorkflowBuilderPageInner() {
         return {
           id: task.id as string,
           type: 'task',
-          position: { x: col * 320 + 60, y: row * 170 + 80 },
+          position: { x: col * 376 + 60, y: row * 170 + 80 },
           data: {
             label: task.name,
             description: task.description,
@@ -494,19 +774,16 @@ function WorkflowBuilderPageInner() {
       taskArray.forEach((task) => {
         const deps = (task.dependencies as string[]) || [];
         deps.forEach((depId) => {
-          newEdges.push({
-            id: `e-${depId}-${task.id}`,
-            source: depId,
-            target: task.id as string,
-            type: 'smoothstep',
-            animated: true,
-            markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--color-primary)' },
-            style: { stroke: 'var(--color-primary)', strokeWidth: 2 },
-          });
+          newEdges.push(createStyledEdge({ source: depId, target: task.id as string }));
         });
       });
 
-      savedDefinition.current = JSON.stringify(workflowPayload(wf.id, wf.name, wf.description, settings, newNodes, newEdges));
+      const serialized = JSON.stringify(workflowPayload(wf.id, wf.name, wf.description, settings, newNodes, newEdges));
+      savedDefinition.current = serialized;
+      setSavedSnapshot(serialized);
+      undoStack.current = [];
+      redoStack.current = [];
+      syncHistoryMeta();
       setNodes(newNodes);
       setEdges(newEdges);
       void loadExecutionPlan(wfId);
@@ -517,7 +794,7 @@ function WorkflowBuilderPageInner() {
       setLoadError(msg);
       console.error('Failed to load workflow:', error);
     }
-  }, [addChildNode, deleteTask, loadExecutionPlan, setEdges, setNodes]);
+  }, [addChildNode, deleteTask, loadExecutionPlan, setEdges, setNodes, syncHistoryMeta]);
 
   useEffect(() => {
     fetchProviders();
@@ -583,7 +860,9 @@ function WorkflowBuilderPageInner() {
         navigate(`/workflows/${encodeURIComponent(data.id)}`, { replace: true });
       } else {
         await api.put(`/workflows/${encodeURIComponent(savedWorkflowId)}`, payload);
-        savedDefinition.current = JSON.stringify(payload);
+        const serialized = JSON.stringify(payload);
+        savedDefinition.current = serialized;
+        setSavedSnapshot(serialized);
         await loadExecutionPlan(savedWorkflowId);
       }
     } catch (error: unknown) {
@@ -679,9 +958,47 @@ function WorkflowBuilderPageInner() {
           <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-warning-text bg-gold-soft border border-gold-border px-2 py-0.5 rounded-sm">
             {savedWorkflowId && id !== 'new' ? savedWorkflowId : 'Draft'}
           </span>
+          {isDirty && (
+            <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-warning-text">
+              <span className="w-1.5 h-1.5 rounded-full bg-gold animate-pulse" aria-hidden="true" />
+              Unsaved
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center rounded-md border border-border bg-background overflow-hidden">
+            <button
+              type="button"
+              onClick={handleUndo}
+              disabled={!historyMeta.canUndo}
+              title="Undo (⌘Z / Ctrl+Z)"
+              aria-label="Undo"
+              className="p-1.5 text-muted-foreground hover:text-foreground hover:bg-secondary disabled:opacity-35 transition-colors"
+            >
+              <Undo2 size={13} />
+            </button>
+            <button
+              type="button"
+              onClick={handleRedo}
+              disabled={!historyMeta.canRedo}
+              title="Redo (⌘⇧Z / Ctrl+Y)"
+              aria-label="Redo"
+              className="p-1.5 border-l border-border text-muted-foreground hover:text-foreground hover:bg-secondary disabled:opacity-35 transition-colors"
+            >
+              <Redo2 size={13} />
+            </button>
+            <button
+              type="button"
+              onClick={handleAutoLayout}
+              disabled={nodes.length === 0}
+              title="Auto-layout left to right"
+              aria-label="Auto-layout"
+              className="p-1.5 border-l border-border text-muted-foreground hover:text-foreground hover:bg-secondary disabled:opacity-35 transition-colors"
+            >
+              <LayoutGrid size={13} />
+            </button>
+          </div>
           {saveError && (
             <div role="alert" className="flex items-center gap-1.5 text-xs text-danger-text bg-danger-bg border border-danger-border rounded-md px-2.5 py-1 max-w-[260px]">
               <AlertCircle size={12} className="shrink-0" />
@@ -799,7 +1116,7 @@ function WorkflowBuilderPageInner() {
             <p className="text-xs text-muted-foreground">
               Creates a reusable, credential-free template version with this workflow and its referenced agents and skills.
             </p>
-            {pkgError && <p role="alert" className="text-xs text-red-600">{pkgError}</p>}
+            {pkgError && <p role="alert" className="text-xs text-danger-text">{pkgError}</p>}
             <label className="block space-y-1 text-xs">
               <span className="font-semibold">Template ID</span>
               <input required value={pkgId} onChange={(e) => setPkgId(e.target.value)} className="w-full rounded border border-border bg-background px-2.5 py-1.5" />
@@ -831,25 +1148,53 @@ function WorkflowBuilderPageInner() {
         <div className="flex-1 relative drafting-canvas">
           <ReactFlow
             nodes={nodes}
-            edges={edges}
+            edges={displayEdges}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
+            onConnectStart={onConnectStart}
+            onConnectEnd={onConnectEnd}
             isValidConnection={(connection) => canConnect(connection.source, connection.target, edges)}
-            onNodeClick={onNodeClick}
-            onPaneClick={() => setSelectedNode(null)}
+            onNodeClick={(e, node) => { setContextMenu(null); void onNodeClick(e, node); }}
+            onEdgeClick={() => { setContextMenu(null); setSelectedNode(null); }}
+            onPaneClick={() => { setContextMenu(null); setSelectedNode(null); }}
+            onNodeContextMenu={(e, node) => {
+              e.preventDefault();
+              setContextMenu({ kind: 'node', id: node.id, x: e.clientX, y: e.clientY });
+            }}
+            onEdgeContextMenu={(e, edge) => {
+              e.preventDefault();
+              setContextMenu({ kind: 'edge', id: edge.id, x: e.clientX, y: e.clientY });
+            }}
+            deleteKeyCode={['Backspace', 'Delete']}
             nodeTypes={nodeTypes as never}
+            defaultEdgeOptions={{
+              type: 'smoothstep',
+              animated: true,
+              selectable: true,
+              deletable: true,
+              interactionWidth: 24,
+              markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--color-primary)' },
+              style: { stroke: 'var(--color-primary)', strokeWidth: 2 },
+            }}
             fitView
-            fitViewOptions={{ padding: { top: '72px', right: '344px', bottom: '56px', left: '56px' } }}
+            fitViewOptions={{ padding: { top: '72px', right: planOpen ? '344px' : '56px', bottom: '56px', left: '56px' } }}
             minZoom={0.2}
             maxZoom={1.5}
-            connectionMode={ConnectionMode.Loose}
+            connectionMode={ConnectionMode.Strict}
+            connectionRadius={28}
             connectionLineStyle={{ stroke: 'var(--primary)', strokeWidth: 2 }}
-            className="[&_.react-flow__controls-button]:bg-card [&_.react-flow__controls-button]:border-border [&_.react-flow__controls-button]:fill-foreground"
           >
             <Background color="transparent" gap={32} variant={BackgroundVariant.Dots} />
             <Controls className="!mb-5 !ml-5" />
-            <Panel position="top-left" className="!mt-4 !ml-4">
+            {showMiniMap && (
+              <MiniMap
+                className="!mb-5 !mr-5 !rounded-md !border !border-border-strong !bg-card/90 !shadow-[var(--shadow-card)]"
+                nodeColor="var(--primary)"
+                maskColor="color-mix(in srgb, var(--background) 68%, transparent)"
+              />
+            )}
+            <Panel position="top-left" className="!mt-4 !ml-4 flex items-center gap-2">
               <button
                 onClick={addNode}
                 className="flex items-center gap-1.5 bg-card/95 backdrop-blur-md border border-border-strong shadow-[var(--shadow-card)] px-3.5 py-2 rounded-md text-xs font-medium text-foreground hover:border-primary/60 hover:shadow-[var(--shadow-card-hover)] transition-all"
@@ -857,83 +1202,181 @@ function WorkflowBuilderPageInner() {
                 <Plus size={14} className="text-primary" />
                 Add Task Node
               </button>
+              <button
+                type="button"
+                onClick={() => setShowMiniMap((v) => !v)}
+                aria-pressed={showMiniMap}
+                className={cn(
+                  'flex items-center gap-1.5 backdrop-blur-md border shadow-[var(--shadow-card)] px-2.5 py-2 rounded-md text-xs font-medium transition-all',
+                  showMiniMap
+                    ? 'bg-accent border-primary/40 text-primary'
+                    : 'bg-card/95 border-border-strong text-muted-foreground hover:text-foreground'
+                )}
+                title="Toggle minimap"
+              >
+                <MapIcon size={13} />
+                Map
+              </button>
             </Panel>
             <Panel position="top-right" className="!mt-4 !mr-4">
-              <div className="w-[306px] max-h-[440px] overflow-y-auto rounded-md border border-border-strong bg-card/95 backdrop-blur-md shadow-[var(--shadow-elevated)]">
-                <div className="flex items-center justify-between border-b border-border bg-secondary/55 px-3.5 py-2.5">
-                  <div className="flex items-center gap-2 font-mono text-[10.5px] uppercase tracking-[0.1em] font-semibold text-foreground">
-                    <GitBranch size={13} className="text-primary" />
-                    Execution Plan
+              {!planOpen ? (
+                <button
+                  type="button"
+                  onClick={() => setPlanOpen(true)}
+                  className="inline-flex items-center gap-2 rounded-md border border-border-strong bg-card/95 backdrop-blur-md px-3 py-2 text-xs font-mono uppercase tracking-[0.08em] font-semibold text-foreground shadow-[var(--shadow-card)] hover:border-primary/50 transition-all"
+                >
+                  <GitBranch size={13} className="text-primary" />
+                  Execution Plan
+                  <ChevronRight size={13} className="text-muted-foreground rotate-180" />
+                </button>
+              ) : (
+                <div className="w-[306px] max-h-[440px] overflow-y-auto rounded-md border border-border-strong bg-card/95 backdrop-blur-md shadow-[var(--shadow-elevated)]">
+                  <div className="flex items-center justify-between border-b border-border bg-secondary/55 px-3.5 py-2.5">
+                    <div className="flex items-center gap-2 font-mono text-[10.5px] uppercase tracking-[0.1em] font-semibold text-foreground">
+                      <GitBranch size={13} className="text-primary" />
+                      Execution Plan
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {executionPlan && (
+                        <span className="font-mono text-[9.5px] text-muted-foreground bg-card border border-border px-1.5 py-0.5 rounded-sm tabular-nums">
+                          {executionPlan.nodes.length} tasks / {executionPlan.edges.length} deps
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setPlanOpen(false)}
+                        aria-label="Collapse Execution Plan"
+                        className="p-0.5 rounded-sm text-muted-foreground hover:text-foreground hover:bg-card transition-colors"
+                      >
+                        <ChevronDown size={13} className="-rotate-90" />
+                      </button>
+                    </div>
                   </div>
-                  {executionPlan && (
-                    <span className="font-mono text-[9.5px] text-muted-foreground bg-card border border-border px-1.5 py-0.5 rounded-sm tabular-nums">
-                      {executionPlan.nodes.length} tasks / {executionPlan.edges.length} deps
-                    </span>
-                  )}
-                </div>
-                <div className="p-3.5">
-                  {planError ? (
-                    <div className="rounded-md border border-danger-border bg-danger-bg p-2.5 text-xs text-danger-text">
-                      {planError}
-                    </div>
-                  ) : !savedWorkflowId || id === 'new' ? (
-                    <div className="text-xs text-muted-foreground">Save the workflow to compile its plan.</div>
-                  ) : !executionPlan ? (
-                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                      <Loader2 size={12} className="animate-spin text-primary" />
-                      Loading plan...
-                    </div>
-                  ) : executionPlan.stages.length === 0 ? (
-                    <div className="text-xs text-muted-foreground">No executable stages. Add at least one task.</div>
-                  ) : (
-                    <div className="space-y-3.5">
-                      {executionPlan.stages.map((stage) => (
-                        <div key={stage.level} className="space-y-1.5">
-                          <div className="flex items-center gap-2 font-mono text-[9.5px] font-semibold uppercase tracking-[0.14em] text-warning-text">
-                            <span className="w-2 h-px bg-gold inline-block" aria-hidden="true" />
-                            Stage {stage.level + 1}
-                          </div>
-                          <div className="space-y-1.5">
-                            {stage.taskIds.map((taskId) => {
-                              const task = executionPlan.nodes.find((n) => n.id === taskId);
-                              const status = (task?.status || 'PENDING').toUpperCase();
-                              const statusClass =
-                                status === 'COMPLETED' ? 'bg-success-bg text-success-text border-success-border'
-                                : status === 'RUNNING' ? 'bg-info-bg text-info-text border-info-border'
-                                : status === 'FAILED' ? 'bg-danger-bg text-danger-text border-danger-border'
-                                : status === 'WAITING_FOR_APPROVAL' ? 'bg-warning-bg text-warning-text border-warning-border'
-                                : 'bg-neutral-bg text-neutral-text border-neutral-border';
-                              const spineClass =
-                                status === 'COMPLETED' ? 'border-l-success-text'
-                                : status === 'RUNNING' ? 'border-l-info-text'
-                                : status === 'FAILED' ? 'border-l-danger-text'
-                                : status === 'WAITING_FOR_APPROVAL' ? 'border-l-warning-text'
-                                : 'border-l-border-strong';
-                              return (
-                                <div key={taskId} className={cn('flex items-center justify-between gap-2 rounded-sm border border-l-[3px] border-border bg-background/80 px-2.5 py-2 shadow-2xs', spineClass)}>
-                                  <div className="min-w-0">
-                                    <div className="truncate text-xs font-medium text-foreground">{task?.name || taskId}</div>
-                                    <div className="truncate font-mono text-[9.5px] text-muted-foreground">
-                                      {taskId}
-                                      {task?.maxRetries ? ` · retries ${task.attempt}/${task.maxRetries}` : ''}
-                                      {task?.requiresApproval ? ' · approval' : ''}
+                  <div className="p-3.5">
+                    {planError ? (
+                      <div className="rounded-md border border-danger-border bg-danger-bg p-2.5 text-xs text-danger-text">
+                        {planError}
+                      </div>
+                    ) : !savedWorkflowId || id === 'new' ? (
+                      <div className="text-xs text-muted-foreground">Save the workflow to compile its plan.</div>
+                    ) : !executionPlan ? (
+                      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <Loader2 size={12} className="animate-spin text-primary" />
+                        Loading plan...
+                      </div>
+                    ) : executionPlan.stages.length === 0 ? (
+                      <div className="text-xs text-muted-foreground">No executable stages. Add at least one task.</div>
+                    ) : (
+                      <div className="space-y-3.5">
+                        {executionPlan.stages.map((stage) => (
+                          <div key={stage.level} className="space-y-1.5">
+                            <div className="flex items-center gap-2 font-mono text-[9.5px] font-semibold uppercase tracking-[0.14em] text-warning-text">
+                              <span className="w-2 h-px bg-gold inline-block" aria-hidden="true" />
+                              Stage {stage.level + 1}
+                            </div>
+                            <div className="space-y-1.5">
+                              {stage.taskIds.map((taskId) => {
+                                const task = executionPlan.nodes.find((n) => n.id === taskId);
+                                const status = (task?.status || 'PENDING').toUpperCase();
+                                const shortStatus = status === 'WAITING_FOR_APPROVAL' ? 'AWAITING' : status;
+                                const statusClass =
+                                  status === 'COMPLETED' ? 'bg-success-bg text-success-text border-success-border'
+                                  : status === 'RUNNING' ? 'bg-info-bg text-info-text border-info-border'
+                                  : status === 'FAILED' ? 'bg-danger-bg text-danger-text border-danger-border'
+                                  : status === 'WAITING_FOR_APPROVAL' ? 'bg-warning-bg text-warning-text border-warning-border'
+                                  : 'bg-neutral-bg text-neutral-text border-neutral-border';
+                                const spineClass =
+                                  status === 'COMPLETED' ? 'border-l-success-text'
+                                  : status === 'RUNNING' ? 'border-l-info-text'
+                                  : status === 'FAILED' ? 'border-l-danger-text'
+                                  : status === 'WAITING_FOR_APPROVAL' ? 'border-l-warning-text'
+                                  : 'border-l-border-strong';
+                                return (
+                                  <div key={taskId} className={cn('flex items-center justify-between gap-2 rounded-sm border border-l-[3px] border-border bg-background/80 px-2.5 py-2 shadow-2xs', spineClass)}>
+                                    <div className="min-w-0">
+                                      <div className="truncate text-xs font-medium text-foreground">{task?.name || taskId}</div>
+                                      <div className="truncate font-mono text-[9.5px] text-muted-foreground">
+                                        {taskId}
+                                        {task?.maxRetries ? ` · retries ${task.attempt}/${task.maxRetries}` : ''}
+                                        {task?.requiresApproval ? ' · approval' : ''}
+                                      </div>
                                     </div>
+                                    <span title={status} className={cn('shrink-0 rounded-sm border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide', statusClass)}>
+                                      {shortStatus}
+                                    </span>
                                   </div>
-                                  <span className={cn('shrink-0 rounded-sm border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide', statusClass)}>
-                                    {status}
-                                  </span>
-                                </div>
-                              );
-                            })}
+                                );
+                              })}
+                            </div>
                           </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )}
             </Panel>
           </ReactFlow>
+
+          {nodes.length === 0 && !loadError && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
+              <div className="pointer-events-auto editorial-card-static p-6 max-w-sm text-center space-y-3 bg-card/95 backdrop-blur-sm">
+                <div className="w-10 h-10 mx-auto rounded-md border border-border-strong bg-accent text-primary flex items-center justify-center">
+                  <GitBranch size={18} />
+                </div>
+                <h2 className="font-display text-xl font-medium text-foreground">Start your workflow</h2>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  Add a task node to begin composing a DAG, or instantiate a reusable template.
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={addNode}
+                    className="btn-primary inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all"
+                  >
+                    <Plus size={13} /> Add first task
+                  </button>
+                  <Link
+                    to="/templates"
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-border-strong bg-background text-xs font-medium text-foreground hover:bg-secondary transition-colors"
+                  >
+                    <Package size={13} /> Templates
+                  </Link>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {contextMenu && (
+            <div
+              role="menu"
+              style={{ left: Math.min(contextMenu.x, window.innerWidth - 200), top: Math.min(contextMenu.y, window.innerHeight - 180) }}
+              className="fixed z-[120] w-48 rounded-md border border-border-strong bg-popover shadow-[var(--shadow-elevated)] py-1 text-xs"
+              onMouseLeave={() => setContextMenu(null)}
+            >
+              {contextMenu.kind === 'node' ? (
+                <>
+                  <button type="button" role="menuitem" onClick={() => { addChildNode(contextMenu.id); setContextMenu(null); }} className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-secondary transition-colors">
+                    <Plus size={13} className="text-primary" /> Add child task
+                  </button>
+                  <button type="button" role="menuitem" onClick={() => { duplicateNode(contextMenu.id); setContextMenu(null); }} className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-secondary transition-colors">
+                    <Copy size={13} className="text-muted-foreground" /> Duplicate task
+                  </button>
+                  <button type="button" role="menuitem" onClick={() => { disconnectNodeEdges(contextMenu.id); setContextMenu(null); }} className="w-full px-3 py-2 text-left flex items-center gap-2 hover:bg-secondary transition-colors">
+                    <Unlink size={13} className="text-muted-foreground" /> Disconnect edges
+                  </button>
+                  <div className="my-1 border-t border-border" />
+                  <button type="button" role="menuitem" onClick={() => { deleteTask(contextMenu.id); setContextMenu(null); }} className="w-full px-3 py-2 text-left flex items-center gap-2 text-danger-text hover:bg-danger-bg transition-colors">
+                    <Trash2 size={13} /> Delete task
+                  </button>
+                </>
+              ) : (
+                <button type="button" role="menuitem" onClick={() => { deleteEdgeById(contextMenu.id); setContextMenu(null); }} className="w-full px-3 py-2 text-left flex items-center gap-2 text-danger-text hover:bg-danger-bg transition-colors">
+                  <Trash2 size={13} /> Delete edge
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Execution Log Panel */}

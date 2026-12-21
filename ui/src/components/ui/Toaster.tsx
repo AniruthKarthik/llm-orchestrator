@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useToastStore, type ToastType } from '@/store/useToastStore';
-import { CheckCircle2, XCircle, Info, AlertTriangle, X } from 'lucide-react';
+import { CheckCircle2, XCircle, Info, AlertTriangle, X, ArrowRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 const icons: Record<ToastType, React.ReactNode> = {
@@ -37,9 +38,20 @@ function ToastItem({ toast }: { toast: ReturnType<typeof useToastStore.getState>
       )}
     >
       <span className="shrink-0 mt-0.5">{icons[toast.type]}</span>
-      <span className="text-[13px] font-medium flex-1 leading-snug break-words">
-        {toast.message}
-      </span>
+      <div className="flex-1 min-w-0 space-y-1">
+        <span className="block text-[13px] font-medium leading-snug break-words">
+          {toast.message}
+        </span>
+        {toast.action && (
+          <Link
+            to={toast.action.to}
+            onClick={() => remove(toast.id)}
+            className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider font-semibold underline hover:opacity-80"
+          >
+            {toast.action.label} <ArrowRight size={10} />
+          </Link>
+        )}
+      </div>
       <button
         type="button"
         onClick={() => remove(toast.id)}

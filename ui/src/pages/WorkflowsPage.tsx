@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useState, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { formatDistanceToNow } from 'date-fns';
 import {
   Plus,
   Play,
@@ -24,6 +25,8 @@ import { Pagination } from '@/components/Pagination';
 import { useWsContext } from '@/context/WsContext';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { PageHeader, StatusBadge, ErrorAlert, EmptyState } from '@/components/ui/primitives';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import { CardListSkeleton } from '@/components/ui/Skeleton';
 import { cn } from '@/lib/utils';
 import api from '@/api/client';
 import type { Task, Workflow } from '@/types';
@@ -163,6 +166,7 @@ export default function WorkflowsPage() {
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
   const [actionInProgress, setActionInProgress] = useState<string | null>(null);
   const [expandedResults, setExpandedResults] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
 
   const workflows = usePagedResource<Workflow>('/workflows', search);
   const { refresh } = workflows;
@@ -181,14 +185,19 @@ export default function WorkflowsPage() {
     setActionInProgress(null);
   }, [executeWorkflow, refresh]);
 
-  const handleDelete = useCallback(async (id: string, name: string, e: React.MouseEvent) => {
+  const requestDelete = useCallback((id: string, name: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!confirm(`Delete workflow "${name}"? This cannot be undone.`)) return;
+    setPendingDelete({ id, name });
+  }, []);
+
+  const confirmDelete = useCallback(async () => {
+    if (!pendingDelete) return;
+    const { id } = pendingDelete;
     if (expandedResults === id) setExpandedResults(null);
     setActionInProgress(id + '-delete');
     if (await deleteWorkflow(id)) refresh();
     setActionInProgress(null);
-  }, [deleteWorkflow, expandedResults, refresh]);
+  }, [deleteWorkflow, expandedResults, pendingDelete, refresh]);
 
   const toggleResults = useCallback((id: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -296,10 +305,7 @@ export default function WorkflowsPage() {
 
       {/* Catalog Body */}
       {workflows.isLoading && workflows.data.length === 0 ? (
-        <div className="flex justify-center items-center py-20 text-muted-foreground">
-          <Loader2 size={18} className="animate-spin mr-2.5 text-primary" />
-          <span className="font-mono text-xs uppercase tracking-widest">Loading workflows…</span>
-        </div>
+        <CardListSkeleton rows={4} />
       ) : visibleWorkflows.length === 0 ? (
         <div className="border border-dashed border-border rounded-md bg-card/50">
           <EmptyState
@@ -373,7 +379,7 @@ export default function WorkflowsPage() {
                     </button>
                     <button
                       type="button"
-                      onClick={(e) => void handleDelete(workflow.id, workflow.name, e)}
+                      onClick={(e) => requestDelete(workflow.id, workflow.name, e)}
                       disabled={actionInProgress === workflow.id + '-delete' || workflow.status === 'RUNNING'}
                       className="p-1.5 rounded-sm border border-border bg-card hover:bg-danger-bg hover:text-danger-text hover:border-danger-border disabled:opacity-40 transition-colors"
                       aria-label={`Delete ${workflow.name}`}
@@ -423,8 +429,11 @@ export default function WorkflowsPage() {
                       <span className="font-mono text-[10px] tabular-nums inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm bg-secondary/70 border border-border">
                         <GitBranch size={10} className="text-primary" /> {taskCount} {taskCount === 1 ? 'node' : 'nodes'}
                       </span>
-                      <span className="font-mono text-[10px] tabular-nums inline-flex items-center gap-1">
-                        <Clock size={11} /> {new Date(workflow.createdAt).toLocaleString()}
+                      <span
+                        title={new Date(workflow.createdAt).toLocaleString()}
+                        className="font-mono text-[10px] tabular-nums inline-flex items-center gap-1"
+                      >
+                        <Clock size={11} /> {formatDistanceToNow(new Date(workflow.createdAt), { addSuffix: true })}
                       </span>
                     </div>
                   </div>
@@ -467,7 +476,7 @@ export default function WorkflowsPage() {
                     </button>
                     <button
                       type="button"
-                      onClick={(e) => void handleDelete(workflow.id, workflow.name, e)}
+                      onClick={(e) => requestDelete(workflow.id, workflow.name, e)}
                       disabled={actionInProgress === workflow.id + '-delete' || workflow.status === 'RUNNING'}
                       className="p-1.5 text-muted-foreground hover:text-danger-text hover:bg-danger-bg rounded-md transition-colors disabled:opacity-40"
                       title="Delete Workflow"
@@ -489,6 +498,16 @@ export default function WorkflowsPage() {
       <div className="editorial-card-static overflow-hidden">
         <Pagination {...workflows} />
       </div>
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        onOpenChange={(open) => { if (!open) setPendingDelete(null); }}
+        title="Delete workflow?"
+        description={pendingDelete ? `This will permanently delete "${pendingDelete.name}" and cannot be undone.` : ''}
+        confirmLabel="Delete workflow"
+        tone="danger"
+        onConfirm={() => void confirmDelete()}
+      />
     </div>
   );
 }

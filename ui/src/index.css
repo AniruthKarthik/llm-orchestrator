@@ -65,64 +65,65 @@
 
   .dark {
     color-scheme: dark;
-    /* Warm carbon obsidian & sage-jade palette (Dark Second) */
-    --background: #10100d;
-    --foreground: #f2efe8;
-    --card: #171713;
-    --card-foreground: #f2efe8;
-    --popover: #1e1d18;
-    --popover-foreground: #f2efe8;
-    --sidebar: #13130f;
-    --primary: #52c4a8;
-    --primary-hover: #6ad3b9;
-    --primary-foreground: #0b1411;
-    --primary-soft: rgba(82, 196, 168, 0.15);
-    --gold: #dca650;
-    --gold-soft: rgba(220, 166, 80, 0.14);
-    --gold-border: rgba(220, 166, 80, 0.36);
-    --secondary: #22211b;
-    --secondary-foreground: #e6e2d9;
-    --muted: #1e1d18;
-    --muted-foreground: #a8a092;
-    --accent: #172b25;
-    --accent-foreground: #8adbc6;
-    --destructive: #e05a47;
-    --destructive-foreground: #11110e;
-    --border: #2e2c25;
-    --border-strong: #464237;
-    --input: #3b382f;
-    --ring: #52c4a8;
+    /* High-contrast Midnight Slate & Teal-Jade + Amber palette (Dark Second) */
+    --background: #0b1120;
+    --foreground: #f8fafc;
+    --card: #151f33;
+    --card-foreground: #f8fafc;
+    --popover: #1b2740;
+    --popover-foreground: #f8fafc;
+    --sidebar: #0f172a;
+    --primary: #2dd4bf;
+    --primary-hover: #5eead4;
+    --primary-foreground: #04211d;
+    --primary-soft: rgba(45, 212, 191, 0.16);
+    --gold: #fbbf24;
+    --gold-soft: rgba(251, 191, 36, 0.14);
+    --gold-border: rgba(251, 191, 36, 0.42);
+    --secondary: #1e2b45;
+    --secondary-foreground: #e2e8f0;
+    --muted: #182338;
+    --muted-foreground: #a8b8cf;
+    --accent: #132f3a;
+    --accent-foreground: #7ef2e3;
+    --destructive: #f87171;
+    --destructive-foreground: #1b0a0a;
+    --border: #2b3b59;
+    --border-strong: #3e5379;
+    --input: #364a6e;
+    --ring: #2dd4bf;
 
-    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.36), 0 8px 22px -12px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.045);
-    --shadow-card-hover: 0 4px 12px rgba(0, 0, 0, 0.48), 0 14px 30px -12px rgba(82, 196, 168, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-    --shadow-elevated: 0 18px 42px -14px rgba(0, 0, 0, 0.72), 0 2px 10px rgba(0, 0, 0, 0.4);
-    --shadow-primary: 0 1px 2px rgba(0, 0, 0, 0.45), 0 4px 14px -4px rgba(82, 196, 168, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.25);
-    --shadow-masthead: 0 1px 0 var(--border), 0 10px 28px -18px rgba(0, 0, 0, 0.85);
+    --shadow-card: 0 1px 2px rgba(2, 6, 23, 0.5), 0 10px 26px -12px rgba(2, 6, 23, 0.75), inset 0 1px 0 rgba(226, 232, 240, 0.08);
+    --shadow-card-hover: 0 4px 12px rgba(2, 6, 23, 0.6), 0 14px 32px -12px rgba(45, 212, 191, 0.2), inset 0 1px 0 rgba(226, 232, 240, 0.12);
+    --shadow-elevated: 0 20px 48px -12px rgba(2, 6, 23, 0.85), 0 2px 12px rgba(2, 6, 23, 0.5);
+    --shadow-primary: 0 1px 2px rgba(2, 6, 23, 0.55), 0 4px 16px -4px rgba(45, 212, 191, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+    --shadow-masthead: 0 1px 0 var(--border), 0 12px 28px -16px rgba(2, 6, 23, 0.9);
 
     --canvas-bg-image:
-      radial-gradient(ellipse 85% 50% at 10% -5%, rgba(82, 196, 168, 0.075), transparent 60%),
-      radial-gradient(ellipse 65% 42% at 92% 4%, rgba(220, 166, 80, 0.055), transparent 58%);
+      radial-gradient(ellipse 85% 50% at 12% -6%, rgba(45, 212, 191, 0.1), transparent 60%),
+      radial-gradient(ellipse 70% 45% at 92% 4%, rgba(56, 189, 248, 0.08), transparent 58%),
+      radial-gradient(ellipse 50% 40% at 50% 100%, rgba(251, 191, 36, 0.04), transparent 60%);
 
-    --success-bg: rgba(82, 196, 168, 0.12);
-    --success-border: rgba(82, 196, 168, 0.34);
-    --success-text: #77d8c0;
-    --warning-bg: rgba(229, 174, 76, 0.13);
-    --warning-border: rgba(229, 174, 76, 0.36);
-    --warning-text: #efc778;
-    --danger-bg: rgba(224, 90, 71, 0.14);
-    --danger-border: rgba(224, 90, 71, 0.38);
-    --danger-text: #f2988b;
-    --info-bg: rgba(114, 179, 209, 0.13);
-    --info-border: rgba(114, 179, 209, 0.34);
-    --info-text: #94cae2;
-    --neutral-bg: rgba(210, 202, 186, 0.09);
-    --neutral-border: rgba(210, 202, 186, 0.22);
-    --neutral-text: #c6beb3;
+    --success-bg: rgba(45, 212, 191, 0.14);
+    --success-border: rgba(45, 212, 191, 0.44);
+    --success-text: #5eead4;
+    --warning-bg: rgba(251, 191, 36, 0.14);
+    --warning-border: rgba(251, 191, 36, 0.46);
+    --warning-text: #fcd34d;
+    --danger-bg: rgba(248, 113, 113, 0.16);
+    --danger-border: rgba(248, 113, 113, 0.48);
+    --danger-text: #fca5a5;
+    --info-bg: rgba(56, 189, 248, 0.15);
+    --info-border: rgba(56, 189, 248, 0.46);
+    --info-text: #7dd3fc;
+    --neutral-bg: rgba(148, 163, 184, 0.14);
+    --neutral-border: rgba(148, 163, 184, 0.34);
+    --neutral-text: #cbd5e1;
 
-    --console-bg: #12120e;
-    --console-border: #2e2c25;
-    --console-fg: #e6e2d9;
-    --console-muted: #9a9386;
+    --console-bg: #070c17;
+    --console-border: #263552;
+    --console-fg: #e2e8f0;
+    --console-muted: #94a3b8;
   }
 
   * {
@@ -265,6 +266,19 @@
   background-image: linear-gradient(180deg, color-mix(in srgb, white 12%, var(--primary-hover)) 0%, var(--primary-hover) 100%);
 }
 
+.session-cover {
+  background:
+    radial-gradient(ellipse 80% 70% at 15% 18%, rgba(28, 122, 102, 0.55), transparent 62%),
+    radial-gradient(ellipse 55% 50% at 88% 92%, rgba(196, 138, 49, 0.22), transparent 62%),
+    linear-gradient(155deg, #0f463b 0%, #0a3029 52%, #07221d 100%);
+}
+.dark .session-cover {
+  background:
+    radial-gradient(ellipse 85% 65% at 16% 18%, rgba(45, 212, 191, 0.22), transparent 62%),
+    radial-gradient(ellipse 60% 50% at 88% 90%, rgba(251, 191, 36, 0.14), transparent 62%),
+    linear-gradient(155deg, #0f172a 0%, #0b1120 55%, #070c17 100%);
+}
+
 .paper-grain {
   background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 180 180' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
   background-size: 180px 180px;
@@ -278,6 +292,17 @@
     linear-gradient(to bottom, color-mix(in srgb, var(--border-strong) 48%, transparent) 1px, transparent 1px),
     linear-gradient(to right, color-mix(in srgb, var(--border) 48%, transparent) 1px, transparent 1px),
     linear-gradient(to bottom, color-mix(in srgb, var(--border) 48%, transparent) 1px, transparent 1px);
+  background-size: 100% 100%, 160px 160px, 160px 160px, 32px 32px, 32px 32px;
+}
+
+.dark .drafting-canvas {
+  background-color: var(--background);
+  background-image:
+    radial-gradient(ellipse 80% 60% at 50% 45%, rgba(45, 212, 191, 0.05), transparent 65%),
+    linear-gradient(to right, rgba(148, 163, 184, 0.14) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.14) 1px, transparent 1px),
+    linear-gradient(to right, rgba(148, 163, 184, 0.065) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.065) 1px, transparent 1px);
   background-size: 100% 100%, 160px 160px, 160px 160px, 32px 32px, 32px 32px;
 }
 
@@ -300,6 +325,32 @@
   .animate-rise {
     animation: none;
   }
+}
+
+/* Crisp edge selection, hover, and full-node drop target feedback */
+.react-flow__edge-path,
+.react-flow__edge-interaction {
+  cursor: pointer;
+}
+.react-flow__edge:hover .react-flow__edge-path {
+  stroke: var(--primary-hover) !important;
+  stroke-width: 2.75px !important;
+}
+.react-flow__edge.selected .react-flow__edge-path {
+  stroke: var(--gold) !important;
+  stroke-width: 3px !important;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--gold) 55%, transparent));
+}
+.react-flow__node.drop-target-active > div {
+  border-color: var(--primary) !important;
+  box-shadow: 0 0 0 3px var(--primary-soft), var(--shadow-elevated) !important;
+}
+.react-flow__handle {
+  transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+.react-flow__handle:hover {
+  background-color: var(--primary) !important;
+  box-shadow: 0 0 0 3px var(--primary-soft);
 }
 
 /* Crisp React Flow control theming */

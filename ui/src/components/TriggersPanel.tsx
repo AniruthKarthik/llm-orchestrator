@@ -196,7 +196,7 @@ export function TriggersPanel({ canManage }: { canManage: boolean }) {
                         <button type="button" disabled={busy} onClick={() => void renew(t)} className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-xs hover:bg-secondary">
                           <RefreshCw size={12} /> Renew
                         </button>
-                        <button type="button" disabled={busy} onClick={() => void remove(t.id)} aria-label={`Delete trigger ${t.id}`} className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-xs text-destructive hover:bg-red-500/10">
+                        <button type="button" disabled={busy} onClick={() => void remove(t.id)} aria-label={`Delete trigger ${t.id}`} className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-xs text-danger-text hover:bg-danger-bg hover:border-danger-border">
                           <Trash2 size={12} />
                         </button>
                       </>
@@ -211,15 +211,15 @@ export function TriggersPanel({ canManage }: { canManage: boolean }) {
                   {t.subscriptionExpiresAt && <span>Sub expires: {new Date(t.subscriptionExpiresAt).toLocaleString()}</span>}
                 </div>
                 {testResult && (
-                  <div role="status" className={`rounded border p-2.5 text-xs space-y-1.5 ${testResult.ok ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-amber-500/30 bg-amber-500/5'}`}>
+                  <div role="status" className={`rounded border p-2.5 text-xs space-y-1.5 ${testResult.ok ? 'border-success-border bg-success-bg' : 'border-warning-border bg-warning-bg'}`}>
                     <div className="font-semibold flex items-center gap-1.5">
-                      {testResult.ok ? <CheckCircle2 size={13} className="text-emerald-600" /> : <XCircle size={13} className="text-amber-600" />}
+                      {testResult.ok ? <CheckCircle2 size={13} className="text-success-text" /> : <XCircle size={13} className="text-warning-text" />}
                       {testResult.ok ? 'Trigger dry-run passed' : 'Trigger dry-run found issues'}
                     </div>
                     <ul className="space-y-1">
                       {testResult.checks.map((chk) => (
                         <li key={chk.name} className="flex items-start gap-1.5">
-                          {chk.ok ? <CheckCircle2 size={12} className="text-emerald-600 mt-0.5 shrink-0" /> : <XCircle size={12} className="text-red-600 mt-0.5 shrink-0" />}
+                          {chk.ok ? <CheckCircle2 size={12} className="text-success-text mt-0.5 shrink-0" /> : <XCircle size={12} className="text-danger-text mt-0.5 shrink-0" />}
                           <span><span className="font-medium capitalize">{chk.name.replace(/_/g, ' ')}:</span> {chk.detail}</span>
                         </li>
                       ))}

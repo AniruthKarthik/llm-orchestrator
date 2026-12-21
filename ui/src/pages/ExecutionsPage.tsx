@@ -13,6 +13,12 @@ import {
   Terminal,
   AlertTriangle,
   Loader2,
+  Copy,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Pause,
+  Play,
 } from 'lucide-react';
 import api from '@/api/client';
 import { cn } from '@/lib/utils';
@@ -72,6 +78,11 @@ export default function ExecutionsPage() {
   const [eventCat, setEventCat] = useState<(typeof EVENT_CATS)[number]>('ALL');
   const [historyEvents, setHistoryEvents] = useState<WsEvent[]>([]);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [expandedPayloads, setExpandedPayloads] = useState<Record<string, boolean>>({});
+  const [allExpanded, setAllExpanded] = useState(true);
+  const [copiedEventId, setCopiedEventId] = useState<string | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [frozenEvents, setFrozenEvents] = useState<WsEvent[] | null>(null);
   const cursor = useRef<number | 'latest'>('latest');
 
   useEffect(() => {
@@ -198,10 +209,31 @@ export default function ExecutionsPage() {
 
   const visibleApprovals = runId ? approvals.filter((approval) => approval.runId === runId) : approvals;
   const visibleEffects = runId ? uncertainEffects.filter((effect) => effect.runId === runId) : uncertainEffects;
-  const { totalEvents, visibleEvents: rawEvents } = getExecutionEvents(historyEvents, events, filter);
+  const { totalEvents, visibleEvents: liveRawEvents } = getExecutionEvents(historyEvents, events, filter);
+  const rawEvents = paused && frozenEvents ? frozenEvents : liveRawEvents;
   const visibleEvents = eventCat === 'ALL'
     ? rawEvents
     : rawEvents.filter((e) => e.type.toUpperCase().includes(eventCat) || (eventCat === 'APPROVAL' && e.type.toUpperCase().includes('WAITING')));
+
+  const togglePause = () => {
+    if (paused) {
+      setPaused(false);
+      setFrozenEvents(null);
+    } else {
+      setFrozenEvents(liveRawEvents);
+      setPaused(true);
+    }
+  };
+
+  const copyPayload = async (id: string, payload: Record<string, unknown>) => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+      setCopiedEventId(id);
+      setTimeout(() => setCopiedEventId((cur) => (cur === id ? null : cur)), 1500);
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
 
   const getPayload = (payload: unknown): Record<string, unknown> => {
     if (!payload || typeof payload !== 'object') return {};
@@ -449,31 +481,59 @@ export default function ExecutionsPage() {
             </div>
           </div>
 
-          <div className="px-4 py-2 border-b border-border bg-card flex flex-wrap gap-1.5 shrink-0">
-            {EVENT_CATS.map((cat) => {
-              const dot =
-                cat === 'FAILED' ? 'bg-danger-text'
-                : cat === 'COMPLETED' ? 'bg-success-text'
-                : cat === 'STARTED' ? 'bg-info-text'
-                : cat === 'APPROVAL' ? 'bg-warning-text'
-                : 'bg-primary';
-              return (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => setEventCat(cat)}
-                  className={cn(
-                    'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-sm font-mono text-[9.5px] uppercase tracking-[0.08em] border transition-all',
-                    eventCat === cat
-                      ? 'bg-accent text-accent-foreground border-primary/40 font-semibold shadow-2xs'
-                      : 'bg-transparent text-muted-foreground border-border hover:text-foreground hover:bg-secondary'
-                  )}
-                >
-                  <span className={cn('w-1.5 h-1.5 rounded-full', dot)} aria-hidden="true" />
-                  {cat}
-                </button>
-              );
-            })}
+          <div className="px-4 py-2 border-b border-border bg-card flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="flex flex-wrap gap-1.5">
+              {EVENT_CATS.map((cat) => {
+                const dot =
+                  cat === 'FAILED' ? 'bg-danger-text'
+                  : cat === 'COMPLETED' ? 'bg-success-text'
+                  : cat === 'STARTED' ? 'bg-info-text'
+                  : cat === 'APPROVAL' ? 'bg-warning-text'
+                  : 'bg-primary';
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setEventCat(cat)}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-sm font-mono text-[9.5px] uppercase tracking-[0.08em] border transition-all',
+                      eventCat === cat
+                        ? 'bg-accent text-accent-foreground border-primary/40 font-semibold shadow-2xs'
+                        : 'bg-transparent text-muted-foreground border-border hover:text-foreground hover:bg-secondary'
+                    )}
+                  >
+                    <span className={cn('w-1.5 h-1.5 rounded-full', dot)} aria-hidden="true" />
+                    {cat}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !allExpanded;
+                  setAllExpanded(next);
+                  setExpandedPayloads({});
+                }}
+                className="font-mono text-[9.5px] uppercase tracking-wider px-2 py-0.5 rounded-sm border border-border bg-background text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
+              >
+                {allExpanded ? 'Collapse JSON' : 'Expand JSON'}
+              </button>
+              <button
+                type="button"
+                onClick={togglePause}
+                className={cn(
+                  'inline-flex items-center gap-1 font-mono text-[9.5px] uppercase tracking-wider px-2 py-0.5 rounded-sm border transition-colors',
+                  paused
+                    ? 'bg-warning-bg text-warning-text border-warning-border font-semibold'
+                    : 'bg-background text-muted-foreground border-border hover:text-foreground hover:bg-secondary'
+                )}
+              >
+                {paused ? <Play size={10} /> : <Pause size={10} />}
+                {paused ? 'Resume' : 'Pause'}
+              </button>
+            </div>
           </div>
 
           <div className="flex-1 overflow-y-auto font-mono text-xs bg-console-bg text-console-fg">
@@ -487,7 +547,10 @@ export default function ExecutionsPage() {
             ) : (
               <div className="divide-y divide-console-border">
                 {visibleEvents.map((event, i) => {
+                  const evKey = event.id || String(i);
                   const payload = getPayload(event.payload);
+                  const hasPayload = Object.keys(payload).length > 0;
+                  const isOpen = expandedPayloads[evKey] ?? allExpanded;
                   const eventTint =
                     event.type.includes('FAILED') ? 'bg-danger-bg/25'
                     : event.type.includes('COMPLETED') ? 'bg-success-bg/20'
@@ -495,7 +558,7 @@ export default function ExecutionsPage() {
                     : '';
                   return (
                     <div
-                      key={event.id || i}
+                      key={evKey}
                       className={cn('px-4 py-3 hover:bg-secondary/50 transition-colors border-l-[3px]', getEventBorder(event.type), eventTint)}
                     >
                       <div className="flex items-start gap-3">
@@ -521,8 +584,30 @@ export default function ExecutionsPage() {
                                 {event.taskId}
                               </span>
                             )}
+                            {hasPayload && (
+                              <div className="ml-auto flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedPayloads((cur) => ({ ...cur, [evKey]: !isOpen }))}
+                                  className="inline-flex items-center gap-0.5 text-[9.5px] font-mono text-console-muted hover:text-foreground px-1.5 py-0.5 rounded-sm border border-transparent hover:border-console-border"
+                                  aria-label={isOpen ? 'Collapse event payload' : 'Expand event payload'}
+                                >
+                                  {isOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                                  JSON
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void copyPayload(evKey, payload)}
+                                  className="inline-flex items-center gap-1 text-[9.5px] font-mono text-console-muted hover:text-foreground px-1.5 py-0.5 rounded-sm border border-transparent hover:border-console-border"
+                                  aria-label="Copy event JSON"
+                                >
+                                  {copiedEventId === evKey ? <Check size={10} className="text-success-text" /> : <Copy size={10} />}
+                                  {copiedEventId === evKey ? 'Copied' : 'Copy'}
+                                </button>
+                              </div>
+                            )}
                           </div>
-                          {Object.keys(payload).length > 0 && (
+                          {hasPayload && isOpen && (
                             <pre className="mt-1.5 rounded-sm border border-console-border/80 bg-card/60 px-2.5 py-2 text-console-muted break-all whitespace-pre-wrap font-mono text-[10.5px] leading-relaxed">
                               {JSON.stringify(payload, null, 2)}
                             </pre>

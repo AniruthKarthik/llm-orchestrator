@@ -1,7 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { Shield, Cpu, Search, Users, Loader2, Plus, X, CheckCircle2, AlertCircle, Pencil } from 'lucide-react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { PageHeader, ErrorAlert, EmptyState } from '@/components/ui/primitives';
+import { Skeleton } from '@/components/ui/Skeleton';
 import api from '@/api/client';
 import type { Agent } from '@/types';
 
@@ -20,6 +22,7 @@ function agentTools(agent: Agent): string[] {
 }
 
 export default function AgentsPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const { agents, fetchAgents, providers, fetchProviders } = useWorkflowStore();
   const [search, setSearch] = useState('');
   const [sessionRole, setSessionRole] = useState('');
@@ -54,6 +57,17 @@ export default function AgentsPage() {
   }, [fetchAgents, fetchProviders]);
 
   const canManage = sessionRole === 'owner' || sessionRole === 'builder';
+
+  useEffect(() => {
+    if (canManage && searchParams.get('new') === '1') {
+      queueMicrotask(() => {
+        setShowForm(true);
+        const next = new URLSearchParams(searchParams);
+        next.delete('new');
+        setSearchParams(next, { replace: true });
+      });
+    }
+  }, [canManage, searchParams, setSearchParams]);
 
   const resetForm = () => {
     setAgentId('');
@@ -145,8 +159,18 @@ export default function AgentsPage() {
 
   if (agents.isLoading) {
     return (
-      <div className="p-6 max-w-[1440px] mx-auto flex justify-center items-center h-[50vh]">
-        <Loader2 className="animate-spin h-6 w-6 text-primary" />
+      <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto space-y-6" role="status" aria-label="Loading agents">
+        <Skeleton className="h-12 w-64" />
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+          {Array.from({ length: 6 }).map((_, i) => (
+            <div key={i} className="editorial-card-static p-5 space-y-3">
+              <Skeleton className="h-5 w-40" />
+              <Skeleton className="h-3 w-full" />
+              <Skeleton className="h-3 w-2/3" />
+              <Skeleton className="h-6 w-24" />
+            </div>
+          ))}
+        </div>
       </div>
     );
   }
