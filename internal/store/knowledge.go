@@ -470,10 +470,12 @@ func (m *MemoryStore) SearchKnowledge(ctx context.Context, q KnowledgeQuery) ([]
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	checker := connectorChecker{get: m.GetConnectorGrant}
 	m.mutex.RLock()
-	var docs []KnowledgeDocument
-	chunksByDoc := make(map[string][]KnowledgeChunk)
+	var candidates []struct {
+		doc   KnowledgeDocument
+		chunk KnowledgeChunk
+	}
+	now := time.Now().UTC()
 	for _, doc := range m.knowledgeDocs {
 		if len(q.SourceTypes) > 0 && !slices.Contains(q.SourceTypes, doc.SourceType) {
 			continue
@@ -481,26 +483,25 @@ func (m *MemoryStore) SearchKnowledge(ctx context.Context, q KnowledgeQuery) ([]
 		if !KnowledgeAuthorized(doc, q.MemberID, q.Role, q.IncludeStale) {
 			continue
 		}
-		docs = append(docs, cloneKnowledgeDoc(doc))
-		chunksByDoc[doc.ID] = append([]KnowledgeChunk(nil), m.knowledgeChunks[doc.ID]...)
-	}
-	m.mutex.RUnlock()
-
-	var candidates []struct {
-		doc   KnowledgeDocument
-		chunk KnowledgeChunk
-	}
-	for _, doc := range docs {
-		if !checker.connectorActive(ctx, doc.ConnectorID) {
-			continue
+		if doc.ConnectorID != "" {
+			g, ok := m.connectors[doc.ConnectorID]
+			if !ok {
+				continue
+			}
+			st := ComputeConnectorStatus(g, now)
+			if st == ConnectorRevoked || st == ConnectorExpired || st == ConnectorPending {
+				continue
+			}
 		}
-		for _, ch := range chunksByDoc[doc.ID] {
+		cloned := cloneKnowledgeDoc(doc)
+		for _, ch := range m.knowledgeChunks[doc.ID] {
 			candidates = append(candidates, struct {
 				doc   KnowledgeDocument
 				chunk KnowledgeChunk
-			}{doc: doc, chunk: ch})
+			}{doc: cloned, chunk: ch})
 		}
 	}
+	m.mutex.RUnlock()
 	return rankKnowledgeChunks(q.Query, candidates, q.Limit), nil
 }
 
@@ -653,35 +654,69 @@ func (s *PostgresStore) DeleteKnowledgeDocument(ctx context.Context, id string) 
 
 func (s *PostgresStore) SearchKnowledge(ctx context.Context, q KnowledgeQuery) (_ []KnowledgeHit, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
-	docs, err := s.ListKnowledgeDocuments(ctx, "")
-	if err != nil {
-		return nil, err
-	}
-	checker := connectorChecker{get: s.GetConnectorGrant}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var candidates []struct {
 		doc   KnowledgeDocument
 		chunk KnowledgeChunk
 	}
-	for _, doc := range docs {
-		if len(q.SourceTypes) > 0 && !slices.Contains(q.SourceTypes, doc.SourceType) {
-			continue
-		}
-		if !KnowledgeAuthorized(doc, q.MemberID, q.Role, q.IncludeStale) {
-			continue
-		}
-		if !checker.connectorActive(ctx, doc.ConnectorID) {
-			continue
-		}
-		full, err := s.GetKnowledgeDocument(ctx, doc.ID)
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT id, source_type, source_id, title, revision, source_url, connector_id, allowed_members, allowed_roles, status, content_hash, indexed_at, updated_at
+			FROM knowledge_documents WHERE status <> 'DELETED' ORDER BY id`)
 		if err != nil {
-			continue
+			return err
 		}
-		for _, ch := range full.Chunks {
-			candidates = append(candidates, struct {
-				doc   KnowledgeDocument
-				chunk KnowledgeChunk
-			}{doc: doc, chunk: ch})
+		var docs []KnowledgeDocument
+		for rows.Next() {
+			d, err := scanKnowledgeDoc(rows, s.WorkspaceID())
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			docs = append(docs, d)
 		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		checker := connectorChecker{get: func(c context.Context, id string) (ConnectorGrant, error) {
+			return scanConnectorGrant(tx.QueryRow(c, "SELECT "+connectorColumns+" FROM connector_grants WHERE id=$1", id))
+		}}
+		for _, doc := range docs {
+			if len(q.SourceTypes) > 0 && !slices.Contains(q.SourceTypes, doc.SourceType) {
+				continue
+			}
+			if !KnowledgeAuthorized(doc, q.MemberID, q.Role, q.IncludeStale) {
+				continue
+			}
+			if !checker.connectorActive(ctx, doc.ConnectorID) {
+				continue
+			}
+			cRows, err := tx.Query(ctx, `SELECT id, document_id, chunk_index, location, text, token_count FROM knowledge_chunks WHERE document_id=$1 ORDER BY chunk_index`, doc.ID)
+			if err != nil {
+				return err
+			}
+			for cRows.Next() {
+				var ch KnowledgeChunk
+				if err := cRows.Scan(&ch.ID, &ch.DocumentID, &ch.ChunkIndex, &ch.Location, &ch.Text, &ch.TokenCount); err != nil {
+					cRows.Close()
+					return err
+				}
+				candidates = append(candidates, struct {
+					doc   KnowledgeDocument
+					chunk KnowledgeChunk
+				}{doc: doc, chunk: ch})
+			}
+			cRows.Close()
+			if err := cRows.Err(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return rankKnowledgeChunks(q.Query, candidates, q.Limit), nil
 }
+

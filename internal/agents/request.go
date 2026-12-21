@@ -28,6 +28,12 @@ func sanitizeUntrustedData(text string) string {
 	return untrustedTagPattern.ReplaceAllString(text, "&lt;$1")
 }
 
+// FenceUntrustedData wraps untrusted runtime input (goals, events, artifacts, knowledge)
+// inside escaped <untrusted_data> delimiters so embedded text cannot spoof system instructions.
+func FenceUntrustedData(header, source, citation, body string, budget int) string {
+	return formatFencedSection(header, source, citation, body, budget)
+}
+
 func formatFencedSection(header, source, citation, body string, budget int) string {
 	if budget <= 0 {
 		return ""
@@ -161,6 +167,10 @@ func formatMemoryContext(raw any, budget int) string {
 }
 
 func prepareRequest(agent *Agent, task *core.Task, caps providers.Capabilities, artifacts []*core.Artifact) (providers.GenerateRequest, error) {
+	return prepareRequestWithWorkspace(agent, task, caps, artifacts, "")
+}
+
+func prepareRequestWithWorkspace(agent *Agent, task *core.Task, caps providers.Capabilities, artifacts []*core.Artifact, executorWS string) (providers.GenerateRequest, error) {
 	request := providers.GenerateRequest{Model: agent.Model}
 	window := providers.DefaultContextWindow(agent.Provider, agent.Model)
 	var options core.ExecutionOptions
@@ -199,7 +209,10 @@ func prepareRequest(agent *Agent, task *core.Task, caps providers.Capabilities, 
 	if len(task.Dependencies) > 0 || hasItem || len(artifacts) > 0 {
 		userBudget = max(contextBudget/2, min(contextBudget, len(prompt)))
 	}
-	allowedWS, _ := task.Input["workspace_id"].(string)
+	allowedWS := executorWS
+	if allowedWS == "" {
+		allowedWS, _ = task.Input["workspace_id"].(string)
+	}
 	filteredArtifacts := make([]*core.Artifact, 0, len(artifacts))
 	for _, a := range artifacts {
 		if artifactAllowedForWorkspace(a, allowedWS) {

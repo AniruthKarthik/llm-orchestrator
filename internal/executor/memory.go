@@ -125,7 +125,10 @@ type memoryWorker struct {
 func (w memoryWorker) Execute(ctx context.Context, execCtx *ExecutionContext, task *core.Task) (map[string]any, error) {
 	callerAgent, _ := task.Input["callerAgentId"].(string)
 	callerAgent = strings.TrimSpace(callerAgent)
-	if callerAgent == "" && task.AgentID != "" {
+	if task.AgentID != "" {
+		if callerAgent != "" && callerAgent != task.AgentID {
+			return nil, fmt.Errorf("%w: callerAgentId %q does not match bound agent %q", ErrNotApplied, callerAgent, task.AgentID)
+		}
 		callerAgent = task.AgentID
 	}
 	actor := ActorFrom(ctx)

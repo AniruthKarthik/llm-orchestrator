@@ -98,6 +98,23 @@ func TestMemoryWorkersProvenanceDedupConflictsAndScopeIsolation(t *testing.T) {
 		t.Fatalf("agent-b should only read the 1 shared workspace record, got %#v", rAll.Output)
 	}
 
+	// 5. Bound agent task cannot spoof callerAgentId to read or write another agent's private memory.
+	spoofWrite := core.NewTask("spw", "wf-mem-spw", "memory.write", "", map[string]any{
+		"scope": "agent", "scopeId": "agent-a", "callerAgentId": "agent-a", "kind": "note", "key": "k-spoof",
+		"data": map[string]any{"msg": "spoofed"},
+	}, nil)
+	spoofWrite.AgentID = "agent-b"
+	if err := exec.Execute(ctx, testWorkflow(t, "wf-mem-spw", spoofWrite)); !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("bound agent spoofed callerAgentId on memory.write: %v", err)
+	}
+	spoofRead := core.NewTask("spr", "wf-mem-spr", "memory.read", "", map[string]any{
+		"scope": "agent", "scopeId": "agent-a", "callerAgentId": "agent-a",
+	}, nil)
+	spoofRead.AgentID = "agent-b"
+	if err := exec.Execute(ctx, testWorkflow(t, "wf-mem-spr", spoofRead)); !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("bound agent spoofed callerAgentId on memory.read: %v", err)
+	}
+
 	// 5. Delete works for workspace owner/authorized caller.
 	del := core.NewTask("d", "wf-mem-del", "memory.delete", "", map[string]any{"id": rec.ID}, nil)
 	if err := exec.Execute(ctx, testWorkflow(t, "wf-mem-del", del)); err != nil {
@@ -107,3 +124,4 @@ func TestMemoryWorkersProvenanceDedupConflictsAndScopeIsolation(t *testing.T) {
 		t.Fatalf("expected deleted=true, got %#v", del.Output)
 	}
 }
+

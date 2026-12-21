@@ -163,6 +163,10 @@ func (e *AgentExecutor) WithBudgetHook(hook UsageBudgetHook) *AgentExecutor {
 	return e
 }
 
+func (e *AgentExecutor) storeWorkspaceID() string {
+	return e.workspaceID
+}
+
 func (e *AgentExecutor) WithCorrelation(workspaceID, actor string) *AgentExecutor {
 	e.workspaceID = workspaceID
 	e.actor = actor
@@ -205,7 +209,7 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 		} else if e.artifactRegistry != nil {
 			artifacts = e.artifactRegistry.ListByRun(task.WorkflowID, task.RunID)
 		}
-		req, err := prepareRequest(agent, task, provider.Capabilities(), artifacts)
+		req, err := prepareRequestWithWorkspace(agent, task, provider.Capabilities(), artifacts, e.storeWorkspaceID())
 		if err != nil {
 			return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: err}
 		}
@@ -221,6 +225,13 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 		var totalUsage providers.TokenUsage
 		const maxToolRounds = 5
 		for round := 0; round <= maxToolRounds; round++ {
+			if round > 0 && e.resolver != nil && task.Options != nil && task.Options.Credential != "" {
+				rechecked, rErr := e.resolver.Provider(ctx, task.Options.Credential, agent.ID, agent.Provider)
+				if rErr != nil {
+					return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: fmt.Errorf("credential unavailable for generation round %d: %w", round, rErr)}
+				}
+				provider = rechecked
+			}
 			reservationID := ""
 			if e.budgetHook != nil {
 				reservationID, err = e.budgetHook.Reserve(ctx, agent.Provider, agent.Model, task, req)
