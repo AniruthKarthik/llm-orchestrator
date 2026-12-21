@@ -5,8 +5,32 @@ import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { downloadArtifact } from '@/lib/downloadArtifact';
 import type { Artifact } from '@/types';
 
+function extractImageFile(data: unknown): { id: string; version: number; name?: string; mediaType?: string; width?: number; height?: number } | null {
+  let parsed = data;
+  if (typeof parsed === 'string') {
+    try { parsed = JSON.parse(parsed); } catch { return null; }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const file = obj.file;
+  const mediaType = typeof obj.mediaType === 'string' ? obj.mediaType : typeof obj.mimeType === 'string' ? obj.mimeType : '';
+  if (!file || typeof file !== 'object' || Array.isArray(file)) return null;
+  const fh = file as Record<string, unknown>;
+  if (typeof fh.id !== 'string' || typeof fh.version !== 'number' || fh.version < 1) return null;
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(mediaType.toLowerCase())) return null;
+  return {
+    id: fh.id,
+    version: fh.version,
+    name: typeof obj.name === 'string' ? obj.name : undefined,
+    mediaType,
+    width: typeof obj.width === 'number' ? obj.width : undefined,
+    height: typeof obj.height === 'number' ? obj.height : undefined,
+  };
+}
+
 function ArtifactPreviewModal({ artifact, onClose }: { artifact: Artifact; onClose: () => void }) {
   const [copied, setCopied] = useState(false);
+  const imageFile = extractImageFile(artifact.data);
 
   // Intelligently extract actual text response if data is an object or stringified JSON
   let displayContent = artifact.data;
@@ -94,7 +118,25 @@ function ArtifactPreviewModal({ artifact, onClose }: { artifact: Artifact; onClo
         </div>
         <div className="flex-1 overflow-auto bg-muted/5 p-6">
           <div className="max-w-3xl mx-auto">
-            {renderAsJson ? (
+            {imageFile ? (
+              <div className="space-y-3 text-center">
+                <img
+                  src={`/api/v1/files/${encodeURIComponent(imageFile.id)}/versions/${imageFile.version}?preview=1`}
+                  alt={imageFile.name || artifact.name}
+                  className="max-h-[55vh] mx-auto rounded border border-border bg-background object-contain"
+                />
+                <div className="text-xs text-muted-foreground flex flex-wrap justify-center gap-3">
+                  <span>{imageFile.mediaType}</span>
+                  {imageFile.width && imageFile.height && <span>{imageFile.width} × {imageFile.height}px</span>}
+                  <a
+                    className="underline text-primary"
+                    href={`/api/v1/files/${encodeURIComponent(imageFile.id)}/versions/${imageFile.version}`}
+                  >
+                    Download original image
+                  </a>
+                </div>
+              </div>
+            ) : renderAsJson ? (
               <pre className="text-xs font-mono bg-[#0d1117] text-[#e6edf3] p-4 rounded-md overflow-auto whitespace-pre-wrap break-all shadow-inner border border-[#30363d]">
                 {JSON.stringify(displayContent, null, 2)}
               </pre>

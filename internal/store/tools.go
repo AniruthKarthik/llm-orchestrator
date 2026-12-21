@@ -23,6 +23,8 @@ const (
 	MaxToolTimeoutMs            = 60_000
 )
 
+var ErrManagedTool = errors.New("workspace owner must manage credentialed tools")
+
 var (
 	toolNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 	headerPattern   = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
@@ -52,6 +54,8 @@ type ToolAction struct {
 
 type ToolStore interface {
 	PutToolAction(context.Context, ToolAction) (ToolAction, error)
+	PutPublicToolAction(context.Context, ToolAction) (ToolAction, error)
+	DeletePublicToolAction(context.Context, string) error
 	GetToolAction(ctx context.Context, name string) (ToolAction, error)
 	ListToolActions(context.Context) ([]ToolAction, error)
 	DeleteToolAction(ctx context.Context, name string) error
@@ -163,9 +167,18 @@ func cloneToolAction(t ToolAction) ToolAction {
 }
 
 func (m *MemoryStore) PutToolAction(ctx context.Context, t ToolAction) (ToolAction, error) {
+	return m.putToolAction(ctx, t, false)
+}
+func (m *MemoryStore) PutPublicToolAction(ctx context.Context, t ToolAction) (ToolAction, error) {
+	return m.putToolAction(ctx, t, true)
+}
+func (m *MemoryStore) putToolAction(ctx context.Context, t ToolAction, publicOnly bool) (ToolAction, error) {
 	t, err := normalizeToolAction(t)
 	if err != nil {
 		return ToolAction{}, err
+	}
+	if publicOnly && t.CredentialID != "" {
+		return ToolAction{}, ErrManagedTool
 	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
@@ -174,6 +187,9 @@ func (m *MemoryStore) PutToolAction(ctx context.Context, t ToolAction) (ToolActi
 	}
 	now := time.Now().UTC()
 	if prev, ok := m.tools[t.Name]; ok {
+		if publicOnly && prev.CredentialID != "" {
+			return ToolAction{}, ErrManagedTool
+		}
 		t.CreatedAt = prev.CreatedAt
 	} else {
 		t.CreatedAt = now
@@ -211,13 +227,23 @@ func (m *MemoryStore) ListToolActions(ctx context.Context) ([]ToolAction, error)
 }
 
 func (m *MemoryStore) DeleteToolAction(ctx context.Context, name string) error {
+	return m.deleteToolAction(ctx, name, false)
+}
+func (m *MemoryStore) DeletePublicToolAction(ctx context.Context, name string) error {
+	return m.deleteToolAction(ctx, name, true)
+}
+func (m *MemoryStore) deleteToolAction(ctx context.Context, name string, publicOnly bool) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, ok := m.tools[name]; !ok {
+	existing, ok := m.tools[name]
+	if !ok {
 		return ErrNotFound
+	}
+	if publicOnly && existing.CredentialID != "" {
+		return ErrManagedTool
 	}
 	delete(m.tools, name)
 	return nil
@@ -250,11 +276,20 @@ func scanToolAction(row pgx.Row) (ToolAction, error) {
 	return t, nil
 }
 
-func (s *PostgresStore) PutToolAction(ctx context.Context, t ToolAction) (out ToolAction, storeErr error) {
+func (s *PostgresStore) PutToolAction(ctx context.Context, t ToolAction) (ToolAction, error) {
+	return s.putToolAction(ctx, t, false)
+}
+func (s *PostgresStore) PutPublicToolAction(ctx context.Context, t ToolAction) (ToolAction, error) {
+	return s.putToolAction(ctx, t, true)
+}
+func (s *PostgresStore) putToolAction(ctx context.Context, t ToolAction, publicOnly bool) (out ToolAction, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	t, err := normalizeToolAction(t)
 	if err != nil {
 		return ToolAction{}, err
+	}
+	if publicOnly && t.CredentialID != "" {
+		return ToolAction{}, ErrManagedTool
 	}
 	hostsRaw, err := json.Marshal(t.AllowedHosts)
 	if err != nil {
@@ -294,10 +329,14 @@ func (s *PostgresStore) PutToolAction(ctx context.Context, t ToolAction) (out To
 				side_effect=EXCLUDED.side_effect, category=EXCLUDED.category, allowed_agents=EXCLUDED.allowed_agents,
 				max_response_bytes=EXCLUDED.max_response_bytes, timeout_ms=EXCLUDED.timeout_ms,
 				updated_at=EXCLUDED.updated_at
+			WHERE NOT $19::boolean OR tool_actions.credential_id=''
 			RETURNING `+toolColumns,
 			t.Name, t.Description, t.Method, t.BaseURL, t.PathTemplate,
 			hostsRaw, inRaw, outRaw, t.CredentialID, t.AuthHeader, t.AuthScheme,
-			t.SideEffect, t.Category, agentsRaw, t.MaxResponseBytes, t.TimeoutMs, t.CreatedBy, now))
+			t.SideEffect, t.Category, agentsRaw, t.MaxResponseBytes, t.TimeoutMs, t.CreatedBy, now, publicOnly))
+		if publicOnly && errors.Is(scanErr, ErrNotFound) {
+			return ErrManagedTool
+		}
 		return scanErr
 	})
 	return out, err
@@ -330,16 +369,30 @@ func (s *PostgresStore) ListToolActions(ctx context.Context) (_ []ToolAction, st
 	return out, rows.Err()
 }
 
-func (s *PostgresStore) DeleteToolAction(ctx context.Context, name string) (storeErr error) {
+func (s *PostgresStore) DeleteToolAction(ctx context.Context, name string) error {
+	return s.deleteToolAction(ctx, name, false)
+}
+func (s *PostgresStore) DeletePublicToolAction(ctx context.Context, name string) error {
+	return s.deleteToolAction(ctx, name, true)
+}
+func (s *PostgresStore) deleteToolAction(ctx context.Context, name string, publicOnly bool) (storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return s.writeTx(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, "DELETE FROM tool_actions WHERE name=$1", name)
+		tag, err := tx.Exec(ctx, "DELETE FROM tool_actions WHERE name=$1 AND (NOT $2::boolean OR credential_id='')", name, publicOnly)
 		if err == nil && tag.RowsAffected() == 0 {
+			if publicOnly {
+				var exists bool
+				if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM tool_actions WHERE name=$1)", name).Scan(&exists); err != nil {
+					return err
+				}
+				if exists {
+					return ErrManagedTool
+				}
+			}
 			return ErrNotFound
 		}
 		return err
 	})
 }
-

@@ -1,5 +1,7 @@
 package providers
 
+import "context"
+
 type ToolDefinition struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
@@ -38,9 +40,33 @@ type TokenUsage struct {
 }
 
 type Capabilities struct {
-	SupportsTools     bool
-	SupportsStreaming bool
-	SupportsVision    bool
+	SupportsTools           bool
+	SupportsStreaming       bool
+	SupportsVision          bool
+	SupportsImageGeneration bool
+}
+
+type ImageGenerateRequest struct {
+	Model    string
+	Prompt   string
+	Size     string
+	MIMEType string
+	Metadata map[string]any
+}
+
+type ImageGenerateResponse struct {
+	Model    string
+	MIMEType string
+	Data     []byte
+	Width    int
+	Height   int
+	Usage    TokenUsage
+}
+
+// ImageGenerator is an optional interface implemented by providers that support
+// real image generation. Callers must fail visibly rather than substituting a placeholder.
+type ImageGenerator interface {
+	GenerateImage(ctx context.Context, req ImageGenerateRequest) (*ImageGenerateResponse, error)
 }
 
 type GenerateResponse struct {

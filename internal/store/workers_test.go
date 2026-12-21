@@ -42,13 +42,24 @@ func TestWorkerAssignmentsLifecycle(t *testing.T) {
 			}
 
 			// Enqueue + atomic claim.
+			if err := s.RegisterExternalWorker(ctx, ExternalWorker{
+				ID: "w2", KeyDigest: "dig-2", ActionType: "remote.echo",
+				AllowedDestinations: []string{"https://other.example.com/v1"},
+				MaxTimeoutMs:        5000,
+			}); err != nil {
+				t.Fatal(err)
+			}
 			a, err := s.EnqueueAssignment(ctx, WorkerAssignment{
 				ID: "a1", ActionType: "remote.echo", RunID: "r1", WorkflowID: "wf", TaskID: "t1",
 				Input: map[string]any{"msg": "hi"}, ScratchScope: "ws:default/assignment:a1",
-				Deadline: time.Now().UTC().Add(5 * time.Second),
+				Destination: "https://api.example.com/v1/resource",
+				Deadline:    time.Now().UTC().Add(5 * time.Second),
 			})
 			if err != nil || a.Status != AssignmentQueued {
 				t.Fatalf("enqueue: %+v (%v)", a, err)
+			}
+			if _, ok, err := s.ClaimNextAssignment(ctx, "w2"); err != nil || ok {
+				t.Fatalf("worker without the destination grant received work: claimed=%v err=%v", ok, err)
 			}
 			claimed, ok, err := s.ClaimNextAssignment(ctx, "w1")
 			if err != nil || !ok || claimed.LeaseEpoch != 1 || claimed.WorkerID != "w1" {

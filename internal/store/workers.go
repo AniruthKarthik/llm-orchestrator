@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -259,6 +260,48 @@ func (m *MemoryStore) EnqueueAssignment(ctx context.Context, a WorkerAssignment)
 	return cloneAssignment(a), nil
 }
 
+// WorkerDestinationAllowed applies the same allowlist before enqueue and claim.
+func WorkerDestinationAllowed(destination string, allowed []string) bool {
+	if destination == "" {
+		return true
+	}
+	if len(allowed) == 0 {
+		return false
+	}
+	target, isURL := parseWorkerURL(destination)
+	for _, entry := range allowed {
+		if destination == entry {
+			return true
+		}
+		if isURL {
+			if prefix, ok := parseWorkerURL(entry); ok {
+				pPath, tPath := prefix.EscapedPath(), target.EscapedPath()
+				pathOK := pPath == "" || tPath == pPath ||
+					(strings.HasSuffix(pPath, "/") && strings.HasPrefix(tPath, pPath)) ||
+					strings.HasPrefix(tPath, pPath+"/")
+				if strings.EqualFold(target.Scheme, prefix.Scheme) &&
+					strings.EqualFold(target.Host, prefix.Host) && pathOK {
+					return true
+				}
+			} else if strings.EqualFold(target.Host, entry) || strings.EqualFold(target.Hostname(), entry) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseWorkerURL(raw string) (*url.URL, bool) {
+	if !strings.Contains(raw, "://") {
+		return nil, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return nil, false
+	}
+	return u, true
+}
+
 func (m *MemoryStore) ClaimNextAssignment(ctx context.Context, workerID string) (WorkerAssignment, bool, error) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
@@ -282,7 +325,10 @@ func (m *MemoryStore) ClaimNextAssignment(ctx context.Context, workerID string) 
 				m.assignments[id] = a
 				continue
 			}
-			ids = append(ids, id)
+			if WorkerDestinationAllowed(a.Destination, w.AllowedDestinations) &&
+				a.Deadline.Sub(now) <= time.Duration(w.MaxTimeoutMs)*time.Millisecond {
+				ids = append(ids, id)
+			}
 		}
 	}
 	if len(ids) == 0 {
@@ -535,7 +581,7 @@ func (s *PostgresStore) ClaimNextAssignment(ctx context.Context, workerID string
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	err := s.writeTx(ctx, func(tx pgx.Tx) error {
-		w, err := scanWorker(tx.QueryRow(ctx, "SELECT "+workerColumns+" FROM external_workers WHERE id=$1", workerID))
+		w, err := scanWorker(tx.QueryRow(ctx, "SELECT "+workerColumns+" FROM external_workers WHERE id=$1 FOR SHARE", workerID))
 		if err != nil {
 			return err
 		}
@@ -547,16 +593,42 @@ func (s *PostgresStore) ClaimNextAssignment(ctx context.Context, workerID string
 			WHERE action_type=$1 AND status='QUEUED' AND deadline<=$2`, w.ActionType, now); err != nil {
 			return err
 		}
+		// Read only the queue's eligibility fields. Lock a candidate only
+		// when it is eligible for this worker's registration.
+		rows, err := tx.Query(ctx, `SELECT id,destination FROM worker_assignments
+			WHERE action_type=$1 AND status='QUEUED' AND deadline>$2 AND deadline<=$3`,
+			w.ActionType, now, now.Add(time.Duration(w.MaxTimeoutMs)*time.Millisecond))
+		if err != nil {
+			return err
+		}
+		var eligible []string
+		for rows.Next() {
+			var id, destination string
+			if err := rows.Scan(&id, &destination); err != nil {
+				rows.Close()
+				return err
+			}
+			if WorkerDestinationAllowed(destination, w.AllowedDestinations) {
+				eligible = append(eligible, id)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(eligible) == 0 {
+			return nil
+		}
 		row, err := scanAssignment(tx.QueryRow(ctx, `UPDATE worker_assignments SET
 			worker_id=$1, status='CLAIMED', lease_epoch=lease_epoch+1, claimed_at=$3
 			WHERE id = (
 				SELECT id FROM worker_assignments
-				WHERE action_type=$2 AND status='QUEUED' AND deadline>$3
+				WHERE action_type=$2 AND status='QUEUED' AND deadline>$3 AND id=ANY($4)
 				ORDER BY created_at, id
 				FOR UPDATE SKIP LOCKED
 				LIMIT 1
 			)
-			RETURNING `+assignmentColumns, workerID, w.ActionType, now))
+			RETURNING `+assignmentColumns, workerID, w.ActionType, now, eligible))
 		if errors.Is(err, ErrNotFound) {
 			return nil
 		}

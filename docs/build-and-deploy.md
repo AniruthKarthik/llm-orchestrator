@@ -18,11 +18,12 @@ The Compose example runs PostgreSQL 17 and configures the orchestrator with `rea
 
 ## Migrations, upgrades and rollback
 
-PostgreSQL migrations currently reach **version 22** (`000001`–`000022`). Always take a backup before upgrading. Each schema is owned by a single active executor guarded by an advisory lock and monotonic `owner_epoch` row check (`000018`). Startup runs pending migrations automatically inside the schema's pinned `search_path`. Verify `schema_migrations` reports `dirty = false` after upgrade. On failed startup before activation, queued admissions remain durable. [Migration history](modules/migrations.md) · [Recovery instructions](operations.md#database-migration-recovery)
+PostgreSQL migrations currently reach **version 34** (`000001`–`000034`). Back up the database and stop the old runtime before upgrading. Startup runs pending migrations inside the schema's pinned `search_path` before acquiring execution ownership. Each active executor is guarded by an advisory lock and monotonic `owner_epoch` row check (`000018`). Verify `schema_migrations` reports `dirty = false` after upgrade. On failed startup before activation, queued admissions remain durable. [Migration history](modules/migrations.md) · [Recovery instructions](operations.md#database-migration-recovery)
 
 ## Backups, restore and retention
 
-- Run [scripts/backup-restore-drill.sh](../scripts/backup-restore-drill.sh) with `SOURCE_DB_URL` and `TARGET_DB_URL` to perform and verify custom-format `pg_dump`/`pg_restore` backups, migration version `22:clean`, and per-table row counts across `workspace_binding`, `workflows`, `execution_runs`, `execution_approvals`, `action_effects`, `files`, `file_versions`, `workspace_budget`, `external_workers`, and `worker_assignments`.
+- Run [scripts/backup-restore-drill.sh](../scripts/backup-restore-drill.sh) with `SOURCE_DB_URL` and `TARGET_DB_URL` to perform and verify custom-format `pg_dump`/`pg_restore` backups, migration version `34:clean`, and per-table row counts across `workspace_binding`, `workflows`, `execution_runs`, `execution_approvals`, `action_effects`, `files`, `file_versions`, `workspace_budget`, `external_workers`, and `worker_assignments`.
+- The restore drill writes to the target with clean restore enabled and checks one search path. Use a disposable target database and verify each workspace schema independently when testing shared deployments. Source writes should be paused for the count comparison.
 - Back up `VAULT_KEY` (and per-workspace manifest keys) in a separate secret store. Database backups without the matching vault key cannot decrypt stored provider credentials.
 - For production point-in-time recovery (PITR), enable PostgreSQL WAL archiving in your managed database or backup platform. Target RPO/RTO values must be configured and tested against your chosen hosting topology.
 - File artifacts default to 30-day retention (max 366 days). Expired `file_versions` bytes are pruned per revision on startup and every 30 seconds by the supervisor.
@@ -36,7 +37,7 @@ PostgreSQL migrations currently reach **version 22** (`000001`–`000022`). Alwa
   - *Uncertain side effects*: inspect `GET /api/v1/effects?status=UNCERTAIN` and resolve via approver/owner-only `POST /api/v1/effects/{key}/resolve` (`applied` or `not_applied`) before resuming.
   - *Dropped live events*: recover exact ordered history via `GET /api/v1/events?cursor=<seq>`.
   - *Stuck run*: supervisor cancels overdue tasks and records a `stuck_run` alert.
-- **Verified baseline drill**: `TestEnterpriseLoadAndRestartDrill` runs concurrent multi-workspace FIFO load (2 workspaces, identical workflow/task IDs, real PostgreSQL 17 schemas, file creation), verifies zero cross-workspace exposure and p95 latency well under the 5 s local SLO, then executes a forced restart verifying `INTERRUPTED` + `QUEUED` recovery. Production load sizing, external PITR/HA failover, and multi-region DR remain deployment-specific verification items.
+- **Verified baseline drill**: `TestEnterpriseLoadAndRestartDrill` runs concurrent multi-workspace FIFO load (2 workspaces, identical workflow/task IDs, real PostgreSQL 17 schemas, file creation), verifies zero cross-workspace exposure and p95 latency well under the 5 s local SLO, then checks seeded interruption and recovery states through a runtime restart, verifying `INTERRUPTED` + `QUEUED` recovery. Production load sizing, external PITR/HA failover, and multi-region DR remain deployment-specific verification items.
 
 ## CI and verification
 

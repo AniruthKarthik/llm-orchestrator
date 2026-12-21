@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
@@ -13,6 +14,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
 )
 
 func signOrchTrigger(secret, ts, body string) string {
@@ -22,12 +26,27 @@ func signOrchTrigger(secret, ts, body string) string {
 }
 
 func TestEventTriggersOriginsDedupReplayRenewalAndFailures(t *testing.T) {
-	server, _ := testServer(t)
+	server, db := testServer(t)
 	server.apiKey = "owner-key"
 	if err := server.EnableVault(testVaultKey(t)); err != nil {
 		t.Fatal(err)
 	}
 	h := server.Routes()
+	waitForResponse := make(chan struct{})
+	unblock, stopWaiting := context.WithCancel(t.Context())
+	defer stopWaiting()
+	server.executor.UseWorkflowMiddleware(func(next executor.WorkflowHandler) executor.WorkflowHandler {
+		return func(ctx context.Context, wf *core.Workflow) error {
+			if wf.ID == "wf-tr-ok" {
+				select {
+				case <-waitForResponse:
+				case <-unblock.Done():
+					return unblock.Err()
+				}
+			}
+			return next(ctx, wf)
+		}
+	})
 
 	call := func(key, method, path, body string, want int) *httptest.ResponseRecorder {
 		t.Helper()
@@ -91,6 +110,9 @@ func TestEventTriggersOriginsDedupReplayRenewalAndFailures(t *testing.T) {
 
 	postEvent := func(path string, headers map[string]string, body string, want int) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("POST", "http://example.test"+path, strings.NewReader(body))
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		r = r.WithContext(ctx)
 		for k, v := range headers {
 			r.Header.Set(k, v)
 		}
@@ -123,8 +145,21 @@ func TestEventTriggersOriginsDedupReplayRenewalAndFailures(t *testing.T) {
 
 	// 3. Valid generic webhook dispatches; duplicate deliveryId deduplicates.
 	okRes := postEvent("/api/v1/triggers/trg-wh/events", map[string]string{"X-Orch-Timestamp": nowTS, "X-Orch-Signature": signOrchTrigger(whSecret, nowTS, body)}, body, 202)
+	close(waitForResponse)
 	if !strings.Contains(okRes.Body.String(), `"dispatched"`) {
 		t.Fatalf("expected dispatched, got %s", okRes.Body)
+	}
+	var accepted struct{ RunID string }
+	if err := json.Unmarshal(okRes.Body.Bytes(), &accepted); err != nil {
+		t.Fatal(err)
+	}
+	wait, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := server.executor.Wait(wait); err != nil {
+		t.Fatal(err)
+	}
+	if run, err := db.GetRunSummary(wait, accepted.RunID); err != nil || run.Status != "COMPLETED" {
+		t.Fatalf("accepted trigger must finish after its HTTP request ends: status=%s err=%v", run.Status, err)
 	}
 	dupRes := postEvent("/api/v1/triggers/trg-wh/events", map[string]string{"X-Orch-Timestamp": nowTS, "X-Orch-Signature": signOrchTrigger(whSecret, nowTS, body)}, body, 200)
 	if !strings.Contains(dupRes.Body.String(), `"duplicate"`) {

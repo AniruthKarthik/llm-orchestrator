@@ -595,8 +595,7 @@ func (s *Server) handleAppRunDetail(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 			if rel.AllowFiles {
-				collectArtifactFileHandles(art.Data, s.store.WorkspaceID(), handleSet)
-				collectArtifactFileHandles(art.Metadata, s.store.WorkspaceID(), handleSet)
+				collectArtifactFileHandles(filtered, s.store.WorkspaceID(), handleSet)
 			}
 		}
 	}
@@ -605,8 +604,8 @@ func (s *Server) handleAppRunDetail(w http.ResponseWriter, r *http.Request) {
 	if rel.AllowFiles {
 		for _, h := range handleSet {
 			f, fErr := s.store.ReadFile(ctx, h)
-			if fErr != nil {
-				continue // skip revoked/expired/missing files
+			if fErr != nil || f.RunID != runID {
+				continue
 			}
 			files = append(files, map[string]any{
 				"id":          f.Handle.ID,
@@ -715,11 +714,9 @@ func (s *Server) handleAppFileDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	handleSet := make(map[string]core.FileHandle)
 	for _, art := range detail.Artifacts {
-		if _, keep := filterArtifactForApp(art, rel.AllowedOutputs); !keep {
-			continue
+		if filtered, keep := filterArtifactForApp(art, rel.AllowedOutputs); keep {
+			collectArtifactFileHandles(filtered, s.store.WorkspaceID(), handleSet)
 		}
-		collectArtifactFileHandles(art.Data, s.store.WorkspaceID(), handleSet)
-		collectArtifactFileHandles(art.Metadata, s.store.WorkspaceID(), handleSet)
 	}
 	key := fmt.Sprintf("%s@%d", fileID, version)
 	handle, allowedHandle := handleSet[key]
@@ -730,6 +727,10 @@ func (s *Server) handleAppFileDownload(w http.ResponseWriter, r *http.Request) {
 	f, err := s.store.ReadFile(ctx, handle)
 	if err != nil {
 		s.writeStoreError(w, err)
+		return
+	}
+	if f.RunID != runID {
+		writeError(w, http.StatusForbidden, "file is not accessible from this app run")
 		return
 	}
 	w.Header().Set("Content-Type", f.MediaType)

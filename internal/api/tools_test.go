@@ -45,8 +45,8 @@ func TestToolsAPIRBACAndValidation(t *testing.T) {
 	req(rKey, "PUT", "/tools/crm.get", `{"method":"GET","baseUrl":"https://api.example.com"}`, 403)
 	req(bKey, "PUT", "/tools/crm.bad", `{"method":"GET","baseUrl":"http://169.254.169.254/latest"}`, 400)
 
-	// Builder registers valid declarative tool; owner binds tool.invoke credential separately.
-	req(bKey, "PUT", "/tools/crm.get", `{
+	// The owner binds credentials to an approved tool destination.
+	managed := `{
 		"description":"Fetch CRM record",
 		"method":"GET",
 		"baseUrl":"https://api.example.com/v1",
@@ -54,14 +54,19 @@ func TestToolsAPIRBACAndValidation(t *testing.T) {
 		"inputSchema":{"id":{"type":"string","required":true}},
 		"credentialId":"crm-token",
 		"allowedAgents":["analyst"]
-	}`, 200)
+	}`
+	req(bKey, "PUT", "/tools/crm.get", managed, 403)
+	req("owner-key", "PUT", "/tools/crm.get", managed, 200)
 	req("owner-key", "PUT", "/credentials/crm-token", `{"scope":{"agentId":"analyst","provider":"crm.get","action":"tool.invoke"},"secret":"tok-abc","expiresAt":"2030-01-01T00:00:00Z"}`, 204)
 
 	listRes := req(rKey, "GET", "/tools", "", 200)
 	if strings.Contains(listRes.Body.String(), "tok-abc") || !strings.Contains(listRes.Body.String(), "crm.get") {
 		t.Fatalf("unexpected tools list: %s", listRes.Body)
 	}
-	req(bKey, "DELETE", "/tools/crm.get", "", 204)
+	req(bKey, "PUT", "/tools/crm.get", `{"method":"GET","baseUrl":"https://api.example.com/v2"}`, 403)
+	req(bKey, "DELETE", "/tools/crm.get", "", 403)
+	req("owner-key", "DELETE", "/tools/crm.get", "", 204)
 	req(rKey, "GET", "/tools/crm.get", "", 404)
+	req(bKey, "PUT", "/tools/public.get", `{"method":"GET","baseUrl":"https://api.example.com"}`, 200)
+	req(bKey, "DELETE", "/tools/public.get", "", 204)
 }
-

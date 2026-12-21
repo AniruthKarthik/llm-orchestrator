@@ -91,8 +91,15 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 			s.writeStoreError(w, err)
 			return
 		}
+		disposition := "attachment"
+		if r.URL.Query().Get("preview") == "1" {
+			switch f.MediaType {
+			case "image/png", "image/jpeg", "image/webp":
+				disposition = "inline"
+			}
+		}
 		w.Header().Set("Content-Type", f.MediaType)
-		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": f.Name}))
+		w.Header().Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": f.Name}))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "sandbox")
 		w.Header().Set("Content-Length", strconv.Itoa(len(f.Data)))

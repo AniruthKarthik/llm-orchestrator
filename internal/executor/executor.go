@@ -144,6 +144,7 @@ func NewExecutor(
 	registry.Register("social.publish", socialWorker{executor: exec, operation: "social.publish"})
 	registry.Register("automation.invoke", automationWorker{executor: exec})
 	registry.Register("sandbox.run", sandboxWorker{executor: exec})
+	registry.Register("image.generate", imageGenerateWorker{executor: exec})
 	return exec
 }
 
@@ -850,6 +851,10 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 		w := sandboxWorker{executor: e}
 		return w.Execute, nil
 	}
+	if task.Name == "image.generate" {
+		w := imageGenerateWorker{executor: e}
+		return w.Execute, nil
+	}
 	registry := e.agentRegistry
 	if execCtx.routingAgents != nil {
 		registry = execCtx.routingAgents
@@ -958,6 +963,11 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 		}
 	}
 	return func(ctx context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
+		var hErr error
+		task, hErr = hydrateTaskImageHandles(ctx, e.store, task)
+		if hErr != nil {
+			return nil, hErr
+		}
 		if task.Options != nil && task.Options.ModelPolicy != nil && len(ids) == 1 {
 			if baseAgent, found := registry.Get(ids[0]); found {
 				return e.executeRoutedAgent(ctx, execCtx, artifacts, baseAgent, task, invoker)

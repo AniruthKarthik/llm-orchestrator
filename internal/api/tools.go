@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
@@ -9,6 +10,7 @@ import (
 
 func (s *Server) handleTools(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	role, _ := s.callerRoleAndID(r)
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		if name != "" {
@@ -41,18 +43,33 @@ func (s *Server) handleTools(w http.ResponseWriter, r *http.Request) {
 			actor = "anonymous"
 		}
 		action.CreatedBy = actor
-		saved, err := s.store.PutToolAction(r.Context(), action)
+		put := s.store.PutToolAction
+		if role != "owner" {
+			put = s.store.PutPublicToolAction
+		}
+		saved, err := put(r.Context(), action)
+		if errors.Is(err, store.ErrManagedTool) {
+			writeError(w, 403, err.Error())
+			return
+		}
 		if err != nil {
 			s.writeStoreError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, saved)
 	case http.MethodDelete:
-		if err := s.store.DeleteToolAction(r.Context(), name); err != nil {
+		deleteTool := s.store.DeleteToolAction
+		if role != "owner" {
+			deleteTool = s.store.DeletePublicToolAction
+		}
+		if err := deleteTool(r.Context(), name); err != nil {
+			if errors.Is(err, store.ErrManagedTool) {
+				writeError(w, 403, err.Error())
+				return
+			}
 			s.writeStoreError(w, err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
-

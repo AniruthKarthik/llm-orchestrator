@@ -103,7 +103,6 @@ type gmailParams struct {
 	Query           string
 	MaxResults      int
 	ThreadID        string
-	DraftID         string
 	SaveAttachments bool
 	To              []string
 	CC              []string
@@ -183,8 +182,6 @@ func parseGmailParams(input map[string]any, operation string) (gmailParams, erro
 	p.Query, _ = input["query"].(string)
 	p.ThreadID, _ = input["threadId"].(string)
 	p.ThreadID = strings.TrimSpace(p.ThreadID)
-	p.DraftID, _ = input["draftId"].(string)
-	p.DraftID = strings.TrimSpace(p.DraftID)
 	p.SaveAttachments, _ = input["saveAttachments"].(bool)
 	p.Subject, _ = input["subject"].(string)
 	p.Body, _ = input["body"].(string)
@@ -202,6 +199,9 @@ func parseGmailParams(input map[string]any, operation string) (gmailParams, erro
 			return p, fmt.Errorf("%w: valid threadId is required", ErrNotApplied)
 		}
 	case "gmail.draft", "gmail.send":
+		if draft, supplied := input["draftId"]; supplied && draft != "" {
+			return p, fmt.Errorf("%w: use explicit recipients and message content; a mutable draft cannot be approved", ErrNotApplied)
+		}
 		if strings.ContainsAny(p.Subject, "\r\n\x00") || len(p.Subject) > 512 {
 			return p, fmt.Errorf("%w: invalid email subject", ErrNotApplied)
 		}
@@ -217,11 +217,8 @@ func parseGmailParams(input map[string]any, operation string) (gmailParams, erro
 		if p.BCC, err = parseEmailList(input["bcc"]); err != nil {
 			return p, err
 		}
-		if p.DraftID == "" && len(p.To) == 0 {
+		if len(p.To) == 0 {
 			return p, fmt.Errorf("%w: at least one valid 'to' recipient is required", ErrNotApplied)
-		}
-		if p.DraftID != "" && !spreadsheetIDPattern.MatchString(p.DraftID) {
-			return p, fmt.Errorf("%w: invalid draftId", ErrNotApplied)
 		}
 		if p.ThreadID != "" && !spreadsheetIDPattern.MatchString(p.ThreadID) {
 			return p, fmt.Errorf("%w: invalid threadId", ErrNotApplied)
@@ -514,23 +511,12 @@ func (w gmailWorker) execDraft(ctx context.Context, execCtx *ExecutionContext, t
 
 func (w gmailWorker) execSend(ctx context.Context, execCtx *ExecutionContext, task *core.Task, client *http.Client, token string, p gmailParams) (map[string]any, error) {
 	dest := "gmail:" + strings.Join(p.To, ",")
-	var endpoint string
-	var body []byte
-	if p.DraftID != "" {
-		endpoint = p.BaseURL + "/gmail/v1/users/me/drafts/send"
-		body, _ = json.Marshal(map[string]any{"id": p.DraftID})
-		if dest == "gmail:" {
-			dest = "gmail:draft/" + p.DraftID
-		}
-	} else {
-		endpoint = p.BaseURL + "/gmail/v1/users/me/messages/send"
-		msgObj := map[string]any{"raw": encodeRFC2822(p)}
-		if p.ThreadID != "" {
-			msgObj["threadId"] = p.ThreadID
-		}
-		body, _ = json.Marshal(msgObj)
+	msgObj := map[string]any{"raw": encodeRFC2822(p)}
+	if p.ThreadID != "" {
+		msgObj["threadId"] = p.ThreadID
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	body, _ := json.Marshal(msgObj)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.BaseURL+"/gmail/v1/users/me/messages/send", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -541,5 +527,5 @@ func (w gmailWorker) execSend(ctx context.Context, execCtx *ExecutionContext, ta
 	}
 	msgID, _ := parsed["id"].(string)
 	w.executor.emitInteropEvent(ctx, execCtx, events.ToolInvoked, task, "gmail", dest, msgID, "")
-	return map[string]any{"connectorId": p.ConnectorID, "messageId": msgID, "draftId": p.DraftID, "to": p.To, "subject": p.Subject}, nil
+	return map[string]any{"connectorId": p.ConnectorID, "messageId": msgID, "to": p.To, "subject": p.Subject}, nil
 }

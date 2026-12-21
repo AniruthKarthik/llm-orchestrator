@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -120,8 +121,10 @@ func (w knowledgeWorker) Execute(ctx context.Context, execCtx *ExecutionContext,
 
 	case "knowledge.search":
 		query, _ := task.Input["query"].(string)
-		memberID, _ := task.Input["memberId"].(string)
-		role, _ := task.Input["role"].(string)
+		memberID, role, err := w.searchPrincipal(ctx, execCtx)
+		if err != nil {
+			return nil, err
+		}
 		includeStale, _ := task.Input["includeStale"].(bool)
 		limit := 5
 		switch v := task.Input["limit"].(type) {
@@ -161,4 +164,20 @@ func (w knowledgeWorker) Execute(ctx context.Context, execCtx *ExecutionContext,
 		return map[string]any{"documentId": id, "status": strings.ToUpper(strings.TrimSpace(status))}, nil
 	}
 	return nil, fmt.Errorf("%w: unsupported knowledge operation %q", ErrNotApplied, w.operation)
+}
+
+// searchPrincipal uses the admitted actor and resolves their current role. Runtime
+// actors without a current membership can read only unrestricted publications.
+func (w knowledgeWorker) searchPrincipal(ctx context.Context, ec *ExecutionContext) (string, string, error) {
+	if ec == nil || ec.requestedBy == "" {
+		return "", "", nil
+	}
+	if ec.requestedBy == "owner" {
+		return "owner", "owner", nil
+	}
+	member, err := w.executor.store.MemberByID(ctx, ec.requestedBy)
+	if errors.Is(err, store.ErrNotFound) {
+		return "", "", nil
+	}
+	return member.ID, member.Role, err
 }

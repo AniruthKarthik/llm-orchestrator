@@ -52,9 +52,22 @@ export function WorkspaceFiles() {
       }} />
     </label>}
     {error && <p role="alert" className="text-red-600">{error}</p>}
-    {files.map(file => <div key={file.handle.id} className="border-t border-border pt-2 flex flex-wrap gap-3 text-sm">
-      <a className="underline break-all" href={`/api/v1/files/${encodeURIComponent(file.handle.id)}/versions/${file.handle.version}`}>{file.name}</a>
-      <span className="text-muted-foreground">{file.size.toLocaleString()} bytes · revision {file.handle.version} · {file.createdBy}</span>
-    </div>)}
+    {files.map(file => {
+      const isImage = ['image/png', 'image/jpeg', 'image/webp'].includes((file.mediaType || '').toLowerCase());
+      const baseHref = `/api/v1/files/${encodeURIComponent(file.handle.id)}/versions/${file.handle.version}`;
+      return (
+        <div key={file.handle.id} className="border-t border-border pt-2 flex flex-wrap items-center gap-3 text-sm">
+          {isImage && (
+            <img
+              src={`${baseHref}?preview=1`}
+              alt={file.name}
+              className="h-12 w-12 rounded border border-border object-cover bg-muted"
+            />
+          )}
+          <a className="underline break-all" href={baseHref}>{file.name}</a>
+          <span className="text-muted-foreground">{file.size.toLocaleString()} bytes · revision {file.handle.version} · {file.createdBy}</span>
+        </div>
+      );
+    })}
   </section>;
 }

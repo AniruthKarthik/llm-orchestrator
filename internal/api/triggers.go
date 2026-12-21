@@ -457,7 +457,7 @@ func (s *Server) handleEventTriggerIngress(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	res, err := s.executor.Reserve(ctx, wf.ID)
+	res, err := s.executor.ReserveExecution(s.Context(), wf.ID)
 	if err != nil {
 		_ = s.store.UpdateTriggerDelivery(ctx, delRec.ID, "", store.TriggerStatusFailed, observer.RedactString(err.Error()))
 		s.writeStoreError(w, err)
@@ -484,4 +484,3 @@ func (s *Server) handleEventTriggerIngress(w http.ResponseWriter, r *http.Reques
 		"workflowId": wf.ID,
 	})
 }
-

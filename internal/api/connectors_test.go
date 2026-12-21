@@ -108,8 +108,15 @@ func TestConnectorConsentHealthRefreshRevokeAndIsolation(t *testing.T) {
 	// Register team grant and delegated grant.
 	teamBody := fmt.Sprintf(`{"id":"gws-team","provider":"google_workspace","grantType":"team","accountLabel":"ops@example.com","authUrl":"https://accounts.google.com/o/oauth2/v2/auth","tokenUrl":%q,"clientId":"cid-1","clientSecretRef":"gws-cs","requestedScopes":["drive.readonly","gmail.send"]}`, tokenSrv.URL)
 	call(op1.Key, "POST", "/api/v1/connectors", teamBody, nil, 201)
+	teamGrant, err := server.store.GetConnectorGrant(t.Context(), "gws-team")
+	if err != nil || teamGrant.CredentialID == "" {
+		t.Fatalf("expected server-assigned credential ID: %v", err)
+	}
 	delBody := fmt.Sprintf(`{"id":"gws-u1","provider":"google_workspace","grantType":"delegated_user","accountLabel":"op1@example.com","authUrl":"https://accounts.google.com/o/oauth2/v2/auth","tokenUrl":%q,"clientId":"cid-2","clientSecretRef":"gws-cs-u","requestedScopes":["drive.readonly"]}`, tokenSrv.URL)
 	call(op1.Key, "POST", "/api/v1/connectors", delBody, nil, 201)
+	call(op2.Key, "POST", "/api/v1/connectors", teamBody, nil, 409)
+	manualCredential := strings.Replace(teamBody, `"id":"gws-team"`, `"id":"new-connector","credentialId":"operator-supplied"`, 1)
+	call(op2.Key, "POST", "/api/v1/connectors", manualCredential, nil, 400)
 
 	// RBAC & team vs delegated-user isolation.
 	call(rd.Key, "POST", "/api/v1/connectors", teamBody, nil, 403)
@@ -174,12 +181,12 @@ func TestConnectorConsentHealthRefreshRevokeAndIsolation(t *testing.T) {
 	if !strings.Contains(refOk.Body.String(), `"token refreshed"`) {
 		t.Fatalf("expected refreshed message, got %s", refOk.Body)
 	}
-	bundle, err := server.vault.ResolveConnectorGrant(t.Context(), "conn-gws-team", "", "google_workspace")
+	bundle, err := server.vault.ResolveConnectorGrant(t.Context(), teamGrant.CredentialID, "", "google_workspace")
 	if err != nil || bundle.AccessToken != "access-secret-refreshed" {
 		t.Fatalf("expected rotated bundle in vault, err=%v", err)
 	}
 	// Wrong owner scope cannot decrypt team bundle.
-	if _, err := server.vault.ResolveConnectorGrant(t.Context(), "conn-gws-team", "op-1", "google_workspace"); err != secrets.ErrDenied {
+	if _, err := server.vault.ResolveConnectorGrant(t.Context(), teamGrant.CredentialID, "op-1", "google_workspace"); err != secrets.ErrDenied {
 		t.Fatalf("expected ErrDenied for mismatched owner scope, got %v", err)
 	}
 
@@ -205,7 +212,7 @@ func TestConnectorConsentHealthRefreshRevokeAndIsolation(t *testing.T) {
 	if !strings.Contains(rev.Body.String(), `"REVOKED"`) {
 		t.Fatalf("expected REVOKED status, got %s", rev.Body)
 	}
-	if _, err := server.vault.ResolveConnectorGrant(t.Context(), "conn-gws-team", "", "google_workspace"); err != secrets.ErrDenied {
+	if _, err := server.vault.ResolveConnectorGrant(t.Context(), teamGrant.CredentialID, "", "google_workspace"); err != secrets.ErrDenied {
 		t.Fatalf("expected revoked credential removed from vault, got %v", err)
 	}
 	call(op1.Key, "POST", "/api/v1/connectors/gws-team/refresh", "", nil, 409)
@@ -263,7 +270,9 @@ func TestConnectorBadTokenResponsesAndDeleteRemovesSecret(t *testing.T) {
 		t.Helper()
 		respMode.Store(mode)
 		c := send("POST", "/api/v1/connectors/gws-err/connect", "", nil, 200)
-		var out struct{ State string `json:"state"` }
+		var out struct {
+			State string `json:"state"`
+		}
 		_ = json.Unmarshal(c.Body.Bytes(), &out)
 		send("GET", "/api/v1/connectors/callback?state="+out.State+"&code=x", "", c.Result().Cookies(), want)
 	}
@@ -272,13 +281,16 @@ func TestConnectorBadTokenResponsesAndDeleteRemovesSecret(t *testing.T) {
 	connectAndCallback(1, 502) // omitted access_token
 	connectAndCallback(2, 502) // redirect rejected
 	connectAndCallback(3, 200) // valid
+	grant, err := server.store.GetConnectorGrant(t.Context(), "gws-err")
+	if err != nil || grant.CredentialID == "" {
+		t.Fatalf("expected server-assigned credential ID: %v", err)
+	}
 
-	if _, err := server.vault.ResolveConnectorGrant(t.Context(), "conn-gws-err", "", "google_workspace"); err != nil {
+	if _, err := server.vault.ResolveConnectorGrant(t.Context(), grant.CredentialID, "", "google_workspace"); err != nil {
 		t.Fatalf("expected vault grant present before delete, got %v", err)
 	}
 	send("DELETE", "/api/v1/connectors/gws-err", "", nil, 204)
-	if _, err := server.vault.ResolveConnectorGrant(t.Context(), "conn-gws-err", "", "google_workspace"); err != secrets.ErrDenied {
+	if _, err := server.vault.ResolveConnectorGrant(t.Context(), grant.CredentialID, "", "google_workspace"); err != secrets.ErrDenied {
 		t.Fatalf("expected vault grant deleted on connector DELETE, got %v", err)
 	}
 }
-

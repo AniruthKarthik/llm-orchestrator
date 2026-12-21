@@ -198,7 +198,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "sheets.update" || task.Name == "sheets.append") {
+	} else if task.Name == "sheets.update" || task.Name == "sheets.append" {
 		desc.Governed = true
 		if task.Options == nil || task.Options.Action == nil {
 			desc.Category = "record"
@@ -239,7 +239,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "drive.mkdir" || task.Name == "drive.upload" || task.Name == "drive.delete") {
+	} else if task.Name == "drive.mkdir" || task.Name == "drive.upload" || task.Name == "drive.delete" {
 		desc.Governed = true
 		if task.Options == nil || task.Options.Action == nil {
 			desc.Category = "file"
@@ -279,7 +279,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "gmail.draft" || task.Name == "gmail.send") {
+	} else if task.Name == "gmail.draft" || task.Name == "gmail.send" {
 		desc.Governed = true
 		gp, err := parseGmailParams(task.Input, task.Name)
 		if err != nil {
@@ -295,11 +295,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			}
 		}
 		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
-			if len(gp.To) > 0 {
-				desc.Destination = "gmail:" + strings.Join(gp.To, ",")
-			} else {
-				desc.Destination = "gmail:draft/" + gp.DraftID
-			}
+			desc.Destination = "gmail:" + strings.Join(gp.To, ",")
 		}
 		bodyPreview := observer.RedactString(gp.Body)
 		if len(bodyPreview) > maxPreviewString {
@@ -311,7 +307,6 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			"cc":          gp.CC,
 			"bcc":         gp.BCC,
 			"subject":     observer.RedactString(gp.Subject),
-			"draftId":     gp.DraftID,
 			"threadId":    gp.ThreadID,
 			"bodyPreview": bodyPreview,
 		}
@@ -322,14 +317,13 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			"bcc":         gp.BCC,
 			"subject":     gp.Subject,
 			"body":        gp.Body,
-			"draftId":     gp.DraftID,
 			"threadId":    gp.ThreadID,
 		}
 		if iteration != nil {
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "docs.create" || task.Name == "docs.edit") {
+	} else if task.Name == "docs.create" || task.Name == "docs.edit" {
 		desc.Governed = true
 		dp, err := parseDocsParams(task.Input, task.Name)
 		if err != nil {
@@ -367,7 +361,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "calendar.create" || task.Name == "calendar.update" || task.Name == "calendar.cancel") {
+	} else if task.Name == "calendar.create" || task.Name == "calendar.update" || task.Name == "calendar.cancel" {
 		cp, err := parseCalendarParams(task.Input, task.Name)
 		if err != nil {
 			return ActionDescriptor{}, err
@@ -415,7 +409,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "slack.post" || task.Name == "slack.notify_approval") {
+	} else if task.Name == "slack.post" || task.Name == "slack.notify_approval" {
 		desc.Governed = true
 		sp, err := parseSlackParams(task.Input, task.Name)
 		if err != nil {
@@ -451,7 +445,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "discord.post" || task.Name == "discord.notify_approval") {
+	} else if task.Name == "discord.post" || task.Name == "discord.notify_approval" {
 		desc.Governed = true
 		dp, err := parseDiscordParams(task.Input, task.Name)
 		if err != nil {
@@ -493,7 +487,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "whatsapp.send_text" || task.Name == "whatsapp.send_template") {
+	} else if task.Name == "whatsapp.send_text" || task.Name == "whatsapp.send_template" {
 		desc.Governed = true
 		wp, err := parseWhatsAppParams(task.Input, task.Name)
 		if err != nil {
@@ -534,7 +528,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && task.Name == "smtp.send" {
+	} else if task.Name == "smtp.send" {
 		desc.Governed = true
 		sp, err := parseSMTPParams(task.Input)
 		if err != nil {
@@ -576,7 +570,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "memory.write" || task.Name == "memory.delete") {
+	} else if task.Name == "memory.write" || task.Name == "memory.delete" {
 		desc.Governed = true
 		if task.Name == "memory.write" {
 			rec, expectedVersion, _, err := parseMemoryWriteParams(task.Input, task)
@@ -630,7 +624,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "knowledge.index" || task.Name == "knowledge.status") {
+	} else if task.Name == "knowledge.index" || task.Name == "knowledge.status" {
 		desc.Governed = true
 		if task.Name == "knowledge.index" {
 			st, _ := task.Input["sourceType"].(string)
@@ -679,7 +673,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && task.Name == "research.collect" {
+	} else if task.Name == "research.collect" {
 		desc.Governed = true
 		rp, err := parseResearchParams(task.Input)
 		if err != nil {
@@ -716,7 +710,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && task.Name == "crm.upsert" {
+	} else if task.Name == "crm.upsert" {
 		desc.Governed = true
 		cp, err := parseCRMParams(task.Input, "crm.upsert")
 		if err != nil {
@@ -753,7 +747,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && task.Name == "social.publish" {
+	} else if task.Name == "social.publish" {
 		desc.Governed = true
 		sp, err := parseSocialParams(task.Input, true)
 		if err != nil {
@@ -789,7 +783,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && task.Name == "automation.invoke" {
+	} else if task.Name == "automation.invoke" {
 		desc.Governed = true
 		ap, err := parseAutomationParams(task.Input)
 		if err != nil {
@@ -820,7 +814,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
-	} else if task.AgentID == "" && task.Provider == "" && task.Name == "sandbox.run" {
+	} else if task.Name == "sandbox.run" {
 		desc.Governed = true
 		sp, err := parseSandboxParams(task.Input)
 		if err != nil {
@@ -860,6 +854,44 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.Name == "image.generate" {
+		desc.Governed = true
+		ip, err := parseImageGenerateParams(task.Input, task.Options)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "file"
+			desc.Operation = "image.generate"
+			desc.Scope = "workspace:" + ws + ":media:generate"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			if ip.Provider != "" {
+				desc.Destination = "provider:" + ip.Provider + "/" + ip.Model
+			} else {
+				desc.Destination = "provider:routed"
+			}
+		}
+		previewData = map[string]any{
+			"provider": ip.Provider,
+			"model":    ip.Model,
+			"name":     ip.Name,
+			"mimeType": ip.MIMEType,
+			"size":     ip.Size,
+			"prompt":   observer.RedactString(ip.Prompt),
+		}
+		digestPayload = map[string]any{
+			"provider": ip.Provider,
+			"model":    ip.Model,
+			"name":     ip.Name,
+			"mimeType": ip.MIMEType,
+			"size":     ip.Size,
+			"prompt":   ip.Prompt,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
 		if task.AgentID != "" && execCtx != nil {
@@ -894,7 +926,11 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 				digestPayload["imageCount"] = len(task.Options.Images)
 				imgDigests := make([]string, len(task.Options.Images))
 				for i, img := range task.Options.Images {
-					sum := sha256.Sum256([]byte(img.MIMEType + ":" + img.Base64))
+					material := img.MIMEType + ":" + img.Base64
+					if img.File != nil {
+						material = fmt.Sprintf("file:%s:%s@%d:%s", img.File.WorkspaceID, img.File.ID, img.File.Version, img.MIMEType)
+					}
+					sum := sha256.Sum256([]byte(material))
 					imgDigests[i] = hex.EncodeToString(sum[:])
 				}
 				digestPayload["images"] = imgDigests

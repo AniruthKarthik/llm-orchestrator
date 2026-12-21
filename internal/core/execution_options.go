@@ -64,7 +64,7 @@ func (p *ModelRoutingPolicy) Validate() error {
 	}
 	for _, capName := range p.RequiredCapabilities {
 		switch strings.ToLower(strings.TrimSpace(capName)) {
-		case "tools", "vision", "streaming", "json", "local":
+		case "tools", "vision", "streaming", "json", "local", "image_generation":
 		default:
 			return fmt.Errorf("unknown required capability %q", capName)
 		}
@@ -174,8 +174,9 @@ type ContextBudget struct {
 }
 
 type ImageInput struct {
-	MIMEType string `json:"mimeType" yaml:"mime_type"`
-	Base64   string `json:"base64" yaml:"base64"`
+	MIMEType string      `json:"mimeType,omitempty" yaml:"mime_type,omitempty"`
+	Base64   string      `json:"base64,omitempty" yaml:"base64,omitempty"`
+	File     *FileHandle `json:"file,omitempty" yaml:"file,omitempty"`
 }
 
 func (o *ExecutionOptions) Clone() *ExecutionOptions {
@@ -183,7 +184,16 @@ func (o *ExecutionOptions) Clone() *ExecutionOptions {
 		return nil
 	}
 	copy := *o
-	copy.Images = append([]ImageInput(nil), o.Images...)
+	if len(o.Images) > 0 {
+		copy.Images = make([]ImageInput, len(o.Images))
+		for i, img := range o.Images {
+			if img.File != nil {
+				fh := *img.File
+				img.File = &fh
+			}
+			copy.Images[i] = img
+		}
+	}
 	if o.ModelPolicy != nil {
 		mp := *o.ModelPolicy
 		mp.RequiredCapabilities = DeepCopyStringSlice(mp.RequiredCapabilities)
@@ -412,6 +422,18 @@ func (i Iteration) Items(output map[string]any) ([]any, error) {
 }
 
 func (i ImageInput) validate() error {
+	if i.File != nil && i.Base64 != "" {
+		return fmt.Errorf("image must specify either inline base64 or a file handle, not both")
+	}
+	if i.File != nil {
+		if i.File.ID == "" || i.File.Version < 1 {
+			return fmt.Errorf("image file handle requires id and version >= 1")
+		}
+		if i.MIMEType != "" && i.MIMEType != "image/jpeg" && i.MIMEType != "image/png" {
+			return fmt.Errorf("only image/jpeg and image/png are supported")
+		}
+		return nil
+	}
 	if i.MIMEType != "image/jpeg" && i.MIMEType != "image/png" {
 		return fmt.Errorf("only image/jpeg and image/png are supported")
 	}

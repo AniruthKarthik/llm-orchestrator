@@ -13,7 +13,7 @@ import (
 func classifyPostgresError(err error) error {
 	switch {
 	case err == nil, errors.Is(err, ErrInvalid), errors.Is(err, ErrConflict),
-		errors.Is(err, ErrNotFound), errors.Is(err, ErrUnavailable), errors.Is(err, context.Canceled):
+		errors.Is(err, ErrNotFound), errors.Is(err, ErrManagedTool), errors.Is(err, ErrUnavailable), errors.Is(err, context.Canceled):
 		return err
 	case errors.Is(err, pgx.ErrNoRows):
 		return fmt.Errorf("%w: %w", ErrNotFound, err)

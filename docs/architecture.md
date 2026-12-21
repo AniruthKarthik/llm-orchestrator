@@ -2,7 +2,7 @@
 
 ## System shape
 
-The server and CLI assemble the same executor and provider contracts. The HTTP service adds sessions, REST resources, an optional PostgreSQL backend, and application-owned shutdown. The browser reads and changes definitions through REST, receives live events over WebSocket, and reconciles audit history through a cursor. [Commands](modules/commands.md) · [API module](modules/api.md)
+The server and CLI assemble the same executor and provider contracts. Self-hosted mode opens a workspace runtime. Shared hosting selects an independent runtime by configured host, with its own store, executor, vault and event bus. The HTTP service adds member roles, built-in sessions, optional OIDC, REST resources and application-owned shutdown. The browser reads and changes definitions through REST, receives live events over WebSocket, and reconciles audit history through a cursor. [Deployment](build-and-deploy.md) · [Commands](modules/commands.md) · [API module](modules/api.md)
 
 ```mermaid
 flowchart LR
@@ -33,4 +33,4 @@ flowchart LR
 
 ## Evidence limits
 
-The supported server model uses one executor owner per PostgreSQL schema. Startup marks unfinished runs interrupted. Multiple active executors, remote workers, retrieval, and chat integrations remain evaluation topics. [Deployment evaluation](operations.md#scoped-ci-workflow-trigger)
+Each PostgreSQL schema has one execution owner and a generation check on execution writes. Startup recovers durably queued work and interrupts work claimed by the prior runtime. External worker claims use the registration's action type, destination grant and deadline. Deployment supplies process isolation. Knowledge search uses the admitted member and current role. Published app downloads require a handle in filtered output and file provenance from the same run. The repository has connector, scheduling, interoperability, retrieval and app paths with fixture coverage and open production acceptance gaps. [Verified checkpoint](../progress.md)

@@ -49,6 +49,7 @@ type ConnectorGrant struct {
 }
 
 type ConnectorStore interface {
+	CreateConnectorGrant(context.Context, ConnectorGrant) (ConnectorGrant, error)
 	PutConnectorGrant(context.Context, ConnectorGrant) (ConnectorGrant, error)
 	GetConnectorGrant(ctx context.Context, id string) (ConnectorGrant, error)
 	ListConnectorGrants(context.Context) ([]ConnectorGrant, error)
@@ -160,6 +161,12 @@ func ValidateConnectorGrant(g *ConnectorGrant) error {
 }
 
 func (m *MemoryStore) PutConnectorGrant(ctx context.Context, g ConnectorGrant) (ConnectorGrant, error) {
+	return m.putConnectorGrant(ctx, g, false)
+}
+func (m *MemoryStore) CreateConnectorGrant(ctx context.Context, g ConnectorGrant) (ConnectorGrant, error) {
+	return m.putConnectorGrant(ctx, g, true)
+}
+func (m *MemoryStore) putConnectorGrant(ctx context.Context, g ConnectorGrant, createOnly bool) (ConnectorGrant, error) {
 	if err := ValidateConnectorGrant(&g); err != nil {
 		return ConnectorGrant{}, err
 	}
@@ -170,6 +177,9 @@ func (m *MemoryStore) PutConnectorGrant(ctx context.Context, g ConnectorGrant) (
 	}
 	now := time.Now().UTC()
 	if prev, ok := m.connectors[g.ID]; ok {
+		if createOnly {
+			return ConnectorGrant{}, ErrConflict
+		}
 		g.CreatedAt = prev.CreatedAt
 		if g.CreatedBy == "" {
 			g.CreatedBy = prev.CreatedBy
@@ -243,7 +253,13 @@ func scanConnectorGrant(row pgx.Row) (ConnectorGrant, error) {
 	return g, nil
 }
 
-func (s *PostgresStore) PutConnectorGrant(ctx context.Context, g ConnectorGrant) (_ ConnectorGrant, storeErr error) {
+func (s *PostgresStore) PutConnectorGrant(ctx context.Context, g ConnectorGrant) (ConnectorGrant, error) {
+	return s.putConnectorGrant(ctx, g, false)
+}
+func (s *PostgresStore) CreateConnectorGrant(ctx context.Context, g ConnectorGrant) (ConnectorGrant, error) {
+	return s.putConnectorGrant(ctx, g, true)
+}
+func (s *PostgresStore) putConnectorGrant(ctx context.Context, g ConnectorGrant, createOnly bool) (_ ConnectorGrant, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	if err := ValidateConnectorGrant(&g); err != nil {
 		return ConnectorGrant{}, err
@@ -277,11 +293,15 @@ func (s *PostgresStore) PutConnectorGrant(ctx context.Context, g ConnectorGrant)
 				last_refreshed_at=EXCLUDED.last_refreshed_at,
 				last_checked_at=EXCLUDED.last_checked_at,
 				updated_at=EXCLUDED.updated_at
-			RETURNING `+connectorColumns,
+ WHERE NOT $20::boolean
+ RETURNING `+connectorColumns,
 			g.ID, g.Provider, g.GrantType, g.OwnerMemberID, g.AccountLabel,
 			g.AuthURL, g.TokenURL, g.ClientID, g.ClientSecretRef, g.CredentialID,
 			reqRaw, grRaw, g.Status, g.HealthMessage, g.ExpiresAt,
-			g.LastRefreshedAt, g.LastCheckedAt, g.CreatedBy, now))
+			g.LastRefreshedAt, g.LastCheckedAt, g.CreatedBy, now, createOnly))
+		if createOnly && errors.Is(err, ErrNotFound) {
+			return ErrConflict
+		}
 		return err
 	})
 	return saved, err
@@ -326,4 +346,3 @@ func (s *PostgresStore) DeleteConnectorGrant(ctx context.Context, id string) (st
 		return err
 	})
 }
-

@@ -16,6 +16,7 @@ type Member struct {
 
 type MemberStore interface {
 	CreateMember(context.Context, Member) error
+	MemberByID(context.Context, string) (Member, error)
 	MemberBySubject(context.Context, string) (Member, error)
 	MemberByDigest(context.Context, string) (Member, error)
 	ListMembers(context.Context) ([]Member, error)
@@ -156,4 +157,23 @@ func (s *PostgresStore) MemberBySubject(ctx context.Context, digest string) (Mem
 	var m Member
 	err := s.pool.QueryRow(ctx, "SELECT id,kind,role,key_digest FROM workspace_members WHERE kind='sso' AND subject_digest=$1", digest).Scan(&m.ID, &m.Kind, &m.Role, &m.KeyDigest)
 	return m, classifyPostgresError(err)
+}
+
+func (m *MemoryStore) MemberByID(ctx context.Context, id string) (Member, error) {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return Member{}, err
+	}
+	member, ok := m.members[id]
+	if !ok {
+		return Member{}, ErrNotFound
+	}
+	return member, nil
+}
+
+func (s *PostgresStore) MemberByID(ctx context.Context, id string) (Member, error) {
+	var member Member
+	err := s.pool.QueryRow(ctx, "SELECT id,kind,role FROM workspace_members WHERE id=$1", id).Scan(&member.ID, &member.Kind, &member.Role)
+	return member, classifyPostgresError(err)
 }

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/secrets"
@@ -136,13 +137,18 @@ func (s *Server) handleConnectors(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "cannot create a delegated grant for another member")
 			return
 		}
+		if req.CredentialID != "" {
+			writeError(w, http.StatusBadRequest, "connector credential ID is assigned by the server")
+			return
+		}
+		req.CredentialID = "conn-" + core.NewID()
 		req.CreatedBy = callerID
 		req.Status = store.ConnectorPending
 		req.GrantedScopes = nil
 		req.ExpiresAt = nil
 		req.LastRefreshedAt = nil
 		req.HealthMessage = "awaiting OAuth consent"
-		saved, err := s.store.PutConnectorGrant(ctx, req)
+		saved, err := s.store.CreateConnectorGrant(ctx, req)
 		if err != nil {
 			s.writeStoreError(w, err)
 			return
@@ -485,6 +491,10 @@ func (s *Server) handleConnectorRefresh(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusForbidden, "cannot refresh another member's delegated grant")
 		return
 	}
+	if g.Status == store.ConnectorPending {
+		writeError(w, http.StatusConflict, "connector must complete consent before refreshing")
+		return
+	}
 	if g.Status == store.ConnectorRevoked {
 		writeError(w, http.StatusConflict, "connector grant is revoked; reconnect required")
 		return
@@ -598,4 +608,3 @@ func (s *Server) handleConnectorRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, s.connectorHealth(r.Context(), saved))
 }
-

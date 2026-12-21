@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -57,44 +56,10 @@ func (e *Executor) findRemoteWorker(ctx context.Context, actionType string) (*re
 }
 
 func validateWorkerDestination(destination string, allowed []string) error {
-	if destination == "" {
-		return nil
+	if !store.WorkerDestinationAllowed(destination, allowed) {
+		return fmt.Errorf("%w: destination %q is not in worker allowlist", ErrNotApplied, destination)
 	}
-	if len(allowed) == 0 {
-		return fmt.Errorf("%w: destination %q is not permitted (empty allowlist)", ErrNotApplied, destination)
-	}
-	target, isURL := parseStrictURL(destination)
-	for _, entry := range allowed {
-		if destination == entry {
-			return nil
-		}
-		if isURL {
-			if prefix, ok := parseStrictURL(entry); ok {
-				pPath, tPath := prefix.EscapedPath(), target.EscapedPath()
-				pathOK := pPath == "" || tPath == pPath ||
-					(strings.HasSuffix(pPath, "/") && strings.HasPrefix(tPath, pPath)) ||
-					strings.HasPrefix(tPath, pPath+"/")
-				if strings.EqualFold(target.Scheme, prefix.Scheme) &&
-					strings.EqualFold(target.Host, prefix.Host) && pathOK {
-					return nil
-				}
-			} else if strings.EqualFold(target.Host, entry) || strings.EqualFold(target.Hostname(), entry) {
-				return nil
-			}
-		}
-	}
-	return fmt.Errorf("%w: destination %q is not in worker allowlist", ErrNotApplied, destination)
-}
-
-func parseStrictURL(raw string) (*url.URL, bool) {
-	if !strings.Contains(raw, "://") {
-		return nil, false
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.Fragment != "" {
-		return nil, false
-	}
-	return u, true
+	return nil
 }
 
 func sanitizeWorkerInput(raw map[string]any) map[string]any {

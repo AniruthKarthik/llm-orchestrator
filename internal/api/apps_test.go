@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -159,7 +160,7 @@ func TestU03PublishedAppIsolationPolicyOutputsArtifactsAndRollback(t *testing.T)
 	// Seed an unrelated operator file that the app must NEVER download.
 	otherFile, err := st.PutFile(context.Background(), store.FileRecord{
 		Handle: core.FileHandle{ID: "secret-doc", WorkspaceID: st.WorkspaceID()},
-		Name: "secret.txt", MediaType: "text/plain", Data: []byte("TOP SECRET"), CreatedBy: "owner", ExpiresAt: time.Now().Add(time.Hour),
+		Name:   "secret.txt", MediaType: "text/plain", Data: []byte("TOP SECRET"), CreatedBy: "owner", ExpiresAt: time.Now().Add(time.Hour),
 	}, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -254,14 +255,54 @@ func TestU03PublishedAppIsolationPolicyOutputsArtifactsAndRollback(t *testing.T)
 		t.Fatalf("expected 404 for foreign run, got %d", r.Code)
 	}
 
-	// Publish v2 with allowArtifacts=false, allowFiles=false, then rollback to v1.
+	// File visibility must also respect the release's output field filter.
 	allowFalse := false
 	rr = appDo(t, h, http.MethodPost, "/api/v1/published-apps", srv.apiKey, map[string]any{
 		"slug": "brief-app", "title": "Brief App v2", "mode": "report",
-		"templateInstanceId": pinnedResp.Instance.ID, "allowArtifacts": allowFalse, "allowFiles": allowFalse,
+		"templateInstanceId": pinnedResp.Instance.ID, "allowArtifacts": allowFalse, "allowedOutputs": []string{"name"},
 	})
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("publish v2: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = appDo(t, h, http.MethodPost, "/api/v1/apps/brief-app/runs", pubResp.AppToken, map[string]any{"inputs": map[string]any{"topic": "Filtered report"}})
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("start v2 run: %d %s", rr.Code, rr.Body.String())
+	}
+	var filteredRun struct{ RunID string }
+	if err := json.Unmarshal(rr.Body.Bytes(), &filteredRun); err != nil {
+		t.Fatal(err)
+	}
+	wait, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := srv.executor.Wait(wait); err != nil {
+		t.Fatal(err)
+	}
+	filteredPath := "/api/v1/apps/brief-app/runs/" + filteredRun.RunID
+	filteredResponse := appDo(t, h, http.MethodGet, filteredPath, pubResp.AppToken, nil)
+	var filteredDetail struct {
+		Files  []any
+		Status string
+	}
+	if err := json.Unmarshal(filteredResponse.Body.Bytes(), &filteredDetail); err != nil {
+		t.Fatal(err)
+	}
+	if filteredResponse.Code != http.StatusOK || filteredDetail.Status != "COMPLETED" || len(filteredDetail.Files) != 0 {
+		t.Fatalf("filtered-out file handles must not appear in v2: %s", filteredResponse.Body)
+	}
+	persisted, err := st.GetRun(wait, filteredRun.RunID)
+	if err != nil || len(persisted.Artifacts) != 1 {
+		t.Fatalf("input fixture produced no file output: %v", err)
+	}
+	handles := make(map[string]core.FileHandle)
+	collectArtifactFileHandles(persisted.Artifacts[0].Data, st.WorkspaceID(), handles)
+	if len(handles) != 1 {
+		t.Fatalf("expected one underlying file handle: %v", handles)
+	}
+	for _, handle := range handles {
+		path := fmt.Sprintf("%s/files/%s/versions/%d", filteredPath, handle.ID, handle.Version)
+		if response := appDo(t, h, http.MethodGet, path, pubResp.AppToken, nil); response.Code != http.StatusForbidden {
+			t.Fatalf("filtered-out file remained downloadable: %d", response.Code)
+		}
 	}
 	rr = appDo(t, h, http.MethodPost, "/api/v1/published-apps/brief-app/rollback", srv.apiKey, map[string]any{})
 	if rr.Code != http.StatusOK {
