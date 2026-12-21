@@ -227,7 +227,7 @@ func docsHTTPError(status int, body []byte, isWrite bool) error {
 	lower := strings.ToLower(string(body))
 	if status == http.StatusConflict || status == http.StatusPreconditionFailed ||
 		(status == http.StatusBadRequest && (strings.Contains(lower, "failed_precondition") || strings.Contains(lower, "requiredrevisionid") || strings.Contains(lower, "revision"))) {
-		return fmt.Errorf("%w: google docs conflict (HTTP %d): document was modified concurrently", store.ErrConflict, status)
+		return fmt.Errorf("%w: %w: google docs conflict (HTTP %d): document was modified concurrently", ErrNotApplied, store.ErrConflict, status)
 	}
 	if status == http.StatusForbidden {
 		return fmt.Errorf("%w: google docs access denied (HTTP 403): insufficient scope or permission removed", ErrNotApplied)

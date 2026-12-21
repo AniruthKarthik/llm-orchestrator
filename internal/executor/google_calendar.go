@@ -291,7 +291,7 @@ func (w calendarWorker) doJSON(ctx context.Context, execCtx *ExecutionContext, t
 		case resp.StatusCode == http.StatusForbidden:
 			herr = fmt.Errorf("%w: google calendar access denied (HTTP 403): insufficient scope or permission removed", ErrNotApplied)
 		case resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusPreconditionFailed:
-			herr = fmt.Errorf("%w: google calendar conflict (HTTP %d): event modified concurrently", store.ErrConflict, resp.StatusCode)
+			herr = fmt.Errorf("%w: %w: google calendar conflict (HTTP %d): event modified concurrently", ErrNotApplied, store.ErrConflict, resp.StatusCode)
 		case isWrite && (resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout):
 			herr = fmt.Errorf("%w: google calendar returned HTTP %d", ErrOutcomeUncertain, resp.StatusCode)
 		default:
@@ -462,3 +462,4 @@ func (w calendarWorker) execCancel(ctx context.Context, execCtx *ExecutionContex
 	w.executor.emitInteropEvent(ctx, execCtx, events.ToolInvoked, task, "google_calendar", dest, p.EventID, "")
 	return map[string]any{"connectorId": p.ConnectorID, "calendarId": p.CalendarID, "eventId": p.EventID, "canceled": true, "sendUpdates": p.SendUpdates}, nil
 }
+

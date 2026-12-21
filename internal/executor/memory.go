@@ -178,7 +178,7 @@ func (w memoryWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 		saved, err := w.executor.store.PutMemory(ctx, rec, expectedVersion)
 		if err != nil {
 			w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "memory", rec.Scope+"/"+rec.Kind+"/"+rec.Key, "", observer.RedactString(err.Error()))
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", ErrNotApplied, err)
 		}
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolInvoked, task, "memory", saved.Scope+"/"+saved.Kind+"/"+saved.Key, saved.ID, "")
 		return map[string]any{"record": saved, "duplicate": false}, nil
@@ -245,7 +245,7 @@ func (w memoryWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 			return nil, fmt.Errorf("%w: agent %q cannot delete private memory for %q", ErrNotApplied, callerAgent, cur.ScopeID)
 		}
 		if err := w.executor.store.DeleteMemory(ctx, id); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %w", ErrNotApplied, err)
 		}
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolInvoked, task, "memory", cur.Scope+"/"+cur.Kind+"/"+cur.Key, id, "")
 		return map[string]any{"deleted": true, "id": id}, nil

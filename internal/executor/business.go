@@ -213,7 +213,7 @@ func (w crmWorker) Execute(ctx context.Context, execCtx *ExecutionContext, task 
 		return nil, fmt.Errorf("%w: crm response echoed credential", ErrOutcomeUncertain)
 	}
 	if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusPreconditionFailed {
-		return nil, fmt.Errorf("%w: crm contact write conflict (HTTP %d): expectedEtag did not match current record", store.ErrConflict, resp.StatusCode)
+		return nil, fmt.Errorf("%w: %w: crm contact write conflict (HTTP %d): expectedEtag did not match current record", ErrNotApplied, store.ErrConflict, resp.StatusCode)
 	}
 	if resp.StatusCode == http.StatusNotFound && !requireWrite {
 		return map[string]any{"connectorId": params.ConnectorID, "found": false, "retrievedAt": time.Now().UTC().Format(time.RFC3339)}, nil

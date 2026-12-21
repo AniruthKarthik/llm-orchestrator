@@ -195,7 +195,7 @@ func driveHTTPError(status int, isWrite bool) error {
 		return fmt.Errorf("%w: google drive access denied (HTTP 403): permission may have been removed", ErrNotApplied)
 	}
 	if status == http.StatusConflict || status == http.StatusPreconditionFailed {
-		return fmt.Errorf("%w: google drive conflict (HTTP %d): file modified concurrently", store.ErrConflict, status)
+		return fmt.Errorf("%w: %w: google drive conflict (HTTP %d): file modified concurrently", ErrNotApplied, store.ErrConflict, status)
 	}
 	if isWrite && (status >= 500 || status == http.StatusRequestTimeout) {
 		return fmt.Errorf("%w: google drive returned HTTP %d", ErrOutcomeUncertain, status)
