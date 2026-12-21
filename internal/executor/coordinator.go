@@ -178,6 +178,12 @@ func (e *Executor) discoverSpecialists(ctx context.Context, req GoalRequest) ([]
 // StartGoal validates bounds, discovers authorized specialists by capability,
 // persists the durable parent run, and launches parallel child runs.
 func (e *Executor) StartGoal(ctx context.Context, req GoalRequest) (GoalPlan, error) {
+	e.mu.RLock()
+	stopping := e.stopping
+	e.mu.RUnlock()
+	if stopping {
+		return GoalPlan{}, ErrShuttingDown
+	}
 	if err := req.normalize(e.store.WorkspaceID()); err != nil {
 		return GoalPlan{}, err
 	}
@@ -243,14 +249,38 @@ func (e *Executor) StartGoal(ctx context.Context, req GoalRequest) (GoalPlan, er
 	baseCtx, cancel := context.WithCancelCause(context.Background())
 	goalCtx, stopTimer := context.WithTimeoutCause(baseCtx, time.Duration(req.TimeoutMs)*time.Millisecond, errGoalTimeout)
 	e.mu.Lock()
+	if e.stopping {
+		e.mu.Unlock()
+		stopTimer()
+		cancel(errGoalCanceled)
+		now := time.Now().UTC()
+		parentWf.Status, parentWf.FinishedAt = store.RunCanceled, &now
+		_ = e.store.FinishRun(ctx, parentWf, store.RunCanceled, "executor is shutting down")
+		return GoalPlan{}, ErrShuttingDown
+	}
 	if e.goalCancels == nil {
 		e.goalCancels = make(map[string]context.CancelCauseFunc)
 	}
+	if e.goalCount == 0 {
+		e.goalsDone = make(chan struct{})
+	}
+	e.goalCount++
 	e.goalCancels[parentRunID] = cancel
 	e.mu.Unlock()
 
 	go func() {
-		defer stopTimer()
+		defer func() {
+			stopTimer()
+			cancel(nil)
+			e.mu.Lock()
+			delete(e.goalCancels, parentRunID)
+			e.goalCount--
+			if e.goalCount == 0 && e.goalsDone != nil {
+				close(e.goalsDone)
+				e.goalsDone = nil
+			}
+			e.mu.Unlock()
+		}()
 		e.runGoal(goalCtx, cancel, parentRunID, wfID, actor, now, req, runInput, selections, missing)
 	}()
 
@@ -280,12 +310,7 @@ func (e *Executor) runGoal(
 	req GoalRequest, runInput *core.RunInput,
 	selections []SpecialistSelection, missing []string,
 ) {
-	defer func() {
-		cancel(nil)
-		e.mu.Lock()
-		delete(e.goalCancels, parentRunID)
-		e.mu.Unlock()
-	}()
+	defer cancel(nil)
 
 	type childOutcome struct {
 		capName string
@@ -393,6 +418,12 @@ func (e *Executor) runGoal(
 						err = cErr
 					} else if sErr := e.claimRun(ctx, childWfRec, []store.TaskRecord{childTaskRec}, actor); sErr != nil {
 						err = sErr
+					} else if req.MaxTokens > 0 && func() bool {
+						mu.Lock()
+						defer mu.Unlock()
+						return totalTokens >= req.MaxTokens
+					}() {
+						err = store.ErrBudgetExhausted
 					} else {
 						childExecCtx := NewExecutionContext(wfID, core.NewArtifactRegistry(), e.memoryRegistry, e.toolRegistry, e.toolPolicy)
 						childExecCtx.requestedBy = actor

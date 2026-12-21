@@ -332,10 +332,27 @@ func (e *Executor) resolveDecisionTarget(ctx context.Context, execCtx *Execution
 				version: override.Version, connectionID: conn.ID, agentID: agentID,
 			}, nil
 		}
+		requiredPrivacy := ""
+		if task.Options != nil && task.Options.ModelPolicy != nil {
+			requiredPrivacy = task.Options.ModelPolicy.Privacy
+		}
 		if override.AgentID != "" {
-			return e.resolveAgentDecisionTarget(ctx, execCtx, task, override.AgentID, override.Version)
+			target, err := e.resolveAgentDecisionTarget(ctx, execCtx, task, override.AgentID, override.Version)
+			if err != nil {
+				return decisionTarget{}, err
+			}
+			if requiredPrivacy == store.PrivacyLocalOnly && target.providerName != "local" {
+				return decisionTarget{}, fmt.Errorf("%w: reviewer agent %q uses cloud provider %q under local_only policy", ErrPrivacyViolation, override.AgentID, target.providerName)
+			}
+			return target, nil
 		}
 		if override.Provider != "" && override.Model != "" {
+			if requiredPrivacy == store.PrivacyLocalOnly && override.Provider != "local" {
+				return decisionTarget{}, fmt.Errorf("%w: reviewer provider %q violates local_only policy", ErrPrivacyViolation, override.Provider)
+			}
+			if requiredPrivacy == store.PrivacyEnterpriseZeroRetention {
+				return decisionTarget{}, fmt.Errorf("%w: reviewer under enterprise_zero_retention must reference an approved connectionId", ErrPrivacyViolation)
+			}
 			var prov providers.Provider
 			var err error
 			if e.managedProviders {

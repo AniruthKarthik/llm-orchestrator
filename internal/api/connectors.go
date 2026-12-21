@@ -552,7 +552,15 @@ func (s *Server) handleConnectorRefresh(w http.ResponseWriter, r *http.Request) 
 		ExpiresAt:    expiresAt,
 		Scopes:       granted,
 	}
+	s.connOAuthMu.Lock()
+	cur, curErr := s.store.GetConnectorGrant(r.Context(), id)
+	if curErr != nil || cur.Status == store.ConnectorRevoked || cur.CredentialID != g.CredentialID {
+		s.connOAuthMu.Unlock()
+		writeError(w, http.StatusConflict, "connector grant was revoked or replaced during refresh")
+		return
+	}
 	if err := s.vault.PutConnectorGrant(r.Context(), g.CredentialID, g.OwnerMemberID, g.Provider, newBundle); err != nil {
+		s.connOAuthMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "failed to rotate connector credentials")
 		return
 	}
@@ -572,6 +580,7 @@ func (s *Server) handleConnectorRefresh(w http.ResponseWriter, r *http.Request) 
 		g.HealthMessage = "token refreshed"
 	}
 	saved, err := s.store.PutConnectorGrant(r.Context(), g)
+	s.connOAuthMu.Unlock()
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -592,6 +601,8 @@ func (s *Server) handleConnectorRevoke(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "cannot revoke another member's delegated grant")
 		return
 	}
+	s.connOAuthMu.Lock()
+	defer s.connOAuthMu.Unlock()
 	if g.CredentialID != "" {
 		_ = s.store.DeleteCredential(r.Context(), g.CredentialID)
 	}

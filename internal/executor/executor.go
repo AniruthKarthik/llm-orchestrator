@@ -56,6 +56,8 @@ type Executor struct {
 	// workflowCancels tracks cancel functions for all in flight workflows.
 	workflowCancels map[string]context.CancelFunc
 	goalCancels     map[string]context.CancelCauseFunc
+	goalCount       int
+	goalsDone       chan struct{}
 	reservations    map[string]*Reservation
 	approvals       map[string]*pendingApproval
 	drained         chan struct{}

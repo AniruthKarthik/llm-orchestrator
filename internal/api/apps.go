@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
@@ -367,20 +369,39 @@ func (s *Server) handleAppRuns(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		runInput := &core.RunInput{Goal: goal, Params: inputs}
-		wfRec, err := s.store.GetWorkflow(ctx, rel.WorkflowID)
+		tv, err := s.store.GetTemplateVersion(ctx, rel.TemplateID, rel.TemplateVersion)
 		if err != nil {
 			s.writeStoreError(w, err)
 			return
 		}
-		tasks, err := s.store.GetWorkflowTasks(ctx, rel.WorkflowID)
-		if err != nil {
-			s.writeStoreError(w, err)
+		if tv.Status != store.VersionPublished {
+			writeError(w, http.StatusConflict, "app release template version is not published")
 			return
 		}
-		wf := store.RecordToWorkflow(wfRec, tasks)
+		var bindings map[string]string
+		if instances, lErr := s.store.ListTemplateInstances(ctx, rel.TemplateID); lErr == nil {
+			for _, inst := range instances {
+				if inst.WorkflowID == rel.WorkflowID {
+					bindings = inst.ConnectionBindings
+					break
+				}
+			}
+		}
+		wfReq := templateSpecToWorkflowRequest(rel.WorkflowID, app.Title, tv.Spec, bindings)
+		def, err := makeDefinition(rel.WorkflowID, wfReq)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "pinned app template definition is invalid")
+			return
+		}
+		wf := store.RecordToWorkflow(def.Workflow, def.Tasks)
 		wf.ResetForRun(false)
 		if err := validateExecutableWorkflow(wf); err != nil {
 			writeError(w, http.StatusBadRequest, "app workflow is not executable")
+			return
+		}
+		curApp, curErr := s.store.GetPublishedApp(ctx, slug)
+		if curErr != nil || curApp.Status != store.AppStatusActive || curApp.ActiveVersion != rel.ReleaseVersion {
+			writeError(w, http.StatusConflict, "app release changed or was revoked before run admission")
 			return
 		}
 		runID := "app-" + core.NewID()
@@ -397,6 +418,12 @@ func (s *Server) handleAppRuns(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.store.RecordAppRun(ctx, store.AppRun{RunID: run.ID, Slug: app.Slug, ReleaseVersion: rel.ReleaseVersion}); err != nil {
+			now := time.Now().UTC()
+			wfRec := store.WorkflowToRecord(wf)
+			wfRec.RunID, wfRec.Status, wfRec.FinishedAt = run.ID, store.RunCanceled, &now
+			pCtx, pCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.store.FinishRun(pCtx, wfRec, store.RunCanceled, "app run registration failed")
+			pCancel()
 			reservation.Release()
 			s.writeStoreError(w, err)
 			return

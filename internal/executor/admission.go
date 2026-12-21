@@ -215,19 +215,29 @@ func (e *Executor) StopAdmission() {
 			reservation.cancel()
 		}
 	}
+	for _, cancelGoal := range e.goalCancels {
+		cancelGoal(errGoalCanceled)
+	}
 }
 
 func (e *Executor) Wait(ctx context.Context) error {
 	e.mu.RLock()
 	done := e.drained
+	goalsDone := e.goalsDone
 	e.mu.RUnlock()
-	if done == nil {
-		return nil
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	if goalsDone != nil {
+		select {
+		case <-goalsDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
+	return nil
 }

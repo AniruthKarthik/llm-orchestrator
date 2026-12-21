@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
@@ -523,6 +524,9 @@ func (s *Server) handleTemplateInstantiate(w http.ResponseWriter, r *http.Reques
 		CreatedBy:          actor,
 	})
 	if err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.store.DeleteWorkflow(cleanupCtx, def.Workflow.ID)
+		cancel()
 		s.writeStoreError(w, err)
 		return
 	}

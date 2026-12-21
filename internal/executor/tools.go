@@ -294,6 +294,9 @@ func (inv governedToolInvoker) Invoke(ctx context.Context, agentID string, task 
 			stop()
 		}
 		inv.emit(ctx, events.ToolFailed, task, agentID, toolName, fullURL, msg)
+		if effectKey != "" {
+			return nil, fmt.Errorf("%w: %s", store.ErrEffectUncertain, msg)
+		}
 		return nil, errors.New(msg)
 	}
 	if secret != "" && strings.Contains(string(rawResp), secret) {
@@ -304,6 +307,9 @@ func (inv governedToolInvoker) Invoke(ctx context.Context, agentID string, task 
 			stop()
 		}
 		inv.emit(ctx, events.ToolFailed, task, agentID, toolName, fullURL, msg)
+		if effectKey != "" {
+			return nil, fmt.Errorf("%w: %s", store.ErrEffectUncertain, msg)
+		}
 		return nil, errors.New(msg)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -316,6 +322,11 @@ func (inv governedToolInvoker) Invoke(ctx context.Context, agentID string, task 
 			persist, stop := persistenceContext(ctx)
 			_, _ = e.store.FinishActionEffect(persist, effectKey, status, "", nil, msg)
 			stop()
+			inv.emit(ctx, events.ToolFailed, task, agentID, toolName, fullURL, msg)
+			if status == store.EffectFailed {
+				return nil, fmt.Errorf("%w: %s", ErrNotApplied, msg)
+			}
+			return nil, fmt.Errorf("%w: %s", store.ErrEffectUncertain, msg)
 		}
 		inv.emit(ctx, events.ToolFailed, task, agentID, toolName, fullURL, msg)
 		return nil, errors.New(msg)
@@ -334,6 +345,8 @@ func (inv governedToolInvoker) Invoke(ctx context.Context, agentID string, task 
 				persist, stop := persistenceContext(ctx)
 				_, _ = e.store.FinishActionEffect(persist, effectKey, store.EffectUncertain, "", nil, msg)
 				stop()
+				inv.emit(ctx, events.ToolFailed, task, agentID, toolName, fullURL, msg)
+				return nil, fmt.Errorf("%w: %s", store.ErrEffectUncertain, msg)
 			}
 			inv.emit(ctx, events.ToolFailed, task, agentID, toolName, fullURL, msg)
 			return nil, errors.New(msg)
