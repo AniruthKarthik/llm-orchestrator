@@ -3,7 +3,61 @@ package core
 import (
 	"context"
 	"sync"
+	"time"
 )
+
+const (
+	MemoryScopeWorkspace = "workspace"
+	MemoryScopeAgent     = "agent"
+
+	MemoryKindResearch = "research"
+	MemoryKindContact  = "contact"
+	MemoryKindDecision = "decision"
+	MemoryKindNote     = "note"
+)
+
+// MemoryProvenance records where a durable domain memory entry originated.
+type MemoryProvenance struct {
+	RunID      string `json:"runId,omitempty"`
+	WorkflowID string `json:"workflowId,omitempty"`
+	TaskID     string `json:"taskId,omitempty"`
+	AgentID    string `json:"agentId,omitempty"`
+	Actor      string `json:"actor,omitempty"`
+	SourceRef  string `json:"sourceRef,omitempty"`
+	SourceURL  string `json:"sourceUrl,omitempty"`
+}
+
+// MemoryRecord is a durable, versioned, tenant-isolated domain memory entry.
+type MemoryRecord struct {
+	ID          string           `json:"id"`
+	WorkspaceID string           `json:"workspaceId,omitempty"`
+	Scope       string           `json:"scope"`
+	ScopeID     string           `json:"scopeId,omitempty"`
+	Kind        string           `json:"kind"`
+	Key         string           `json:"key"`
+	Version     int              `json:"version"`
+	Data        map[string]any   `json:"data"`
+	Tags        []string         `json:"tags,omitempty"`
+	Provenance  MemoryProvenance `json:"provenance"`
+	DedupeHash  string           `json:"dedupeHash,omitempty"`
+	CreatedAt   time.Time        `json:"createdAt"`
+	UpdatedAt   time.Time        `json:"updatedAt"`
+	ExpiresAt   *time.Time       `json:"expiresAt,omitempty"`
+}
+
+// MemoryQuery constrains durable memory retrieval across scopes and retention.
+type MemoryQuery struct {
+	Scope          string
+	ScopeID        string
+	CallerAgentID  string
+	IncludePrivate bool // true only for administrative workspace-owner listings
+	Kind           string
+	Key            string
+	Tag            string
+	DedupeHash     string
+	IncludeExpired bool
+	Limit          int
+}
 
 // MemoryMessage represents a single piece of information in memory.
 type MemoryMessage struct {

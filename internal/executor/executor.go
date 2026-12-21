@@ -129,6 +129,9 @@ func NewExecutor(
 	registry.Register("whatsapp.send_template", whatsAppWorker{executor: exec, operation: "whatsapp.send_template"})
 	registry.Register("imap.poll", mailWorker{executor: exec, operation: "imap.poll"})
 	registry.Register("smtp.send", mailWorker{executor: exec, operation: "smtp.send"})
+	registry.Register("memory.write", memoryWorker{executor: exec, operation: "memory.write"})
+	registry.Register("memory.read", memoryWorker{executor: exec, operation: "memory.read"})
+	registry.Register("memory.delete", memoryWorker{executor: exec, operation: "memory.delete"})
 	return exec
 }
 
@@ -801,6 +804,10 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	}
 	if task.Name == "imap.poll" || task.Name == "smtp.send" {
 		w := mailWorker{executor: e, operation: task.Name}
+		return w.Execute, nil
+	}
+	if task.Name == "memory.write" || task.Name == "memory.read" || task.Name == "memory.delete" {
+		w := memoryWorker{executor: e, operation: task.Name}
 		return w.Execute, nil
 	}
 	registry := e.agentRegistry

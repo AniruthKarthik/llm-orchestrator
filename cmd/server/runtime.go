@@ -23,6 +23,7 @@ type workspaceRuntime struct {
 	prepareRecovery func() (func(), func(), error)
 	srv             *api.Server
 	sup             *executor.Supervisor
+	sched           *executor.Scheduler
 	eb              *events.EventBus
 	handler         http.Handler
 	closeStore      func()
@@ -33,6 +34,9 @@ func (rt *workspaceRuntime) close(ctx context.Context) error {
 	var err error
 	if rt.sup != nil {
 		rt.sup.Stop()
+	}
+	if rt.sched != nil {
+		rt.sched.Stop()
 	}
 	if rt.srv != nil {
 		err = rt.srv.Shutdown(ctx)
@@ -177,7 +181,18 @@ func openRuntime(cfg *config.Config, spec config.Workspace, shared bool) (_ *wor
 		return nil, err
 	}
 	rt.handler = srv.Routes()
-	rt.prepareRecovery = func() (func(), func(), error) { return exec.PrepareQueued(srv.Context()) }
+	sched := executor.NewScheduler(s, exec, 15*time.Second)
+	rt.sched = sched
+	rt.prepareRecovery = func() (func(), func(), error) {
+		start, discard, err := exec.PrepareQueued(srv.Context())
+		if err != nil {
+			return nil, nil, err
+		}
+		return func() {
+			start()
+			sched.Start(srv.Context())
+		}, discard, nil
+	}
 	return rt, nil
 
 }

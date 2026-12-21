@@ -39,6 +39,8 @@ func allowed(role, route string) bool {
 		"GET /api/v1/meta/providers", "GET /api/v1/ws", "GET /api/v1/approvals", "GET /api/v1/effects",
 		"GET /api/v1/models/connections", "GET /api/v1/models/connections/{id}", "POST /api/v1/models/route",
 		"GET /api/v1/connectors", "GET /api/v1/connectors/{id}", "GET /api/v1/connectors/{id}/health",
+		"GET /api/v1/memories", "GET /api/v1/memories/{id}",
+		"GET /api/v1/schedules", "GET /api/v1/schedules/{id}", "GET /api/v1/schedules/{id}/deliveries",
 		"GET /api/v1/metrics/export", "GET /api/v1/alerts", "GET /api/v1/budget",
 		"GET /api/v1/catalog/skills", "GET /api/v1/catalog/skills/{id}/versions", "GET /api/v1/catalog/skills/{id}/versions/{version}",
 		"GET /api/v1/catalog/agents", "GET /api/v1/catalog/agents/{id}/versions", "GET /api/v1/catalog/agents/{id}/versions/{version}",
@@ -48,14 +50,18 @@ func allowed(role, route string) bool {
 	case "POST /api/v1/files", "PUT /api/v1/files/{id}", "DELETE /api/v1/files/{id}", "POST /api/v1/workflows", "PUT /api/v1/workflows/{id}", "DELETE /api/v1/workflows/{id}",
 		"POST /api/v1/catalog/skills", "POST /api/v1/catalog/skills/{id}/versions/{version}/publish",
 		"POST /api/v1/catalog/agents", "POST /api/v1/catalog/agents/{id}/versions/{version}/publish",
-		"PUT /api/v1/tools/{name}", "DELETE /api/v1/tools/{name}":
+		"PUT /api/v1/tools/{name}", "DELETE /api/v1/tools/{name}",
+		"POST /api/v1/memories", "PUT /api/v1/memories/{id}", "DELETE /api/v1/memories/{id}":
 		return role == "builder"
 	case executeWorkflowRoute, "POST /api/v1/executions/{runID}/resume", "POST /api/v1/executions/{runID}/cancel",
 		"POST /api/v1/a2a/tasks", "POST /api/v1/a2a/tasks/{runID}/cancel", "POST /api/v1/a2a/tasks/{runID}/resume",
 		"POST /api/v1/goals", "POST /api/v1/goals/{runID}/cancel",
 		"POST /api/v1/decisions/evaluate",
 		"POST /api/v1/connectors", "DELETE /api/v1/connectors/{id}",
-		"POST /api/v1/connectors/{id}/connect", "POST /api/v1/connectors/{id}/refresh", "POST /api/v1/connectors/{id}/revoke":
+		"POST /api/v1/connectors/{id}/connect", "POST /api/v1/connectors/{id}/refresh", "POST /api/v1/connectors/{id}/revoke",
+		"POST /api/v1/memories/prune",
+		"POST /api/v1/schedules", "PUT /api/v1/schedules/{id}", "DELETE /api/v1/schedules/{id}",
+		"POST /api/v1/schedules/{id}/pause", "POST /api/v1/schedules/{id}/resume", "POST /api/v1/schedules/{id}/trigger":
 		return role == "operator"
 	case "POST /api/v1/workflows/{id}/tasks/{taskID}/approve", "POST /api/v1/workflows/{id}/tasks/{taskID}/reject", "POST /api/v1/effects/{key}/resolve":
 		return role == "approver"

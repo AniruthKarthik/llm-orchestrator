@@ -21,6 +21,8 @@ type Store interface {
 	ModelConnectionStore
 	ConnectorStore
 	ChannelStore
+	DomainMemoryStore
+	ScheduleStore
 	MemberStore
 	CredentialStore
 	ReadMetrics(context.Context) (Metrics, error)

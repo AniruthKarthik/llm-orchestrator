@@ -28,7 +28,10 @@ type MemoryStore struct {
 	connectors        map[string]ConnectorGrant
 	channelIdentities map[string]ChannelIdentity
 	channelDeliveries map[string]string
-	credentials       map[string][]byte
+	domainMemories     map[string]core.MemoryRecord
+	schedules          map[string]ScheduleRecord
+	scheduleDeliveries map[string]ScheduleDelivery
+	credentials        map[string][]byte
 	members       map[string]Member
 	workspace     string
 	eventSequence int64
@@ -68,7 +71,10 @@ func NewMemoryStore() *MemoryStore {
 		connectors:        make(map[string]ConnectorGrant),
 		channelIdentities: make(map[string]ChannelIdentity),
 		channelDeliveries: make(map[string]string),
-		credentials:       make(map[string][]byte),
+		domainMemories:     make(map[string]core.MemoryRecord),
+		schedules:          make(map[string]ScheduleRecord),
+		scheduleDeliveries: make(map[string]ScheduleDelivery),
+		credentials:        make(map[string][]byte),
 		members:     make(map[string]Member),
 		workspace:   DefaultWorkspace,
 		tokenTotals: make(map[string]TokenTotals),

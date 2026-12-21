@@ -546,6 +546,60 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "memory.write" || task.Name == "memory.delete") {
+		desc.Governed = true
+		if task.Name == "memory.write" {
+			rec, expectedVersion, _, err := parseMemoryWriteParams(task.Input, task)
+			if err != nil {
+				return ActionDescriptor{}, err
+			}
+			if task.Options == nil || task.Options.Action == nil {
+				desc.Category = "record"
+				desc.Operation = "memory.write"
+				desc.Scope = "workspace:" + ws + ":memory:" + rec.Scope
+			}
+			if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+				dest := "memory:" + rec.Scope
+				if rec.ScopeID != "" {
+					dest += "/" + rec.ScopeID
+				}
+				desc.Destination = dest + "/" + rec.Kind + "/" + rec.Key
+			}
+			previewData = map[string]any{
+				"scope":           rec.Scope,
+				"scopeId":         rec.ScopeID,
+				"kind":            rec.Kind,
+				"key":             rec.Key,
+				"expectedVersion": expectedVersion,
+				"tags":            rec.Tags,
+			}
+			digestPayload = map[string]any{
+				"scope":           rec.Scope,
+				"scopeId":         rec.ScopeID,
+				"kind":            rec.Kind,
+				"key":             rec.Key,
+				"expectedVersion": expectedVersion,
+				"data":            rec.Data,
+				"tags":            rec.Tags,
+			}
+		} else {
+			id, _ := task.Input["id"].(string)
+			id = strings.TrimSpace(id)
+			if task.Options == nil || task.Options.Action == nil {
+				desc.Category = "record"
+				desc.Operation = "memory.delete"
+				desc.Scope = "workspace:" + ws + ":memory:delete"
+			}
+			if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+				desc.Destination = "memory:id/" + id
+			}
+			previewData = map[string]any{"id": id}
+			digestPayload = map[string]any{"id": id}
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
 		if task.AgentID != "" && execCtx != nil {
