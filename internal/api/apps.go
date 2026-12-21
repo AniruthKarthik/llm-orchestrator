@@ -499,8 +499,20 @@ func collectArtifactFileHandles(v any, workspaceID string, out map[string]core.F
 	if v == nil {
 		return
 	}
+	if s, isStr := v.(string); isStr {
+		trimmed := strings.TrimSpace(s)
+		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+			var decoded any
+			if json.Unmarshal([]byte(trimmed), &decoded) == nil {
+				v = decoded
+			}
+		}
+	}
 	if _, isMap := v.(map[string]any); !isMap {
 		if _, isSlice := v.([]any); !isSlice {
+			if _, isStr := v.(string); isStr {
+				return
+			}
 			raw, err := json.Marshal(v)
 			if err != nil {
 				return

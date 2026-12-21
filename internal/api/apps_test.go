@@ -225,6 +225,12 @@ func TestU03PublishedAppIsolationPolicyOutputsArtifactsAndRollback(t *testing.T)
 	if !strings.Contains(bodyStr, "[REDACTED]") {
 		t.Fatalf("expected bearer token redaction in summary, got %s", bodyStr)
 	}
+	// JSON-string-encoded artifact containing a file handle is extracted cleanly.
+	jsonHandles := make(map[string]core.FileHandle)
+	collectArtifactFileHandles(`{"file":{"id":"f-str","version":2,"workspaceId":"default"}}`, "default", jsonHandles)
+	if _, ok := jsonHandles["f-str@2"]; !ok {
+		t.Fatalf("expected JSON-string file handle extraction, got %+v", jsonHandles)
+	}
 
 	// App downloads its OWN referenced file (200, nosniff, sandbox CSP).
 	if len(detail.Files) != 1 {

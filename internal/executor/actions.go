@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -26,6 +27,27 @@ const (
 	maxPreviewString   = 160
 	maxReasonLen       = 512
 )
+
+func redactPreviewURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return observer.RedactString(raw)
+	}
+	u.User = nil
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			lower := strings.ToLower(k)
+			if strings.Contains(lower, "token") || strings.Contains(lower, "secret") ||
+				strings.Contains(lower, "key") || strings.Contains(lower, "sig") ||
+				strings.Contains(lower, "pass") || strings.Contains(lower, "auth") {
+				q.Set(k, "[REDACTED]")
+			}
+		}
+		u.RawQuery = q.Encode()
+	}
+	return observer.RedactString(u.String())
+}
 
 var (
 	ErrApprovalExpired     = store.ErrApprovalExpired
@@ -784,7 +806,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 		cleanPayload, _ := redactMemoryValue(ap.Payload).(map[string]any)
 		previewData = map[string]any{
 			"provider":      ap.Provider,
-			"webhookUrl":    ap.WebhookURL,
+			"webhookUrl":    redactPreviewURL(ap.WebhookURL),
 			"correlationId": ap.CorrelationID,
 			"payload":       cleanPayload,
 		}
@@ -819,13 +841,21 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 		previewData = map[string]any{
 			"kind":                sp.Kind,
 			"workerId":            sp.WorkerID,
+			"fixtureUrl":          redactPreviewURL(sp.FixtureURL),
+			"method":              sp.Method,
+			"action":              sp.Action,
+			"allowedHosts":        sp.AllowedHosts,
+			"allowHighRiskWrites": sp.AllowHighRiskWrites,
+		}
+		digestPayload = map[string]any{
+			"kind":                sp.Kind,
+			"workerId":            sp.WorkerID,
 			"fixtureUrl":          sp.FixtureURL,
 			"method":              sp.Method,
 			"action":              sp.Action,
 			"allowedHosts":        sp.AllowedHosts,
 			"allowHighRiskWrites": sp.AllowHighRiskWrites,
 		}
-		digestPayload = previewData
 		if iteration != nil {
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
