@@ -18,3 +18,4 @@ CREATE TABLE domain_memories (
 
 CREATE INDEX domain_memories_lookup_idx
     ON domain_memories (scope, scope_id, kind, updated_at DESC);
+

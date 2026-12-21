@@ -16,3 +16,4 @@ CREATE TABLE coordination_handoffs (
 );
 CREATE INDEX coordination_handoffs_parent_idx ON coordination_handoffs (parent_run_id, created_at);
 CREATE INDEX coordination_handoffs_child_idx ON coordination_handoffs (child_run_id);
+

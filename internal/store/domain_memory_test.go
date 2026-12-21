@@ -111,3 +111,4 @@ func TestDomainMemoryScopesConflictsRetentionAndTwoTenantIsolation(t *testing.T)
 		t.Fatalf("deleted record must return ErrNotFound, got %v", err)
 	}
 }
+

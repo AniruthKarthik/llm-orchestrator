@@ -130,3 +130,4 @@ func TestAutomationBridgeAndSandboxIsolationBoundsCancellation(t *testing.T) {
 		t.Fatalf("expected fast cancellation, got err=%v elapsed=%v", err, time.Since(start))
 	}
 }
+

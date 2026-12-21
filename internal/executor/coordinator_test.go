@@ -172,3 +172,4 @@ func TestGoalCoordinationPostgresEndToEnd(t *testing.T) {
 	}
 	_ = fmt.Sprintf("%s", plan.RunID)
 }
+

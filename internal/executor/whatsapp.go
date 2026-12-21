@@ -422,3 +422,4 @@ func (w whatsAppWorker) Execute(ctx context.Context, execCtx *ExecutionContext, 
 		"operation":     w.operation,
 	}, nil
 }
+

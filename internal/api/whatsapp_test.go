@@ -163,3 +163,4 @@ func TestWhatsAppWebhookVerifyStatusesRBACAndDedup(t *testing.T) {
 	afterRev := wrapMsg("PN-OPS", fmt.Sprintf(`{"id":"m-after","from":"15550002222","type":"text","text":{"body":"status %s"}}`, pending[0].RunID))
 	sendWA(signWhatsApp(appSecret, afterRev), afterRev, 403)
 }
+

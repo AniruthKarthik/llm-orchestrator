@@ -242,3 +242,4 @@ func (w slackWorker) Execute(ctx context.Context, execCtx *ExecutionContext, tas
 		"operation":   w.operation,
 	}, nil
 }
+

@@ -55,3 +55,4 @@ func (s *Server) handleCancelGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "canceling", "runId": runID})
 }
+

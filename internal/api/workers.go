@@ -172,3 +172,4 @@ func (s *Server) handleWorkerResult(w http.ResponseWriter, r *http.Request) {
 		"duplicate": duplicate,
 	})
 }
+

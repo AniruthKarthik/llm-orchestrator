@@ -147,3 +147,4 @@ func TestSocialCapabilitiesPaginationAttributionAndUnavailableRefusals(t *testin
 		t.Fatalf("expected sanitized secret echo error, got %v", err)
 	}
 }
+

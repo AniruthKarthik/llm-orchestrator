@@ -194,3 +194,4 @@ export function KnowledgePanel({ canManage }: { canManage: boolean }) {
     </section>
   );
 }
+

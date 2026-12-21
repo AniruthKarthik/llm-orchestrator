@@ -84,3 +84,4 @@ func TestKnowledgeWorkersIndexSheetsFileRedactAndSearch(t *testing.T) {
 		t.Fatalf("revoked knowledge doc still returned: %#v", srRev.Output)
 	}
 }
+

@@ -26,3 +26,4 @@ CREATE TABLE knowledge_chunks (
 );
 
 CREATE INDEX knowledge_chunks_doc_idx ON knowledge_chunks (document_id, chunk_index);
+

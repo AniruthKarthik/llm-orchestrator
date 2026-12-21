@@ -236,3 +236,4 @@ func TestGmailSearchFetchClassifyDraftSendScopesAndRecovery(t *testing.T) {
 		t.Fatalf("changing recipient must change ParamDigest and Destination: d1=%+v d2=%+v", d1, d2)
 	}
 }
+

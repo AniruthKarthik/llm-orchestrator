@@ -332,3 +332,4 @@ func (s *Server) handleWhatsAppEvents(w http.ResponseWriter, r *http.Request) {
 		"statuses": statusResults,
 	})
 }
+

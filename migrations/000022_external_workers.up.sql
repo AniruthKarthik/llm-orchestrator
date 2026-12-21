@@ -33,3 +33,4 @@ CREATE TABLE worker_assignments (
 CREATE INDEX worker_assignments_queue_idx ON worker_assignments (action_type, status, created_at);
 CREATE INDEX worker_assignments_worker_idx ON worker_assignments (worker_id, status);
 CREATE INDEX worker_assignments_run_idx ON worker_assignments (run_id);
+

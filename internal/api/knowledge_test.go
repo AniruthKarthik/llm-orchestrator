@@ -80,3 +80,4 @@ func TestKnowledgeAPIPermissionsCitationsStaleNoEvidenceAndTwoTenants(t *testing
 	call(hA, bd.Key, "DELETE", "/api/v1/knowledge/documents/"+pub.ID, "", 204)
 	call(hA, rd.Key, "GET", "/api/v1/knowledge/documents/"+pub.ID, "", 404)
 }
+

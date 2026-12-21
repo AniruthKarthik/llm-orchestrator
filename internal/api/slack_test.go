@@ -129,3 +129,4 @@ func TestSlackSignedEventsIdentityMappingRBACAndDedup(t *testing.T) {
 	afterRev := `{"event_id":"ev-after","user_id":"U-APP","channel_id":"C-OPS","command":"status","runId":"missing"}`
 	sendSlack(nowTS, signSlack(signingSecret, nowTS, afterRev), afterRev, 403)
 }
+

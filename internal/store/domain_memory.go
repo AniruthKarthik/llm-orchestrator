@@ -413,3 +413,4 @@ func (s *PostgresStore) PruneExpiredMemories(ctx context.Context, now time.Time)
 	})
 	return n, err
 }
+

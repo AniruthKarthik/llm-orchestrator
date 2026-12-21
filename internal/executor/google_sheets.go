@@ -398,3 +398,4 @@ func (w sheetsWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 	out["rowCount"] = len(params.Values)
 	return out, nil
 }
+

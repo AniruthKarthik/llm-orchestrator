@@ -205,3 +205,4 @@ func TestWhatsAppTextTemplateRestrictionsAndGovernance(t *testing.T) {
 		t.Fatalf("expected sanitized secret-echo error, got %v", err)
 	}
 }
+
