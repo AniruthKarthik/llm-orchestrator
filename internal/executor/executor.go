@@ -946,7 +946,7 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	invoker := governedToolInvoker{executor: e, execCtx: execCtx}
 	if len(ids) == 1 && execCtx != nil && (execCtx.runInput != nil || len(execCtx.pinnedSkills) > 0) {
 		if baseAgent, found := registry.Get(ids[0]); found {
-			cloned := *baseAgent
+			cloned := baseAgent.Clone()
 			var extra strings.Builder
 			if cloned.SystemPrompt != "" {
 				extra.WriteString(cloned.SystemPrompt)
@@ -974,7 +974,7 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 			}
 			cloned.SystemPrompt = extra.String()
 			localReg := agents.NewAgentRegistry()
-			if err := localReg.Register(&cloned); err == nil {
+			if err := localReg.Register(cloned); err == nil {
 				registry = localReg
 			}
 		}

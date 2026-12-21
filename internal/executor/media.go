@@ -143,7 +143,7 @@ func hydrateTaskImageHandles(ctx context.Context, st store.Store, task *core.Tas
 		return task, nil
 	}
 
-	cloned := *task
+	cloned := task.Snapshot()
 	opts := task.Options.Clone()
 	if opts == nil {
 		opts = &core.ExecutionOptions{}
@@ -186,7 +186,7 @@ func hydrateTaskImageHandles(ctx context.Context, st store.Store, task *core.Tas
 	}
 	opts.Images = resolved
 	cloned.Options = opts
-	return &cloned, nil
+	return cloned, nil
 }
 
 type imageGenerateWorker struct {

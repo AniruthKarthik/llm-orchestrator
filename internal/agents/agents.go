@@ -40,6 +40,27 @@ type Agent struct {
 	mu sync.RWMutex
 }
 
+// Clone returns a copy of the agent definition with a fresh mutex.
+func (a *Agent) Clone() *Agent {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return &Agent{
+		ID:           a.ID,
+		Name:         a.Name,
+		Description:  a.Description,
+		Role:         a.Role,
+		SystemPrompt: a.SystemPrompt,
+		Model:        a.Model,
+		Provider:     a.Provider,
+		Tools:        core.DeepCopyStringSlice(a.Tools),
+		Config:       core.DeepCopyMap(a.Config),
+		Memory:       a.Memory,
+	}
+}
+
 // AgentRegistry manages agent definitions.
 type AgentRegistry struct {
 	agents map[string]*Agent

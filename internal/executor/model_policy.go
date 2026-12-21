@@ -480,13 +480,13 @@ func (e *Executor) executeRoutedAgent(
 			}
 			continue
 		}
-		cloned := *baseAgent
+		cloned := baseAgent.Clone()
 		cloned.Provider = conn.Provider
 		if cloned.Model == "" && len(conn.Models) > 0 {
 			cloned.Model = conn.Models[0]
 		}
 		localReg := agents.NewAgentRegistry()
-		_ = localReg.Register(&cloned)
+		_ = localReg.Register(cloned)
 
 		taskCopy := task.Snapshot()
 		opts := taskCopy.Options.Clone()

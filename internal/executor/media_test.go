@@ -150,9 +150,9 @@ func TestM01ImageHandlesGenerationChainingPoliciesAndGovernance(t *testing.T) {
 	d1, _ := exec.describeAction(ctx, nil, testWorkflow(t, "wf-m01-d", tDirect), tDirect, tDirect.Input, nil)
 	fhV2 := fhRaw
 	fhV2.Version = 2
-	tDirect2 := *tDirect
+	tDirect2 := tDirect.Snapshot()
 	tDirect2.Options = &core.ExecutionOptions{Credential: "cred-img", Images: []core.ImageInput{{File: &fhV2}}}
-	d2, _ := exec.describeAction(ctx, nil, testWorkflow(t, "wf-m01-d", &tDirect2), &tDirect2, tDirect2.Input, nil)
+	d2, _ := exec.describeAction(ctx, nil, testWorkflow(t, "wf-m01-d", tDirect2), tDirect2, tDirect2.Input, nil)
 	if d1.ParamDigest == d2.ParamDigest {
 		t.Fatal("expected ParamDigest to change when image file handle version changes")
 	}
