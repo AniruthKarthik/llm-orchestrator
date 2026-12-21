@@ -367,17 +367,17 @@ function WorkflowBuilderPageInner() {
   const addChildNode = useCallback(function addChild(parentId: string) {
     setNodes((nds) => {
       const parent = nds.find((n) => n.id === parentId);
-      // Default: 180px below parent, same X
-      const baseX = parent ? parent.position.x : 250;
-      const baseY = parent ? parent.position.y + 180 : 300;
+      // Default: 320px right of parent, same Y (left-to-right flow)
+      const baseX = parent ? parent.position.x + 320 : 250;
+      const baseY = parent ? parent.position.y : 200;
 
-      // Shift right until there's free space
-      let cx = baseX;
-      const cy = baseY;
-      const STEP = 290;
+      // Shift down until there's free space
+      const cx = baseX;
+      let cy = baseY;
+      const STEP = 170;
       for (let attempt = 0; attempt < 8; attempt++) {
         if (isFreeSpace(cx, cy, nds)) break;
-        cx += STEP;
+        cy += STEP;
       }
 
       const childId = `task-${Date.now()}`;
@@ -437,34 +437,58 @@ function WorkflowBuilderPageInner() {
       const taskMap = wf.tasks || {};
       const taskArray = Object.values(taskMap);
 
-      // Simple auto-layout: horizontal flow
-      const newNodes: Node[] = taskArray.map((task, index) => ({
-        id: task.id as string,
-        type: 'task',
-        position: { x: (index % 4) * 300 + 50, y: Math.floor(index / 4) * 200 + 50 },
-        data: {
-          label: task.name,
-          description: task.description,
-          status: task.status || 'PENDING',
-          config: task.input ?? {},
-          agentId: task.agentId && !task.agentId.startsWith('generated-') ? task.agentId : '',
-          provider: task.provider || '',
-          model: task.model || '',
-          systemPrompt: ((task.input as Record<string, unknown>)?.system_prompt as string) || '',
-          maxRetries: Number(
-            (task.retryPolicy as Record<string, unknown> | undefined)?.maxRetries ??
-            (task.retryPolicy as Record<string, unknown> | undefined)?.MaxRetries ??
-            0
-          ),
-          timeoutMs: (task.timeout ?? 0) / 1_000_000,
-          failurePolicy: task.failurePolicy,
-          outputSchema: task.outputSchema,
-          options: task.options,
-          requiresApproval: Boolean(task.requiresApproval),
-          onDelete: deleteTask,
-          onAddChild: addChildNode,
-        },
-      }));
+      // Deterministic topological layout so dependencies flow cleanly left-to-right
+      const idSet = new Set(taskArray.map((t) => String(t.id)));
+      const levelById = new Map<string, number>();
+      const visiting = new Set<string>();
+      const getLevel = (taskId: string): number => {
+        if (levelById.has(taskId)) return levelById.get(taskId)!;
+        if (visiting.has(taskId)) return 0;
+        visiting.add(taskId);
+        const task = taskMap[taskId];
+        const deps = ((task?.dependencies as string[]) || []).filter((d) => idSet.has(d));
+        const lvl = deps.length === 0 ? 0 : 1 + Math.max(...deps.map(getLevel));
+        visiting.delete(taskId);
+        levelById.set(taskId, lvl);
+        return lvl;
+      };
+      const rowCounts = new Map<number, number>();
+      const sortedTasks = [...taskArray].sort((a, b) => {
+        const diff = getLevel(String(a.id)) - getLevel(String(b.id));
+        return diff !== 0 ? diff : String(a.id).localeCompare(String(b.id));
+      });
+      const newNodes: Node[] = sortedTasks.map((task) => {
+        const col = getLevel(String(task.id));
+        const row = rowCounts.get(col) ?? 0;
+        rowCounts.set(col, row + 1);
+        return {
+          id: task.id as string,
+          type: 'task',
+          position: { x: col * 320 + 60, y: row * 170 + 80 },
+          data: {
+            label: task.name,
+            description: task.description,
+            status: task.status || 'PENDING',
+            config: task.input ?? {},
+            agentId: task.agentId && !task.agentId.startsWith('generated-') ? task.agentId : '',
+            provider: task.provider || '',
+            model: task.model || '',
+            systemPrompt: ((task.input as Record<string, unknown>)?.system_prompt as string) || '',
+            maxRetries: Number(
+              (task.retryPolicy as Record<string, unknown> | undefined)?.maxRetries ??
+              (task.retryPolicy as Record<string, unknown> | undefined)?.MaxRetries ??
+              0
+            ),
+            timeoutMs: (task.timeout ?? 0) / 1_000_000,
+            failurePolicy: task.failurePolicy,
+            outputSchema: task.outputSchema,
+            options: task.options,
+            requiresApproval: Boolean(task.requiresApproval),
+            onDelete: deleteTask,
+            onAddChild: addChildNode,
+          },
+        };
+      });
 
       const newEdges: Edge[] = [];
       taskArray.forEach((task) => {
@@ -635,32 +659,31 @@ function WorkflowBuilderPageInner() {
   };
 
   return (
-    <div style={{ height: 'calc(100vh - 3rem)' }} className="w-full flex flex-col">
-      {/* Top Toolbar */}
-      <div className="h-12 border-b border-border bg-card px-4 flex items-center justify-between z-10 shrink-0 shadow-sm">
-        <div className="flex items-center gap-2">
+    <div className="flex-1 min-h-[540px] h-full w-full flex flex-col">
+      {/* Studio Sub-Toolbar (centered architectural drafting controls) */}
+      <div className="min-h-13 border-b border-border bg-card/90 backdrop-blur-md px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-3 z-10 shrink-0 shadow-[0_4px_14px_-10px_rgba(25,23,20,0.22)]">
+        <div className="flex items-center gap-2.5 min-w-0">
           <button
             onClick={() => navigate('/workflows')}
-            className="p-1.5 hover:bg-secondary rounded text-muted-foreground transition-colors mr-2"
+            aria-label="Back to workflows"
+            className="p-1.5 hover:bg-secondary rounded-md border border-border-strong/80 bg-background text-muted-foreground hover:text-foreground transition-colors shadow-2xs"
           >
-            <ArrowLeft size={16} />
+            <ArrowLeft size={14} />
           </button>
-          <div className="flex items-center gap-3">
-            <input
-              value={workflowName}
-              onChange={(e) => setWorkflowName(e.target.value)}
-              className="bg-transparent font-semibold text-sm focus:outline-none focus:ring-1 focus:ring-primary rounded px-1.5 py-0.5 w-[200px]"
-              placeholder="Workflow Name"
-            />
-            <span className="text-xs text-muted-foreground bg-secondary px-1.5 py-0.5 rounded font-mono">
-              {savedWorkflowId && id !== 'new' ? savedWorkflowId : 'Draft'}
-            </span>
-          </div>
+          <input
+            value={workflowName}
+            onChange={(e) => setWorkflowName(e.target.value)}
+            className="bg-transparent font-display text-xl font-medium text-foreground focus:outline-none focus:bg-background focus:ring-1 focus:ring-primary rounded-sm px-2 py-0.5 w-[220px] sm:w-[270px]"
+            placeholder="Workflow Name"
+          />
+          <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-warning-text bg-gold-soft border border-gold-border px-2 py-0.5 rounded-sm">
+            {savedWorkflowId && id !== 'new' ? savedWorkflowId : 'Draft'}
+          </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {saveError && (
-            <div role="alert" className="flex items-center gap-1.5 text-xs text-red-600 bg-red-50 border border-red-200 rounded px-2 py-1 max-w-[260px]">
+            <div role="alert" className="flex items-center gap-1.5 text-xs text-danger-text bg-danger-bg border border-danger-border rounded-md px-2.5 py-1 max-w-[260px]">
               <AlertCircle size={12} className="shrink-0" />
               <span className="truncate">{saveError}</span>
             </div>
@@ -669,10 +692,10 @@ function WorkflowBuilderPageInner() {
             <div
               role="status"
               className={cn(
-                'flex items-center gap-1.5 text-xs rounded px-2 py-1 border max-w-[280px]',
+                'flex items-center gap-1.5 text-xs rounded-md px-2.5 py-1 border max-w-[280px] font-medium',
                 validationBanner.ok
-                  ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
-                  : 'text-red-600 bg-red-50 border-red-200'
+                  ? 'text-success-text bg-success-bg border-success-border'
+                  : 'text-danger-text bg-danger-bg border-danger-border'
               )}
             >
               {validationBanner.ok ? <CheckCircle2 size={12} className="shrink-0" /> : <AlertCircle size={12} className="shrink-0" />}
@@ -725,7 +748,7 @@ function WorkflowBuilderPageInner() {
           <button
             onClick={handleExecute}
             disabled={isExecuting || !savedWorkflowId || id === 'new'}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
+            className="btn-primary flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all disabled:opacity-50"
             title={(!savedWorkflowId || id === 'new') ? 'Save the workflow first' : 'Execute workflow'}
           >
             {isExecuting ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
@@ -735,7 +758,7 @@ function WorkflowBuilderPageInner() {
       </div>
 
       {loadError && (
-        <div className="bg-red-500/10 border-b border-red-500/20 px-4 py-2 flex items-center gap-2 text-red-600 text-xs">
+        <div className="bg-danger-bg border-b border-danger-border px-4 py-2 flex items-center gap-2 text-danger-text text-xs">
           <AlertCircle size={14} />
           <span>{loadError}</span>
           <button onClick={() => id && loadWorkflow(id)} className="ml-auto font-medium hover:underline">
@@ -803,9 +826,9 @@ function WorkflowBuilderPageInner() {
         </div>
       )}
 
-      <div className="flex-1 flex overflow-hidden">
-        {/* Canvas Area */}
-        <div className="flex-1 relative bg-background">
+      {/* Full-Bleed Architectural Studio Canvas */}
+      <div className="flex-1 flex overflow-hidden relative">
+        <div className="flex-1 relative drafting-canvas">
           <ReactFlow
             nodes={nodes}
             edges={edges}
@@ -817,79 +840,86 @@ function WorkflowBuilderPageInner() {
             onPaneClick={() => setSelectedNode(null)}
             nodeTypes={nodeTypes as never}
             fitView
-            fitViewOptions={{ padding: 0.2 }}
+            fitViewOptions={{ padding: { top: '72px', right: '344px', bottom: '56px', left: '56px' } }}
             minZoom={0.2}
             maxZoom={1.5}
             connectionMode={ConnectionMode.Loose}
-            connectionLineStyle={{ stroke: 'var(--color-primary)', strokeWidth: 2 }}
+            connectionLineStyle={{ stroke: 'var(--primary)', strokeWidth: 2 }}
             className="[&_.react-flow__controls-button]:bg-card [&_.react-flow__controls-button]:border-border [&_.react-flow__controls-button]:fill-foreground"
           >
-            <Background color="var(--color-border)" gap={24} variant={BackgroundVariant.Dots} />
-            <Controls className="!mb-6 !ml-6" />
+            <Background color="transparent" gap={32} variant={BackgroundVariant.Dots} />
+            <Controls className="!mb-5 !ml-5" />
             <Panel position="top-left" className="!mt-4 !ml-4">
               <button
                 onClick={addNode}
-                className="flex items-center gap-1.5 bg-card border border-border shadow-sm px-3 py-1.5 rounded-md text-sm font-medium hover:bg-secondary transition-colors"
+                className="flex items-center gap-1.5 bg-card/95 backdrop-blur-md border border-border-strong shadow-[var(--shadow-card)] px-3.5 py-2 rounded-md text-xs font-medium text-foreground hover:border-primary/60 hover:shadow-[var(--shadow-card-hover)] transition-all"
               >
-                <Plus size={16} />
+                <Plus size={14} className="text-primary" />
                 Add Task Node
               </button>
             </Panel>
             <Panel position="top-right" className="!mt-4 !mr-4">
-              <div className="w-[320px] max-h-[420px] overflow-y-auto rounded-md border border-border bg-card shadow-sm">
-                <div className="flex items-center justify-between border-b border-border px-3 py-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-                    <GitBranch size={14} className="text-muted-foreground" />
+              <div className="w-[306px] max-h-[440px] overflow-y-auto rounded-md border border-border-strong bg-card/95 backdrop-blur-md shadow-[var(--shadow-elevated)]">
+                <div className="flex items-center justify-between border-b border-border bg-secondary/55 px-3.5 py-2.5">
+                  <div className="flex items-center gap-2 font-mono text-[10.5px] uppercase tracking-[0.1em] font-semibold text-foreground">
+                    <GitBranch size={13} className="text-primary" />
                     Execution Plan
                   </div>
                   {executionPlan && (
-                    <span className="text-[10px] text-muted-foreground">
+                    <span className="font-mono text-[9.5px] text-muted-foreground bg-card border border-border px-1.5 py-0.5 rounded-sm tabular-nums">
                       {executionPlan.nodes.length} tasks / {executionPlan.edges.length} deps
                     </span>
                   )}
                 </div>
-                <div className="p-3">
+                <div className="p-3.5">
                   {planError ? (
-                    <div className="rounded border border-red-500/20 bg-red-500/10 p-2 text-xs text-red-600">
+                    <div className="rounded-md border border-danger-border bg-danger-bg p-2.5 text-xs text-danger-text">
                       {planError}
                     </div>
                   ) : !savedWorkflowId || id === 'new' ? (
                     <div className="text-xs text-muted-foreground">Save the workflow to compile its plan.</div>
                   ) : !executionPlan ? (
                     <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                      <Loader2 size={12} className="animate-spin" />
+                      <Loader2 size={12} className="animate-spin text-primary" />
                       Loading plan...
                     </div>
                   ) : executionPlan.stages.length === 0 ? (
                     <div className="text-xs text-muted-foreground">No executable stages. Add at least one task.</div>
                   ) : (
-                    <div className="space-y-3">
+                    <div className="space-y-3.5">
                       {executionPlan.stages.map((stage) => (
                         <div key={stage.level} className="space-y-1.5">
-                          <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                          <div className="flex items-center gap-2 font-mono text-[9.5px] font-semibold uppercase tracking-[0.14em] text-warning-text">
+                            <span className="w-2 h-px bg-gold inline-block" aria-hidden="true" />
                             Stage {stage.level + 1}
                           </div>
-                          <div className="space-y-1">
+                          <div className="space-y-1.5">
                             {stage.taskIds.map((taskId) => {
                               const task = executionPlan.nodes.find((n) => n.id === taskId);
                               const status = (task?.status || 'PENDING').toUpperCase();
                               const statusClass =
-                                status === 'COMPLETED' ? 'bg-green-500/10 text-green-700 border-green-500/20'
-                                : status === 'RUNNING' ? 'bg-blue-500/10 text-blue-700 border-blue-500/20'
-                                : status === 'FAILED' ? 'bg-red-500/10 text-red-700 border-red-500/20'
-                                : status === 'WAITING_FOR_APPROVAL' ? 'bg-amber-500/10 text-amber-700 border-amber-500/20'
-                                : 'bg-secondary text-muted-foreground border-border';
+                                status === 'COMPLETED' ? 'bg-success-bg text-success-text border-success-border'
+                                : status === 'RUNNING' ? 'bg-info-bg text-info-text border-info-border'
+                                : status === 'FAILED' ? 'bg-danger-bg text-danger-text border-danger-border'
+                                : status === 'WAITING_FOR_APPROVAL' ? 'bg-warning-bg text-warning-text border-warning-border'
+                                : 'bg-neutral-bg text-neutral-text border-neutral-border';
+                              const spineClass =
+                                status === 'COMPLETED' ? 'border-l-success-text'
+                                : status === 'RUNNING' ? 'border-l-info-text'
+                                : status === 'FAILED' ? 'border-l-danger-text'
+                                : status === 'WAITING_FOR_APPROVAL' ? 'border-l-warning-text'
+                                : 'border-l-border-strong';
                               return (
-                                <div key={taskId} className="flex items-center justify-between gap-2 rounded border border-border bg-background px-2 py-1.5">
+                                <div key={taskId} className={cn('flex items-center justify-between gap-2 rounded-sm border border-l-[3px] border-border bg-background/80 px-2.5 py-2 shadow-2xs', spineClass)}>
                                   <div className="min-w-0">
                                     <div className="truncate text-xs font-medium text-foreground">{task?.name || taskId}</div>
-                                    <div className="truncate text-[10px] text-muted-foreground">
+                                    <div className="truncate font-mono text-[9.5px] text-muted-foreground">
                                       {taskId}
                                       {task?.maxRetries ? ` · retries ${task.attempt}/${task.maxRetries}` : ''}
                                       {task?.requiresApproval ? ' · approval' : ''}
                                     </div>
                                   </div>
-                                  <span className={cn('shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold', statusClass)}>
+                                  <span className={cn('shrink-0 rounded-sm border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide', statusClass)}>
                                     {status}
                                   </span>
                                 </div>
@@ -933,11 +963,11 @@ function WorkflowBuilderPageInner() {
                   const isRunning = log.type.includes('STARTED');
                   return (
                     <div key={i} className={cn(
-                      'flex gap-2 items-start p-2 rounded text-[11px] border',
-                      isError  ? 'bg-red-500/5 border-red-500/20 text-red-700'
-                      : isOk   ? 'bg-green-500/5 border-green-500/20 text-green-700'
-                      : isRunning ? 'bg-blue-500/5 border-blue-500/20 text-blue-700'
-                      : 'bg-muted/30 border-border text-muted-foreground'
+                      'flex gap-2 items-start p-2 rounded-md text-[11px] border',
+                      isError  ? 'bg-danger-bg border-danger-border text-danger-text'
+                      : isOk   ? 'bg-success-bg border-success-border text-success-text'
+                      : isRunning ? 'bg-info-bg border-info-border text-info-text'
+                      : 'bg-muted/35 border-border text-muted-foreground'
                     )}>
                       <span className="shrink-0 opacity-60">{log.time}</span>
                       <span className="break-all">{log.msg}</span>
@@ -1224,7 +1254,7 @@ function WorkflowBuilderPageInner() {
                         setEdges((eds) => eds.filter((e) => e.source !== selectedNode.id && e.target !== selectedNode.id));
                         setSelectedNode(null);
                       }}
-                      className="w-full flex items-center justify-center gap-1.5 text-red-600 border border-red-200 bg-red-50 hover:bg-red-100 py-1.5 rounded-md text-xs font-medium transition-colors"
+                      className="w-full flex items-center justify-center gap-1.5 text-danger-text border border-danger-border bg-danger-bg hover:opacity-90 py-1.5 rounded-md text-xs font-medium transition-opacity"
                     >
                       Remove Task Node
                     </button>

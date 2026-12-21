@@ -1,7 +1,8 @@
 import { memo } from 'react';
 import { Handle, Position, type Node, type NodeProps } from '@xyflow/react';
-import { CheckCircle2, Clock, AlertCircle, PlayCircle, Trash2, Plus } from 'lucide-react';
+import { CheckCircle2, Clock, AlertCircle, PlayCircle, Trash2, Plus, XCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { StatusBadge } from '@/components/ui/primitives';
 
 export type TaskNodeData = {
   label: string;
@@ -15,101 +16,120 @@ export type TaskNodeData = {
 };
 
 const TaskNode = ({ id, data, selected }: NodeProps<Node<TaskNodeData>>) => {
-  const getStatusIcon = () => {
-    switch (data.status?.toUpperCase()) {
-      case 'COMPLETED': return <CheckCircle2 className="text-green-500" size={14} />;
-      case 'RUNNING': return <PlayCircle className="text-blue-500 animate-pulse" size={14} />;
-      case 'FAILED': return <AlertCircle className="text-red-500" size={14} />;
-      case 'WAITING_FOR_APPROVAL': return <Clock className="text-amber-500" size={14} />;
-      default: return <Clock className="text-muted-foreground" size={14} />;
-    }
-  };
+  const status = (data.status || '').toUpperCase();
 
-  const getStatusColor = () => {
-    switch (data.status?.toUpperCase()) {
-      case 'COMPLETED': return 'bg-green-500';
-      case 'RUNNING': return 'bg-blue-500';
-      case 'FAILED': return 'bg-red-500';
-      case 'WAITING_FOR_APPROVAL': return 'bg-amber-500';
-      default: return 'bg-gray-400';
+  const statusIcon = (() => {
+    switch (status) {
+      case 'COMPLETED': return <CheckCircle2 className="text-success-text shrink-0" size={13} />;
+      case 'RUNNING': return <PlayCircle className="text-info-text animate-pulse shrink-0" size={13} />;
+      case 'FAILED': return <AlertCircle className="text-danger-text shrink-0" size={13} />;
+      case 'CANCELED': return <XCircle className="text-danger-text shrink-0" size={13} />;
+      case 'WAITING_FOR_APPROVAL': return <Clock className="text-warning-text shrink-0" size={13} />;
+      default: return <Clock className="text-muted-foreground shrink-0" size={13} />;
     }
-  };
+  })();
+
+  const spineColor = (() => {
+    switch (status) {
+      case 'COMPLETED': return 'border-l-success-text';
+      case 'RUNNING': return 'border-l-info-text';
+      case 'FAILED':
+      case 'CANCELED': return 'border-l-danger-text';
+      case 'WAITING_FOR_APPROVAL': return 'border-l-warning-text';
+      default: return 'border-l-border-strong';
+    }
+  })();
+
+  const headerWash = (() => {
+    switch (status) {
+      case 'COMPLETED': return 'bg-success-bg/55';
+      case 'RUNNING': return 'bg-info-bg/55';
+      case 'FAILED':
+      case 'CANCELED': return 'bg-danger-bg/55';
+      case 'WAITING_FOR_APPROVAL': return 'bg-warning-bg/65';
+      default: return 'bg-secondary/55';
+    }
+  })();
 
   return (
-    <div className={cn(
-      "w-[260px] shadow-sm rounded-md bg-card border transition-all flex flex-col overflow-visible text-left",
-      selected
-        ? "border-primary ring-1 ring-primary"
-        : "border-border hover:border-muted-foreground/50"
-    )}>
-      {/* Top Status Bar */}
-      <div className={cn("h-1 w-full rounded-t-md", getStatusColor())} />
+    <div
+      className={cn(
+        'w-[278px] rounded-md bg-card border border-l-[4px] transition-all flex flex-col text-left',
+        spineColor,
+        selected
+          ? 'border-primary ring-2 ring-primary/25 shadow-[var(--shadow-elevated)]'
+          : 'border-border-strong/90 shadow-[var(--shadow-card)] hover:border-primary/65 hover:shadow-[var(--shadow-card-hover)]'
+      )}
+    >
+      <Handle
+        type="target"
+        position={Position.Left}
+        className="!w-2.5 !h-2.5 !rounded-sm !bg-card !border-2 !border-primary shadow-xs"
+      />
 
-      <Handle type="target" position={Position.Top} className="w-2.5 h-2.5 bg-muted-foreground border-card -mt-1.5" />
-
-      <div className="p-3">
-        <div className="flex items-start justify-between mb-1">
-          <div className="flex items-center gap-2">
-            {getStatusIcon()}
-            <span className="font-semibold text-sm text-foreground truncate">{data.label}</span>
-          </div>
-          <div className="flex items-center gap-0.5">
-            {data.onAddChild && (
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  data.onAddChild?.(id);
-                }}
-                className="text-muted-foreground hover:text-primary transition-colors p-1 rounded-sm hover:bg-primary/10"
-                title="Add connected child task"
-              >
-                <Plus size={13} />
-              </button>
-            )}
+      <div className={cn('px-3.5 py-2 border-b border-border/75 rounded-tr-[5px] flex items-center justify-between gap-2', headerWash)}>
+        <div className="flex items-center gap-1.5 min-w-0">
+          {statusIcon}
+          <span className="font-mono text-[9.5px] font-medium uppercase tracking-[0.11em] text-foreground/80 truncate">
+            {data.provider || 'unassigned'}
+          </span>
+        </div>
+        <div className="flex items-center gap-0.5 shrink-0">
+          {data.onAddChild && (
             <button
+              type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                data.onDelete?.(id);
+                data.onAddChild?.(id);
               }}
-              className="text-muted-foreground hover:text-red-500 transition-colors p-1 rounded-sm hover:bg-red-50"
-              title="Delete task"
+              className="text-muted-foreground hover:text-primary hover:bg-card/80 transition-colors p-1 rounded-sm"
+              title="Add connected child task"
+              aria-label={`Add child task to ${data.label}`}
             >
-              <Trash2 size={13} />
+              <Plus size={12} />
             </button>
-          </div>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              data.onDelete?.(id);
+            }}
+            className="text-muted-foreground hover:text-danger-text hover:bg-danger-bg transition-colors p-1 rounded-sm"
+            title="Delete task"
+            aria-label={`Delete task ${data.label}`}
+          >
+            <Trash2 size={12} />
+          </button>
+        </div>
+      </div>
+
+      <div className="px-3.5 py-3.5 space-y-2">
+        <div className="font-display text-[16px] font-medium text-foreground leading-snug truncate">
+          {data.label}
         </div>
 
         {data.description && (
-          <div className="text-xs text-muted-foreground line-clamp-2 mt-1 leading-snug">
+          <p className="text-[11px] text-muted-foreground line-clamp-2 leading-snug">
             {data.description}
-          </div>
+          </p>
         )}
 
-        {/* Tags / Config indicators */}
-        <div className="flex flex-wrap items-center gap-1.5 mt-3 pt-2 border-t border-border/50">
-          {data.provider && (
-            <span className="px-1.5 py-0.5 bg-secondary text-secondary-foreground text-[10px] font-medium rounded uppercase tracking-wider">
-              {data.provider}
-            </span>
-          )}
-          {data.model && (
-            <span className="px-1.5 py-0.5 border border-border text-muted-foreground text-[10px] font-medium rounded truncate max-w-[120px]">
-              {data.model}
-            </span>
-          )}
-          {!data.provider && !data.model && (
-            <span className="text-[10px] text-muted-foreground/50 italic">Unconfigured</span>
-          )}
+        <div className="pt-2 border-t border-border/60 flex items-center justify-between gap-2">
+          <span className="font-mono text-[10px] text-muted-foreground truncate">
+            {data.model || '—'}
+          </span>
+          <StatusBadge status={status || 'PENDING'} className="text-[9px] px-1.5 py-0.5" />
         </div>
       </div>
 
-      {/* Bottom handle + Add child button overlay */}
-      <div className="relative flex justify-center pb-1">
-        <Handle type="source" position={Position.Bottom} className="w-2.5 h-2.5 bg-muted-foreground border-card" />
-      </div>
+      <Handle
+        type="source"
+        position={Position.Right}
+        className="!w-2.5 !h-2.5 !rounded-sm !bg-card !border-2 !border-primary shadow-xs"
+      />
     </div>
   );
 };
 
 export default memo(TaskNode);
-

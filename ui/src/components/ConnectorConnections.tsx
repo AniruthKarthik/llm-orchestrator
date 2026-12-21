@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link2, RefreshCw, ShieldCheck, Unplug, AlertTriangle } from 'lucide-react';
+import { StatusBadge } from '@/components/ui/primitives';
 import api from '@/api/client';
 
 interface ConnectorGrant {
@@ -23,7 +24,7 @@ interface ConnectorGrant {
   hasRefreshToken: boolean;
 }
 
-const field = 'rounded-md border border-border bg-background px-3 py-2 text-sm';
+const field = 'h-9 rounded-md border border-input bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors';
 
 export function ConnectorConnections({ canManage }: { canManage: boolean }) {
   const [items, setItems] = useState<ConnectorGrant[]>([]);
@@ -109,65 +110,65 @@ export function ConnectorConnections({ canManage }: { canManage: boolean }) {
   }
 
   return (
-    <section className="space-y-4 rounded-lg border border-border bg-card p-5">
+    <section className="editorial-card-static space-y-4 p-6 border-t-[2px] border-t-gold">
       <div>
-        <h2 className="text-lg font-semibold flex items-center gap-2">
-          <Link2 size={18} className="text-primary" /> Connected Accounts &amp; Consent
+        <h2 className="text-base font-semibold text-foreground flex items-center gap-2">
+          <Link2 size={17} className="text-primary" /> Connected Accounts &amp; Consent
         </h2>
-        <p className="text-sm text-muted-foreground">
+        <p className="text-xs text-muted-foreground mt-0.5">
           Manage team and delegated-user OAuth grants, verify granted scopes, reconnect, refresh, or revoke stored tokens.
         </p>
       </div>
 
       {!canManage && (
-        <p role="note" className="rounded border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+        <p role="note" className="rounded-lg border border-border bg-muted/50 px-3.5 py-2 text-xs text-muted-foreground">
           Read-only view: connecting, refreshing, or revoking accounts requires the operator or owner role.
         </p>
       )}
 
       {message && (
-        <div role="alert" className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300 flex items-center gap-2">
+        <div role="alert" className="rounded-lg border border-warning-border bg-warning-bg px-3.5 py-2 text-xs text-warning-text flex items-center gap-2">
           <AlertTriangle size={14} /> {message}
         </div>
       )}
 
       {items.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No connected accounts registered yet.</p>
+        <p className="text-xs text-muted-foreground">No connected accounts registered yet.</p>
       ) : (
         <div className="space-y-3">
           {items.map((c) => {
-            const healthy = c.computedStatus === 'CONNECTED';
             const needsRecovery = c.computedStatus === 'EXPIRED' || c.computedStatus === 'REVOKED';
             return (
-              <div key={c.id} className={`rounded-md border p-4 space-y-2 text-xs ${needsRecovery ? 'border-red-500/40 bg-red-500/5' : 'border-border'}`}>
+              <div
+                key={c.id}
+                className={`rounded-lg border p-4 space-y-2 text-xs ${needsRecovery ? 'border-danger-border bg-danger-bg/50' : 'border-border bg-muted/20'}`}
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-sm text-foreground">{c.id}</span>
-                    <span className="rounded-full border border-border bg-secondary px-2 py-0.5 uppercase text-[10px] font-semibold">
+                    <span className="rounded-md border border-border bg-secondary px-2 py-0.5 uppercase text-[10px] font-semibold text-foreground">
                       {c.provider}
                     </span>
-                    <span className="rounded-full border border-border bg-secondary px-2 py-0.5 text-[10px] font-medium">
+                    <span className="rounded-md border border-border bg-card px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
                       {c.grantType === 'team' ? 'Team grant' : `Delegated (${c.ownerMemberId ?? 'user'})`}
                     </span>
-                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${healthy ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : needsRecovery ? 'bg-red-500/15 text-red-700 dark:text-red-300' : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'}`}>
-                      {c.computedStatus}
-                    </span>
+                    <StatusBadge status={c.computedStatus} />
                   </div>
                   {canManage && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button type="button" disabled={busy} onClick={() => checkHealth(c.id)} className="inline-flex items-center gap-1 rounded border border-border px-2.5 py-1 hover:bg-secondary">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button type="button" disabled={busy} onClick={() => checkHealth(c.id)} className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 font-medium hover:bg-secondary">
                         <ShieldCheck size={12} /> Check
                       </button>
-                      <button type="button" disabled={busy} onClick={() => startConnect(c.id)} className="inline-flex items-center gap-1 rounded border border-border px-2.5 py-1 hover:bg-secondary">
+                      <button type="button" disabled={busy} onClick={() => startConnect(c.id)} className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 font-medium hover:bg-secondary">
                         <Link2 size={12} /> {c.computedStatus === 'PENDING' ? 'Connect' : 'Reconnect'}
                       </button>
                       {c.hasRefreshToken && (
-                        <button type="button" disabled={busy} onClick={() => refreshToken(c.id)} className="inline-flex items-center gap-1 rounded border border-border px-2.5 py-1 hover:bg-secondary">
+                        <button type="button" disabled={busy} onClick={() => refreshToken(c.id)} className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 font-medium hover:bg-secondary">
                           <RefreshCw size={12} /> Refresh
                         </button>
                       )}
                       {c.computedStatus !== 'REVOKED' && (
-                        <button type="button" disabled={busy} onClick={() => revoke(c.id)} className="inline-flex items-center gap-1 rounded border border-red-500/30 px-2.5 py-1 text-red-600 hover:bg-red-500/10">
+                        <button type="button" disabled={busy} onClick={() => revoke(c.id)} className="inline-flex items-center gap-1 rounded-md border border-danger-border bg-danger-bg px-2.5 py-1 font-medium text-danger-text hover:opacity-90">
                           <Unplug size={12} /> Revoke
                         </button>
                       )}
@@ -175,8 +176,8 @@ export function ConnectorConnections({ canManage }: { canManage: boolean }) {
                   )}
                 </div>
                 {needsRecovery && (
-                  <div role="alert" className="rounded border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-red-700 dark:text-red-300 flex items-center gap-1.5">
-                    <AlertTriangle size={12} />
+                  <div role="alert" className="rounded-md border border-danger-border bg-danger-bg px-3 py-2 text-danger-text flex items-center gap-2 font-medium">
+                    <AlertTriangle size={13} />
                     {c.computedStatus === 'EXPIRED'
                       ? 'Grant expired. Click Refresh (if available) or Reconnect to restore access.'
                       : 'Grant revoked or credential missing. Click Reconnect to authorize a new token.'}
@@ -190,12 +191,12 @@ export function ConnectorConnections({ canManage }: { canManage: boolean }) {
                   Granted scopes: <span className="font-mono text-foreground">{c.grantedScopes && c.grantedScopes.length > 0 ? c.grantedScopes.join(', ') : 'none'}</span>
                 </div>
                 {c.missingScopes && c.missingScopes.length > 0 && (
-                  <div className="text-amber-700 dark:text-amber-300">
+                  <div className="text-warning-text font-medium">
                     Missing scopes: <span className="font-mono">{c.missingScopes.join(', ')}</span>
                   </div>
                 )}
                 {c.healthMessage && <div className="text-muted-foreground">{c.healthMessage}</div>}
-                <div className="text-muted-foreground">
+                <div className="text-muted-foreground tabular-nums">
                   Refresh token: {c.hasRefreshToken ? 'present' : 'none'}
                   {c.expiresAt ? ` · Expires ${new Date(c.expiresAt).toLocaleString()}` : ''}
                 </div>
@@ -206,7 +207,7 @@ export function ConnectorConnections({ canManage }: { canManage: boolean }) {
       )}
 
       {canManage && (
-        <form onSubmit={register} className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3 border-t border-border">
+        <form onSubmit={register} className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-4 border-t border-border">
           <input name="id" required placeholder="Connector ID (e.g. gws-ops)" className={field} />
           <select name="provider" defaultValue="google_workspace" className={field}>
             <option value="google_workspace">Google Workspace</option>
@@ -227,7 +228,7 @@ export function ConnectorConnections({ canManage }: { canManage: boolean }) {
           <input name="clientSecretRef" placeholder="Vault Client Secret ID (optional)" className={field} />
           <input name="requestedScopes" required placeholder="Scopes (comma or space separated)" className={`${field} md:col-span-2`} />
           <div className="md:col-span-2">
-            <button type="submit" disabled={busy} className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90">
+            <button type="submit" disabled={busy} className="rounded-md bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:bg-primary-hover transition-colors">
               Register connector
             </button>
           </div>
@@ -236,4 +237,3 @@ export function ConnectorConnections({ canManage }: { canManage: boolean }) {
     </section>
   );
 }
-

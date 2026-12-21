@@ -8,31 +8,29 @@ export function InMemoryBanner() {
   return (
     <div
       role="alert"
+      className="flex items-center gap-2.5 px-5 py-2 border-b border-warning-border text-xs font-medium text-warning-text shrink-0"
       style={{
-        display: 'flex',
-        alignItems: 'center',
-        gap: '10px',
-        padding: '10px 16px',
-        background: 'linear-gradient(90deg, #78350f11 0%, #92400e11 100%)',
-        borderBottom: '1px solid #d9770640',
-        fontSize: '12px',
-        fontWeight: 500,
-        color: '#92400e',
-        flexShrink: 0,
+        background:
+          'repeating-linear-gradient(-45deg, var(--warning-bg), var(--warning-bg) 10px, color-mix(in srgb, var(--warning-border) 18%, var(--warning-bg)) 10px, color-mix(in srgb, var(--warning-border) 18%, var(--warning-bg)) 20px)',
       }}
     >
-      <AlertTriangle size={14} style={{ flexShrink: 0, color: '#d97706' }} />
-      <span style={{ flex: 1 }}>
-        <strong>No database connected</strong> — running in in-memory mode.
-        All workflows, task results, artifacts, and agents will be permanently lost when the server restarts or the page is refreshed.
-        Set <code style={{ background: '#d9770620', padding: '0 4px', borderRadius: 3, fontFamily: 'monospace' }}>DATABASE_URL</code> to persist data.
+      <span className="w-5 h-5 rounded-sm bg-card/80 border border-warning-border flex items-center justify-center shrink-0">
+        <AlertTriangle size={12} />
+      </span>
+      <span className="flex-1 leading-snug">
+        <strong className="font-semibold">In-memory storage mode</strong> — data resets when the server restarts. Set{' '}
+        <code className="rounded-sm bg-card/90 border border-warning-border px-1.5 py-0.5 font-mono text-[10.5px] shadow-xs">
+          DATABASE_URL
+        </code>{' '}
+        to persist workflows, runs, and files.
       </span>
       <button
+        type="button"
         onClick={() => setDismissed(true)}
-        style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#92400e', opacity: 0.7, padding: 2 }}
+        className="opacity-70 hover:opacity-100 p-1 rounded-sm hover:bg-card/60 transition-all"
         aria-label="Dismiss"
       >
-        <X size={14} />
+        <X size={13} />
       </button>
     </div>
   );

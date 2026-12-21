@@ -76,7 +76,7 @@ export function VoiceSessionsPanel({ canManage }: { canManage: boolean }) {
   }
 
   return (
-    <section className="rounded-lg border border-border bg-card p-4 space-y-3">
+    <section className="editorial-card-static p-6 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="font-semibold">Voice Sessions &amp; Handoffs</h2>

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Download } from 'lucide-react';
+import { Download, Clock, Loader2 } from 'lucide-react';
 import api from '@/api/client';
 import { downloadArtifact } from '@/lib/downloadArtifact';
+import { StatusBadge, ErrorAlert } from '@/components/ui/primitives';
 import type { Artifact, Task, Workflow } from '@/types';
 import type { WsEvent } from '@/hooks/useWebSocket';
 
@@ -93,7 +94,8 @@ export function ExecutionHistory() {
     async function refresh() {
       try {
         const { data } = await api.get<Run[]>('/executions', {
-          params: { workflowId, before, limit: 30 }, signal: controller.signal,
+          params: { workflowId, before, limit: 30 },
+          signal: controller.signal,
         });
         if (!controller.signal.aborted) {
           setList(data);
@@ -116,36 +118,72 @@ export function ExecutionHistory() {
   }, [workflowId, before, runId]);
 
   return (
-    <section className="rounded-lg border border-border bg-card p-4 space-y-4">
-      <div className="flex items-center justify-between gap-3">
-        <h2 className="text-sm font-semibold">Execution history</h2>
-        {(runId || workflowId) && <Link to="/executions" className="text-xs text-primary">All executions</Link>}
+    <section className="editorial-card-static overflow-hidden">
+      <div className="px-5 py-3 border-b border-border bg-secondary/55 flex items-center justify-between gap-3">
+        <h2 className="inline-flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.12em] font-semibold text-foreground">
+          <span className="w-1.5 h-1.5 rounded-full bg-gold" aria-hidden="true" />
+          Execution history
+        </h2>
+        {(runId || workflowId) && (
+          <Link to="/executions" className="text-xs font-medium text-primary hover:underline">
+            All executions
+          </Link>
+        )}
       </div>
-      {error && <p role="alert" className="text-xs text-red-600">{error}</p>}
-      {runId ? (
-        <RunDetails key={runId} runId={runId} />
-      ) : (
-        <>
-          {loading && <p className="text-xs text-muted-foreground">Loading executions…</p>}
-          {!loading && !error && list.length === 0 && <p className="text-xs text-muted-foreground">No executions found.</p>}
-          <ul className="divide-y divide-border">
-            {list.map((run) => (
-              <li key={run.id}>
-                <Link to={`?run=${encodeURIComponent(run.id)}`} className="flex flex-wrap items-center gap-x-4 gap-y-1 py-2 text-xs hover:text-primary">
-                  <span className="font-medium">{run.workflowId}</span>
-                  <span>{run.status}</span>
-                  <span className="text-muted-foreground">{new Date(run.createdAt).toLocaleString()}</span>
-                  <span className="font-mono text-muted-foreground break-all">{run.id}</span>
-                </Link>
-              </li>
-            ))}
-          </ul>
-          <div className="flex gap-3 text-xs">
-            {before && <button onClick={() => setBefore('')} className="text-primary">Newest</button>}
-            {list.length === 30 && <button onClick={() => setBefore(list[29].id)} className="text-primary">Older executions</button>}
-          </div>
-        </>
-      )}
+
+      <div className="p-5 space-y-4">
+        {error && <ErrorAlert message={error} />}
+        {runId ? (
+          <RunDetails key={runId} runId={runId} />
+        ) : (
+          <>
+            {loading && (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground py-4">
+                <Loader2 size={14} className="animate-spin text-primary" /> Loading executions…
+              </div>
+            )}
+            {!loading && !error && list.length === 0 && (
+              <p className="text-xs text-muted-foreground py-4">No executions found.</p>
+            )}
+            {list.length > 0 && (
+              <ul className="divide-y divide-border -mx-5 px-5">
+                {list.map((run) => (
+                  <li key={run.id}>
+                    <Link
+                      to={`?run=${encodeURIComponent(run.id)}`}
+                      className="flex flex-wrap items-center gap-x-4 gap-y-1.5 py-2.5 text-xs hover:bg-secondary/40 -mx-2 px-2 rounded-md transition-colors"
+                    >
+                      <span className="font-semibold text-foreground">{run.workflowId}</span>
+                      <StatusBadge status={run.status} />
+                      <span className="text-muted-foreground tabular-nums inline-flex items-center gap-1">
+                        <Clock size={11} />
+                        {new Date(run.createdAt).toLocaleString()}
+                      </span>
+                      <span className="font-mono text-[11px] text-muted-foreground break-all ml-auto">
+                        {run.id}
+                      </span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {(before || list.length === 30) && (
+              <div className="flex gap-3 text-xs pt-2 border-t border-border">
+                {before && (
+                  <button type="button" onClick={() => setBefore('')} className="font-medium text-primary hover:underline">
+                    Newest
+                  </button>
+                )}
+                {list.length === 30 && (
+                  <button type="button" onClick={() => setBefore(list[29].id)} className="font-medium text-primary hover:underline">
+                    Older executions
+                  </button>
+                )}
+              </div>
+            )}
+          </>
+        )}
+      </div>
     </section>
   );
 }
@@ -227,58 +265,122 @@ function RunDetails({ runId }: { runId: string }) {
     }
   }
 
-  if (!run) return <p role={error ? 'alert' : 'status'} className="text-xs">{error || 'Loading execution…'}</p>;
+  if (!run) {
+    return error
+      ? <ErrorAlert message={error} />
+      : (
+        <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground py-3">
+          <Loader2 size={14} className="animate-spin text-primary" /> Loading execution…
+        </div>
+      );
+  }
   const resumable = ['FAILED', 'INTERRUPTED', 'CANCELED'].includes(run.status);
+
   return (
     <div className="space-y-4 text-xs">
-      <div className="flex flex-wrap justify-between gap-3">
-        <div>
-          <h3 className="text-sm font-semibold">{run.definition.workflow.name} · {run.status}</h3>
-          <div className="font-mono text-muted-foreground break-all">{run.id}</div>
-          {run.parentId && <Link className="text-primary" to={`?run=${encodeURIComponent(run.parentId)}`}>Parent execution</Link>}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-base font-semibold text-foreground">{run.definition.workflow.name} · {run.status}</h3>
+            <StatusBadge status={run.status} />
+          </div>
+          <div className="font-mono text-[11px] text-muted-foreground break-all">{run.id}</div>
+          {run.parentId && (
+            <Link className="text-primary hover:underline font-medium inline-block" to={`?run=${encodeURIComponent(run.parentId)}`}>
+              Parent execution
+            </Link>
+          )}
         </div>
-        {isActive(run) && <button className="rounded border px-3 py-1.5" disabled={acting} onClick={() => change('cancel')}>Cancel execution</button>}
-        {resumable && !continuation && <button className="rounded border px-3 py-1.5" disabled={acting} onClick={() => change('resume')}>Resume unfinished tasks</button>}
-        {continuation && <Link className="text-primary" to={`?run=${encodeURIComponent(continuation)}`}>Open continuation</Link>}
+        <div className="flex flex-wrap items-center gap-2">
+          {isActive(run) && (
+            <button
+              type="button"
+              className="rounded-md border border-danger-border bg-danger-bg px-3 py-1.5 font-medium text-danger-text hover:opacity-90 disabled:opacity-50"
+              disabled={acting}
+              onClick={() => void change('cancel')}
+            >
+              Cancel execution
+            </button>
+          )}
+          {resumable && !continuation && (
+            <button
+              type="button"
+              className="rounded-md bg-primary px-3 py-1.5 font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-50"
+              disabled={acting}
+              onClick={() => void change('resume')}
+            >
+              Resume unfinished tasks
+            </button>
+          )}
+          {continuation && (
+            <Link className="rounded-md border border-border bg-secondary px-3 py-1.5 font-medium text-primary hover:underline" to={`?run=${encodeURIComponent(continuation)}`}>
+              Open continuation
+            </Link>
+          )}
+        </div>
       </div>
-      {resumable && !continuation && <p className="text-muted-foreground">Unfinished tasks may repeat provider calls or external actions.</p>}
-      {error && <p role="alert" className="text-red-600">{error}</p>}
-      {run.error && <p className="whitespace-pre-wrap break-words text-muted-foreground">{run.error}</p>}
+
+      {resumable && !continuation && (
+        <p className="text-muted-foreground rounded-md border border-border bg-muted/40 px-3 py-2">
+          Unfinished tasks may repeat provider calls or external actions when resumed.
+        </p>
+      )}
+      {error && <ErrorAlert message={error} />}
+      {run.error && (
+        <p className="whitespace-pre-wrap break-words rounded-md border border-danger-border bg-danger-bg px-3 py-2 text-danger-text">
+          {run.error}
+        </p>
+      )}
+
       {analytics && (
-        <section className="space-y-2 rounded border border-border p-3">
-          <h4 className="font-semibold">Usage and latency</h4>
-          {analytics.durationMs !== undefined && <p>Execution time: {(analytics.durationMs / 1000).toLocaleString()} s</p>}
-          <p>
-            {analytics.estimatedUsd === undefined
-              ? 'No priced usage recorded'
-              : `Estimated cost: USD ${analytics.estimatedUsd.toFixed(6)}`}
-            {analytics.unpricedCalls > 0 && ` · ${analytics.unpricedCalls} unpriced calls`}
-          </p>
-          <ul className="space-y-1">
-            {analytics.models.map((model) => (
-              <li key={`${model.provider}/${model.model}`}>
-                {model.provider ? `${model.provider}/` : ''}{model.model} · {model.calls} calls · {model.inputTokens} input / {model.outputTokens} output tokens
-                {model.p50Ms !== undefined && ` · p50 ${Math.round(model.p50Ms)} ms`}
-                {model.p95Ms !== undefined && ` · p95 ${Math.round(model.p95Ms)} ms`}
-              </li>
-            ))}
-          </ul>
+        <section className="space-y-2.5 rounded-lg border border-border bg-muted/30 p-4">
+          <h4 className="font-semibold text-foreground">Usage and latency</h4>
+          <div className="flex flex-wrap gap-x-5 gap-y-1 text-muted-foreground tabular-nums">
+            {analytics.durationMs !== undefined && (
+              <span>Execution time: <strong className="text-foreground">{(analytics.durationMs / 1000).toLocaleString()} s</strong></span>
+            )}
+            <span>
+              {analytics.estimatedUsd === undefined
+                ? 'No priced usage recorded'
+                : <>Estimated cost: <strong className="text-foreground">USD {analytics.estimatedUsd.toFixed(6)}</strong></>}
+              {analytics.unpricedCalls > 0 && ` · ${analytics.unpricedCalls} unpriced calls`}
+            </span>
+          </div>
+          {analytics.models.length > 0 && (
+            <ul className="space-y-1 pt-1 border-t border-border">
+              {analytics.models.map((model) => (
+                <li key={`${model.provider}/${model.model}`} className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                  <span className="text-foreground font-semibold">{model.provider ? `${model.provider}/` : ''}{model.model}</span>
+                  {' · '}{model.calls} calls · {model.inputTokens} in / {model.outputTokens} out tokens
+                  {model.p50Ms !== undefined && ` · p50 ${Math.round(model.p50Ms)} ms`}
+                  {model.p95Ms !== undefined && ` · p95 ${Math.round(model.p95Ms)} ms`}
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
       )}
-      <ul className="divide-y divide-border">
+
+      <ul className="divide-y divide-border rounded-lg border border-border bg-card">
         {run.tasks.map((task) => (
-          <li key={task.id} className="py-2">
-            <span className="font-medium">{task.name}</span> · {task.status}{task.skipReason && ` (${task.skipReason.toLowerCase()})`}
-            {run.approvals.filter((approval) => approval.taskId === task.id).map((approval) => (
-              <span key={approval.id} className="ml-2 text-muted-foreground">
-                Approval {approval.status.toLowerCase()}
-                {approval.decidedBy && ` · by ${approval.decidedBy}`}
-                {approval.decidedAt && ` · ${new Date(approval.decidedAt).toLocaleString()}`}
-                {approval.reason && ` · "${approval.reason}"`}
-              </span>
-            ))}
+          <li key={task.id} className="p-3.5 space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-foreground">{task.name}</span>
+              <StatusBadge status={task.status} />
+              {task.skipReason && (
+                <span className="text-muted-foreground">({task.skipReason.toLowerCase()})</span>
+              )}
+              {run.approvals.filter((approval) => approval.taskId === task.id).map((approval) => (
+                <span key={approval.id} className="text-muted-foreground">
+                  Approval {approval.status.toLowerCase()}
+                  {approval.decidedBy && ` · by ${approval.decidedBy}`}
+                  {approval.decidedAt && ` · ${new Date(approval.decidedAt).toLocaleString()}`}
+                  {approval.reason && ` · "${approval.reason}"`}
+                </span>
+              ))}
+            </div>
             {effects.filter((effect) => effect.taskId === task.id).map((effect) => (
-              <div key={effect.idempotencyKey} className="mt-1 text-muted-foreground">
+              <div key={effect.idempotencyKey} className="text-muted-foreground font-mono text-[11px]">
                 Action [{effect.category}] {effect.operation}{effect.destination ? ` → ${effect.destination}` : ''}: {effect.status}
                 {` · attempts ${effect.attempts}`}
                 {effect.externalRef && ` · ref ${effect.externalRef}`}
@@ -288,39 +390,56 @@ function RunDetails({ runId }: { runId: string }) {
               </div>
             ))}
             {run.attempts.filter((attempt) => attempt.id === task.id).map((attempt) => (
-              <div key={attempt.attempt} className="mt-1 text-muted-foreground">
+              <div key={attempt.attempt} className="text-muted-foreground">
                 {attempt.iteration === undefined
                   ? `Attempt ${attempt.attempt}`
                   : `Item ${attempt.iteration + 1}, attempt ${attempt.itemAttempt}`}: {attempt.status}{attempt.error ? ` · ${attempt.error}` : ''}
               </div>
             ))}
             {run.artifacts.filter((artifact) => artifact.taskId === task.id).map((artifact) => (
-              <details key={artifact.id} className="mt-1">
-                <summary className="cursor-pointer text-primary inline-flex items-center gap-2">
+              <details key={artifact.id} className="pt-1">
+                <summary className="cursor-pointer text-primary font-medium inline-flex items-center gap-2">
                   <span>{artifact.name}</span>
                   <button
                     type="button"
                     onClick={(e) => { e.preventDefault(); downloadArtifact(artifact); }}
-                    className="inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-[11px] text-foreground hover:bg-secondary"
+                    className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] text-foreground hover:bg-secondary"
                     aria-label={`Download ${artifact.name}`}
                   >
                     <Download size={11} /> Download
                   </button>
                 </summary>
-                <pre className="overflow-auto rounded bg-muted p-2">{JSON.stringify(artifact.data, null, 2)}</pre>
+                <pre className="mt-1.5 overflow-auto rounded-md border border-console-border bg-console-bg text-console-fg p-3 font-mono text-[11px]">
+                  {JSON.stringify(artifact.data, null, 2)}
+                </pre>
               </details>
             ))}
           </li>
         ))}
       </ul>
+
       {events.length > 0 && (
-        <details>
-          <summary className="cursor-pointer font-medium">Execution events</summary>
-          <ol className="space-y-1 pt-2">
-            {events.map((event) => <li key={event.id}>{new Date(event.timestamp).toLocaleTimeString()} · {event.type}{event.taskId && ` · ${event.taskId}`}</li>)}
+        <details className="rounded-lg border border-border bg-muted/20 p-3">
+          <summary className="cursor-pointer font-semibold text-foreground">
+            Execution events ({events.length})
+          </summary>
+          <ol className="space-y-1 pt-2.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+            {events.map((event) => (
+              <li key={event.id}>
+                {new Date(event.timestamp).toLocaleTimeString()} · <span className="text-foreground">{event.type}</span>
+                {event.taskId && ` · ${event.taskId}`}
+              </li>
+            ))}
           </ol>
           {nextEvent && !isActive(run) && (
-            <button className="mt-2 text-primary" disabled={loadingEvents} onClick={loadMoreEvents}>Load more events</button>
+            <button
+              type="button"
+              className="mt-2.5 text-primary font-medium hover:underline"
+              disabled={loadingEvents}
+              onClick={() => void loadMoreEvents()}
+            >
+              {loadingEvents ? 'Loading…' : 'Load more events'}
+            </button>
           )}
         </details>
       )}

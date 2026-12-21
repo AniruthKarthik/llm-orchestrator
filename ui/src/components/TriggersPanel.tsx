@@ -150,7 +150,7 @@ export function TriggersPanel({ canManage }: { canManage: boolean }) {
   };
 
   return (
-    <section className="rounded-lg border border-border bg-card p-5 space-y-4">
+    <section className="editorial-card-static p-6 space-y-4">
       <div className="flex items-center gap-2">
         <Webhook size={18} />
         <h2 className="text-base font-semibold">Event Triggers &amp; Subscriptions</h2>

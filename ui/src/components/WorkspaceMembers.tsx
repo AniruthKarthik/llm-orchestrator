@@ -1,4 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { Users } from 'lucide-react';
+import { ErrorAlert } from '@/components/ui/primitives';
 import api from '@/api/client';
 
 interface Member {
@@ -8,7 +10,7 @@ interface Member {
 }
 
 const roles = ['reader', 'builder', 'operator', 'approver'];
-const field = 'rounded-md border border-border bg-background px-3 py-2 text-sm';
+const field = 'h-9 rounded-md border border-input bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors';
 
 export function WorkspaceMembers() {
   const [members, setMembers] = useState<Member[]>([]);
@@ -68,31 +70,66 @@ export function WorkspaceMembers() {
 
   const options = roles.map(role => <option key={role}>{role}</option>);
   return (
-    <section className="rounded-lg border border-border bg-card p-5 space-y-4">
-      <h2 className="font-semibold">Workspace members</h2>
-      <p className="text-sm text-muted-foreground">
-        All members can read workspace data. Builders edit workflows, operators manage runs and approvers review tasks.
-        Service keys work through the API and CLI.
-      </p>
+    <section className="editorial-card-static p-6 space-y-4 border-t-[2px] border-t-primary">
+      <div>
+        <h2 className="text-base font-semibold text-foreground flex items-center gap-2">
+          <Users size={17} className="text-primary" /> Workspace members
+        </h2>
+        <p className="text-xs text-muted-foreground mt-0.5">
+          All members can read workspace data. Builders edit workflows, operators manage runs, and approvers review tasks. Service keys work through the API and CLI.
+        </p>
+      </div>
       <form className="flex flex-wrap gap-2" onSubmit={create}>
         <input className={field} name="id" aria-label="Member ID" placeholder="Member ID" required maxLength={128} />
-        <select className={field} name="kind" aria-label="Identity type" value={kind} onChange={event => setKind(event.target.value)}><option>user</option><option>service</option><option>sso</option></select>
-        {kind === 'sso' && <input className={field} name="subject" aria-label="SSO subject" placeholder="Identity provider subject" required maxLength={255} />}
+        <select className={field} name="kind" aria-label="Identity type" value={kind} onChange={event => setKind(event.target.value)}>
+          <option>user</option>
+          <option>service</option>
+          <option>sso</option>
+        </select>
+        {kind === 'sso' && (
+          <input className={field} name="subject" aria-label="SSO subject" placeholder="Identity provider subject" required maxLength={255} />
+        )}
         <select className={field} name="role" aria-label="New member role">{options}</select>
-        <button disabled={busy || !!issued} className="rounded-md bg-primary text-primary-foreground px-3 disabled:opacity-50">{kind === 'sso' ? 'Add SSO member' : 'Issue key'}</button>
+        <button disabled={busy || !!issued} className="h-9 rounded-md bg-primary text-primary-foreground px-3.5 text-xs font-medium hover:bg-primary-hover transition-colors disabled:opacity-50">
+          {kind === 'sso' ? 'Add SSO member' : 'Issue key'}
+        </button>
       </form>
-      {message && <p role="alert" className="text-red-600">{message}</p>}
-      {issued && <div className="bg-muted rounded-md p-3 space-y-2">
-        <p>Save the key for {issued.member.id} now. It is shown once.</p>
-        <code className="block break-all select-all">{issued.key}</code>
-        <button className="underline" onClick={() => setIssued(undefined)}>Dismiss key</button>
-      </div>}
-      {members.map(member => <div key={member.id} className="flex flex-wrap items-center gap-3 border-t border-border pt-3">
-        <span className="flex-1 break-all">{member.id} · {member.kind}</span>
-        <select className={field} aria-label={`Role for ${member.id}`} value={member.role} disabled={busy}
-          onChange={event => update(member.id, event.target.value)}>{options}</select>
-        <button disabled={busy} className="text-red-600" onClick={() => revoke(member.id)}>Revoke</button>
-      </div>)}
+      {message && <ErrorAlert message={message} />}
+      {issued && (
+        <div className="rounded-lg border border-warning-border bg-warning-bg p-3.5 space-y-2 text-xs text-warning-text">
+          <p className="font-semibold">Save the key for {issued.member.id} now. It is shown once.</p>
+          <code className="block break-all select-all rounded-md border border-warning-border bg-card px-3 py-2 text-foreground font-mono">
+            {issued.key}
+          </code>
+          <button type="button" className="font-semibold underline" onClick={() => setIssued(undefined)}>Dismiss key</button>
+        </div>
+      )}
+      <div className="divide-y divide-border">
+        {members.map(member => (
+          <div key={member.id} className="flex flex-wrap items-center gap-3 py-3 text-xs">
+            <span className="flex-1 break-all font-medium text-foreground">
+              {member.id} <span className="text-muted-foreground font-normal">· {member.kind}</span>
+            </span>
+            <select
+              className={field}
+              aria-label={`Role for ${member.id}`}
+              value={member.role}
+              disabled={busy}
+              onChange={event => update(member.id, event.target.value)}
+            >
+              {options}
+            </select>
+            <button
+              type="button"
+              disabled={busy}
+              className="rounded-md border border-danger-border bg-danger-bg px-2.5 py-1.5 text-xs font-medium text-danger-text hover:opacity-90 disabled:opacity-50"
+              onClick={() => revoke(member.id)}
+            >
+              Revoke
+            </button>
+          </div>
+        ))}
+      </div>
     </section>
   );
 }

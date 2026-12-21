@@ -1,11 +1,15 @@
 import { WorkspaceFiles } from '@/components/WorkspaceFiles';
+import { PageHeader, ErrorAlert, EmptyState } from '@/components/ui/primitives';
 import { useEffect, useState } from 'react';
 import { Database, FileText, Code, Clock, Search, X, Loader2, Copy, Check, Download } from 'lucide-react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { downloadArtifact } from '@/lib/downloadArtifact';
 import type { Artifact } from '@/types';
 
-function extractMediaFile(data: unknown, allowed: string[]): { id: string; version: number; name?: string; mediaType?: string; width?: number; height?: number; durationSec?: number } | null {
+function extractMediaFile(
+  data: unknown,
+  allowed: string[]
+): { id: string; version: number; name?: string; mediaType?: string; width?: number; height?: number; durationSec?: number } | null {
   let parsed = data;
   if (typeof parsed === 'string') {
     try { parsed = JSON.parse(parsed); } catch { return null; }
@@ -34,21 +38,12 @@ function ArtifactPreviewModal({ artifact, onClose }: { artifact: Artifact; onClo
   const imageFile = extractMediaFile(artifact.data, ['image/png', 'image/jpeg', 'image/webp']);
   const audioFile = extractMediaFile(artifact.data, ['audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/flac', 'audio/mp4', 'audio/webm']);
 
-  // Intelligently extract actual text response if data is an object or stringified JSON
   let displayContent = artifact.data;
   let isExtracted = false;
-
   let parsedData = artifact.data;
-  
-  // If data is a string, it might be stringified JSON from the backend
   if (typeof artifact.data === 'string') {
-    try {
-      parsedData = JSON.parse(artifact.data);
-    } catch {
-      // not JSON, keep as string
-    }
+    try { parsedData = JSON.parse(artifact.data); } catch { /* keep raw string */ }
   }
-
   if (typeof parsedData === 'object' && parsedData !== null) {
     const d = parsedData as Record<string, unknown>;
     if (d.response && typeof d.response === 'string') {
@@ -64,10 +59,7 @@ function ArtifactPreviewModal({ artifact, onClose }: { artifact: Artifact; onClo
 
   const renderAsJson = !isExtracted && (artifact.type === 'JSON' || typeof displayContent !== 'string');
   const renderAsCode = !isExtracted && artifact.type === 'CODE';
-
-  const textToCopy = typeof displayContent === 'string'
-    ? displayContent
-    : JSON.stringify(displayContent, null, 2);
+  const textToCopy = typeof displayContent === 'string' ? displayContent : JSON.stringify(displayContent, null, 2);
 
   const handleCopy = async () => {
     try {
@@ -80,103 +72,99 @@ function ArtifactPreviewModal({ artifact, onClose }: { artifact: Artifact; onClo
   };
 
   return (
-    <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={onClose}>
+    <div className="fixed inset-0 bg-black/50 backdrop-blur-[1px] z-50 flex items-center justify-center p-4" onClick={onClose}>
       <div
-        className="bg-card border border-border rounded-lg shadow-2xl w-full max-w-2xl max-h-[80vh] flex flex-col"
+        role="dialog"
+        aria-modal="true"
+        aria-label={artifact.name}
+        className="bg-card border border-border rounded-xl shadow-2xl w-full max-w-2xl max-h-[82vh] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between p-4 border-b border-border">
-          <div>
-            <h2 className="font-bold text-foreground">{artifact.name}</h2>
-            <p className="text-xs text-muted-foreground mt-0.5">
-              Workflow: {artifact.workflowId} · Task: {artifact.taskId}
+        <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-border bg-muted/30">
+          <div className="min-w-0">
+            <h2 className="font-semibold text-foreground truncate">{artifact.name}</h2>
+            <p className="text-xs text-muted-foreground font-mono truncate mt-0.5">
+              {artifact.workflowId} · {artifact.taskId}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
+              type="button"
               onClick={() => downloadArtifact(artifact)}
-              className="p-1.5 rounded hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center gap-1.5 text-xs transition-colors"
-              title="Download output"
+              className="px-2.5 py-1.5 rounded-md border border-border bg-card hover:bg-secondary text-foreground flex items-center gap-1.5 text-xs font-medium transition-colors"
             >
-              <Download size={14} />
+              <Download size={13} />
               <span>Download</span>
             </button>
             <button
-              onClick={handleCopy}
-              className="p-1.5 rounded hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center gap-1.5 text-xs transition-colors"
-              title="Copy output to clipboard"
+              type="button"
+              onClick={() => void handleCopy()}
+              className="px-2.5 py-1.5 rounded-md border border-border bg-card hover:bg-secondary text-foreground flex items-center gap-1.5 text-xs font-medium transition-colors"
             >
-              {copied ? <Check size={14} className="text-green-500" /> : <Copy size={14} />}
+              {copied ? <Check size={13} className="text-success-text" /> : <Copy size={13} />}
               <span>{copied ? 'Copied' : 'Copy'}</span>
             </button>
             <button
+              type="button"
               onClick={onClose}
-              className="p-1.5 rounded hover:bg-secondary text-muted-foreground hover:text-foreground"
-              title="Close modal"
+              aria-label="Close modal"
+              className="p-1.5 rounded-md hover:bg-secondary text-muted-foreground hover:text-foreground transition-colors"
             >
-              <X size={18} />
+              <X size={16} />
             </button>
           </div>
         </div>
-        <div className="flex-1 overflow-auto bg-muted/5 p-6">
-          <div className="max-w-3xl mx-auto">
-            {audioFile ? (
-              <div className="space-y-3 text-center">
-                <audio
-                  controls
-                  preload="none"
-                  src={`/api/v1/files/${encodeURIComponent(audioFile.id)}/versions/${audioFile.version}?preview=1`}
-                  className="w-full max-w-lg mx-auto"
-                  aria-label={`Play ${audioFile.name || artifact.name}`}
-                />
-                <div className="text-xs text-muted-foreground flex flex-wrap justify-center gap-3">
-                  <span>{audioFile.mediaType}</span>
-                  {audioFile.durationSec !== undefined && audioFile.durationSec > 0 && <span>{audioFile.durationSec.toFixed(1)}s</span>}
-                  <a
-                    className="underline text-primary"
-                    href={`/api/v1/files/${encodeURIComponent(audioFile.id)}/versions/${audioFile.version}`}
-                  >
-                    Download original audio
-                  </a>
-                </div>
+
+        <div className="flex-1 overflow-auto bg-background p-5">
+          {audioFile ? (
+            <div className="space-y-3 text-center py-4">
+              <audio
+                controls
+                preload="none"
+                src={`/api/v1/files/${encodeURIComponent(audioFile.id)}/versions/${audioFile.version}?preview=1`}
+                className="w-full max-w-lg mx-auto"
+                aria-label={`Play ${audioFile.name || artifact.name}`}
+              />
+              <div className="text-xs text-muted-foreground flex flex-wrap justify-center gap-3">
+                <span>{audioFile.mediaType}</span>
+                {audioFile.durationSec !== undefined && audioFile.durationSec > 0 && <span>{audioFile.durationSec.toFixed(1)}s</span>}
+                <a className="underline text-primary" href={`/api/v1/files/${encodeURIComponent(audioFile.id)}/versions/${audioFile.version}`}>
+                  Download original audio
+                </a>
               </div>
-            ) : imageFile ? (
-              <div className="space-y-3 text-center">
-                <img
-                  src={`/api/v1/files/${encodeURIComponent(imageFile.id)}/versions/${imageFile.version}?preview=1`}
-                  alt={imageFile.name || artifact.name}
-                  className="max-h-[55vh] mx-auto rounded border border-border bg-background object-contain"
-                />
-                <div className="text-xs text-muted-foreground flex flex-wrap justify-center gap-3">
-                  <span>{imageFile.mediaType}</span>
-                  {imageFile.width && imageFile.height && <span>{imageFile.width} × {imageFile.height}px</span>}
-                  <a
-                    className="underline text-primary"
-                    href={`/api/v1/files/${encodeURIComponent(imageFile.id)}/versions/${imageFile.version}`}
-                  >
-                    Download original image
-                  </a>
-                </div>
+            </div>
+          ) : imageFile ? (
+            <div className="space-y-3 text-center">
+              <img
+                src={`/api/v1/files/${encodeURIComponent(imageFile.id)}/versions/${imageFile.version}?preview=1`}
+                alt={imageFile.name || artifact.name}
+                className="max-h-[55vh] mx-auto rounded-lg border border-border bg-card object-contain"
+              />
+              <div className="text-xs text-muted-foreground flex flex-wrap justify-center gap-3">
+                <span>{imageFile.mediaType}</span>
+                {imageFile.width && imageFile.height && <span>{imageFile.width} × {imageFile.height}px</span>}
+                <a className="underline text-primary" href={`/api/v1/files/${encodeURIComponent(imageFile.id)}/versions/${imageFile.version}`}>
+                  Download original image
+                </a>
               </div>
-            ) : renderAsJson ? (
-              <pre className="text-xs font-mono bg-[#0d1117] text-[#e6edf3] p-4 rounded-md overflow-auto whitespace-pre-wrap break-all shadow-inner border border-[#30363d]">
-                {JSON.stringify(displayContent, null, 2)}
-              </pre>
-            ) : renderAsCode ? (
-              <pre className="text-xs font-mono bg-[#0d1117] text-[#e6edf3] p-4 rounded-md overflow-auto whitespace-pre-wrap break-all shadow-inner border border-[#30363d]">
-                {displayContent as string}
-              </pre>
-            ) : (
-              <div className="prose prose-sm dark:prose-invert max-w-none">
-                <div className="text-[14px] leading-relaxed text-foreground whitespace-pre-wrap font-sans">
-                  {displayContent as string}
-                </div>
-              </div>
-            )}
-          </div>
+            </div>
+          ) : renderAsJson ? (
+            <pre className="text-xs font-mono bg-console-bg text-console-fg p-4 rounded-lg overflow-auto whitespace-pre-wrap break-all border border-console-border">
+              {JSON.stringify(displayContent, null, 2)}
+            </pre>
+          ) : renderAsCode ? (
+            <pre className="text-xs font-mono bg-console-bg text-console-fg p-4 rounded-lg overflow-auto whitespace-pre-wrap break-all border border-console-border">
+              {displayContent as string}
+            </pre>
+          ) : (
+            <div className="text-sm leading-relaxed text-foreground whitespace-pre-wrap bg-card border border-border rounded-lg p-4">
+              {displayContent as string}
+            </div>
+          )}
         </div>
-        <div className="p-3 bg-card border-t border-border text-[11px] text-muted-foreground flex justify-between">
-          <span>Created: {new Date(artifact.createdAt).toLocaleString()}</span>
+
+        <div className="px-5 py-2.5 bg-muted/30 border-t border-border text-[11px] text-muted-foreground flex justify-between">
+          <span className="tabular-nums">Created: {new Date(artifact.createdAt).toLocaleString()}</span>
           <span className="uppercase font-semibold tracking-wider">{artifact.type}</span>
         </div>
       </div>
@@ -202,22 +190,16 @@ export default function ArtifactsPage() {
 
   if (artifacts.isLoading) {
     return (
-      <div className="p-6 max-w-[1600px] mx-auto flex justify-center items-center h-[50vh]">
-        <Loader2 className="animate-spin h-8 w-8 text-primary" />
+      <div className="p-6 max-w-[1440px] mx-auto flex justify-center items-center h-[50vh]">
+        <Loader2 className="animate-spin h-6 w-6 text-primary" />
       </div>
     );
   }
 
   if (artifacts.error) {
     return (
-      <div className="p-6 max-w-[1600px] mx-auto">
-        <div className="bg-red-500/10 border border-red-500/20 text-red-500 p-4 rounded-lg">
-          <h2 className="font-bold mb-1">Failed to Load Artifacts</h2>
-          <p className="text-sm font-mono">{artifacts.error}</p>
-          <button onClick={fetchArtifacts} className="mt-3 text-xs font-medium text-red-600 hover:underline">
-            Retry →
-          </button>
-        </div>
+      <div className="p-6 max-w-[1440px] mx-auto">
+        <ErrorAlert title="Failed to Load Artifacts" message={artifacts.error} onRetry={fetchArtifacts} />
       </div>
     );
   }
@@ -226,119 +208,113 @@ export default function ArtifactsPage() {
     <>
       {preview && <ArtifactPreviewModal artifact={preview} onClose={() => setPreview(null)} />}
 
-      <div className="p-6 max-w-[1600px] mx-auto space-y-6">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-xl font-bold text-foreground">Artifacts & Memory Explorer</h1>
-            <p className="text-sm text-muted-foreground">
-              Inspect generated outputs, datasets, and workflow context lineage.
-            </p>
-          </div>
-        </div>
+      <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto space-y-6">
+        <PageHeader
+          eyebrow="STORAGE / FILES & OUTPUTS"
+          title="Artifacts & Memory Explorer"
+          description="Inspect immutable workspace files, generated media, and workflow outputs."
+        />
 
         <WorkspaceFiles />
-        <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
-          {/* Sidebar */}
+
+        <div className="grid grid-cols-1 lg:grid-cols-4 gap-5">
           <div className="space-y-4">
-            <div className="bg-card border border-border rounded-lg p-4 space-y-4 shadow-sm">
-              <div>
-                <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider mb-2 block">
-                  Search Store
-                </label>
-                <div className="relative">
-                  <Search className="absolute left-2.5 top-2 text-muted-foreground" size={12} />
-                  <input
-                    className="w-full bg-secondary/50 border border-border rounded-md pl-8 pr-2 py-1.5 text-xs outline-none focus:ring-1 focus:ring-primary"
-                    placeholder="Name, workflow, or type..."
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                  />
-                </div>
+            <div className="bg-card border border-border rounded-xl p-4 space-y-3">
+              <label className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block">
+                Search Store
+              </label>
+              <div className="relative">
+                <Search className="absolute left-2.5 top-2 text-muted-foreground" size={13} />
+                <input
+                  className="w-full h-8 bg-background border border-input rounded-md pl-8 pr-2.5 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                  placeholder="Name, workflow, or type..."
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
               </div>
             </div>
 
-            <div className="bg-primary/5 border border-primary/20 rounded-lg p-4">
-              <div className="flex items-center gap-2 text-primary mb-2">
-                <Database size={16} />
-                <span className="text-xs font-bold uppercase">Memory Usage</span>
+            <div className="bg-card border border-border rounded-md p-4">
+              <div className="flex items-center gap-2 text-primary mb-1.5">
+                <Database size={14} />
+                <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.12em]">Stored Artifacts</span>
               </div>
-              <div className="text-2xl font-bold text-primary">{artifacts.data.length}</div>
-              <div className="text-[10px] text-muted-foreground mt-1">
+              <div className="font-display text-3xl font-medium text-foreground tabular-nums">{artifacts.data.length}</div>
+              <div className="text-[11px] text-muted-foreground mt-0.5">
                 {filtered.length !== artifacts.data.length
                   ? `${filtered.length} matching filter`
-                  : 'Total artifacts stored'}
+                  : 'Total artifacts recorded'}
               </div>
             </div>
           </div>
 
-          {/* Artifact List */}
-          <div className="lg:col-span-3 space-y-4">
-            <div className="bg-card border border-border rounded-lg shadow-sm overflow-hidden">
-              <div className="p-3 border-b border-border bg-muted/20 flex items-center justify-between">
-                <span className="text-xs font-bold text-muted-foreground">
+          <div className="lg:col-span-3">
+            <div className="bg-card border border-border rounded-md overflow-hidden">
+              <div className="px-5 py-3 border-b border-border bg-secondary/45 flex items-center justify-between">
+                <span className="font-mono text-[10px] uppercase tracking-[0.12em] font-semibold text-foreground tabular-nums">
                   Artifacts ({filtered.length})
                 </span>
               </div>
-              <div className="divide-y divide-border">
-                {filtered.length === 0 ? (
-                  <div className="p-12 text-center text-muted-foreground italic text-sm">
-                    {search
-                      ? 'No artifacts match your search.'
-                      : 'No artifacts have been generated yet. Run a workflow to see results.'}
-                  </div>
-                ) : (
-                  filtered.map((art) => (
+              {filtered.length === 0 ? (
+                <EmptyState
+                  icon={<FileText size={20} />}
+                  title={search ? 'No artifacts match your search' : 'No artifacts generated yet'}
+                  description={search ? 'Try clearing or modifying your filter.' : 'Run a workflow to inspect and download outputs here.'}
+                />
+              ) : (
+                <div className="divide-y divide-border">
+                  {filtered.map((art) => (
                     <div
                       key={art.id}
-                      className="p-4 flex items-center justify-between hover:bg-secondary/20 transition-colors group"
+                      className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-secondary/45 transition-colors"
                     >
-                      <div className="flex items-center gap-4">
-                        <div className="w-10 h-10 bg-muted border border-border rounded flex items-center justify-center text-muted-foreground group-hover:bg-primary/10 group-hover:text-primary transition-colors">
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <div className="w-9 h-9 bg-accent border border-border rounded-lg flex items-center justify-center text-primary shrink-0">
                           {art.type === 'TEXT' || art.type === 'JSON' ? (
-                            <FileText size={20} />
+                            <FileText size={16} />
                           ) : (
-                            <Code size={20} />
+                            <Code size={16} />
                           )}
                         </div>
-                        <div>
-                          <div className="text-sm font-bold text-foreground flex items-center gap-2">
-                            {art.name}
-                            <span className="text-[10px] bg-secondary px-1 rounded text-muted-foreground uppercase">
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-foreground flex flex-wrap items-center gap-2">
+                            <span className="truncate">{art.name}</span>
+                            <span className="text-[10px] bg-secondary border border-border px-1.5 py-0.5 rounded font-semibold text-muted-foreground uppercase">
                               {art.type}
                             </span>
                           </div>
-                          <div className="text-xs text-muted-foreground flex items-center gap-3 mt-0.5">
-                            <span className="flex items-center gap-1">
-                              <Clock size={12} />
+                          <div className="text-xs text-muted-foreground flex flex-wrap items-center gap-2 mt-0.5">
+                            <span className="inline-flex items-center gap-1 tabular-nums">
+                              <Clock size={11} />
                               {new Date(art.createdAt).toLocaleString()}
                             </span>
-                            <span>•</span>
-                            <span className="font-medium text-foreground/70 font-mono text-[10px]">
-                              {art.workflowId}
-                            </span>
+                            <span>·</span>
+                            <span className="font-mono text-[11px]">{art.workflowId}</span>
                           </div>
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
                         <button
+                          type="button"
                           onClick={() => downloadArtifact(art)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-border text-xs font-medium rounded-md hover:bg-secondary transition-colors"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-border bg-card text-foreground text-xs font-medium rounded-md hover:bg-secondary transition-colors"
                           aria-label={`Download ${art.name}`}
                         >
                           <Download size={13} />
                           Download
                         </button>
                         <button
+                          type="button"
                           onClick={() => setPreview(art)}
-                          className="px-3 py-1.5 bg-primary text-primary-foreground text-xs font-bold rounded-md transition-opacity hover:opacity-90"
+                          className="px-3 py-1.5 bg-primary text-primary-foreground text-xs font-medium rounded-md hover:bg-primary-hover transition-colors"
                         >
                           Preview
                         </button>
                       </div>
                     </div>
-                  ))
-                )}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>

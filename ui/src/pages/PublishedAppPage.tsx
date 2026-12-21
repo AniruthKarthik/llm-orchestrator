@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { useParams } from 'react-router-dom';
-import { Download, Loader2, Lock, Send, FileText, AlertCircle } from 'lucide-react';
+import { Download, Loader2, Lock, Send, FileText, Sun, Moon } from 'lucide-react';
+import { useTheme } from '@/hooks/useTheme';
+import { StatusBadge, ErrorAlert } from '@/components/ui/primitives';
 
 interface FieldSpec {
   type: string;
@@ -49,7 +51,7 @@ interface AppRunDetail {
   files: Array<{ id: string; version: number; name: string; mediaType: string; downloadUrl: string }>;
 }
 
-const fieldClass = 'w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-primary';
+const fieldClass = 'w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors';
 
 function renderOutputData(data: unknown): string {
   if (typeof data === 'string') return data;
@@ -63,6 +65,7 @@ function renderOutputData(data: unknown): string {
 
 export default function PublishedAppPage() {
   const { slug = '' } = useParams();
+  const { theme, toggleTheme } = useTheme();
   const storageKey = `orch_app_token:${slug}`;
   const [tokenInput, setTokenInput] = useState('');
   const [token, setToken] = useState(() => sessionStorage.getItem(storageKey) ?? '');
@@ -214,21 +217,30 @@ export default function PublishedAppPage() {
 
   if (!token || (!meta && error)) {
     return (
-      <div className="min-h-screen bg-muted/20 flex items-center justify-center p-6">
+      <div className="min-h-screen relative bg-background flex items-center justify-center p-6">
+        <button
+          type="button"
+          onClick={toggleTheme}
+          aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+          className="absolute top-5 right-5 inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border bg-card text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
+        >
+          {theme === 'light' ? <Moon size={14} /> : <Sun size={14} />}
+          <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
+        </button>
+
         <form onSubmit={submitToken} className="w-full max-w-sm rounded-xl border border-border bg-card p-6 shadow-sm space-y-4">
           <div className="flex items-center gap-2 font-semibold text-base text-foreground">
-            <Lock size={18} className="text-primary" /> Open app: {slug}
-          </div>
-          <p className="text-xs text-muted-foreground">
-            Enter your scoped app access key. This key only grants access to this published app view.
-          </p>
-          {error && (
-            <div role="alert" className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 flex items-center gap-1.5">
-              <AlertCircle size={13} /> {error}
+            <div className="w-8 h-8 rounded-lg bg-accent border border-border flex items-center justify-center text-primary">
+              <Lock size={15} />
             </div>
-          )}
-          <label className="block space-y-1 text-xs">
-            <span className="font-medium">App access key</span>
+            <span className="font-display text-lg font-medium">Open app: {slug}</span>
+          </div>
+          <p className="text-xs text-muted-foreground leading-relaxed">
+            Enter your scoped app access key. This key only grants access to this published view.
+          </p>
+          {error && <ErrorAlert message={error} />}
+          <label className="block space-y-1.5 text-xs">
+            <span className="font-medium text-foreground">App access key</span>
             <input
               type="password"
               required
@@ -239,7 +251,7 @@ export default function PublishedAppPage() {
               className={fieldClass}
             />
           </label>
-          <button type="submit" className="w-full rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90">
+          <button type="submit" className="w-full h-9 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary-hover transition-colors">
             Continue
           </button>
         </form>
@@ -249,7 +261,7 @@ export default function PublishedAppPage() {
 
   if (!meta) {
     return (
-      <div className="min-h-screen bg-muted/20 flex items-center justify-center p-6">
+      <div className="min-h-screen bg-background flex items-center justify-center p-6">
         <Loader2 className="animate-spin text-primary" size={24} />
       </div>
     );
@@ -261,32 +273,38 @@ export default function PublishedAppPage() {
     : 0;
 
   return (
-    <div className="min-h-screen bg-muted/20 p-6">
+    <div className="min-h-screen bg-background p-6">
       <div className="max-w-3xl mx-auto space-y-5">
         <header className="rounded-xl border border-border bg-card p-5 flex items-start justify-between gap-4">
-          <div>
-            <h1 className="text-xl font-bold text-foreground">{meta.title}</h1>
+          <div className="min-w-0">
+            <h1 className="font-display text-2xl font-medium tracking-tight text-foreground">{meta.title}</h1>
             {meta.description && <p className="text-sm text-muted-foreground mt-1">{meta.description}</p>}
-            <p className="text-[11px] text-muted-foreground mt-2 uppercase tracking-wider font-semibold">
-              {meta.mode} view · release v{meta.releaseVersion} · pinned template {meta.templateId}@v{meta.templateVersion}
+            <p className="font-mono text-[10px] text-muted-foreground mt-2 uppercase tracking-[0.12em]">
+              {meta.mode} view · release v{meta.releaseVersion} · pinned {meta.templateId}@v{meta.templateVersion}
             </p>
           </div>
-          <button type="button" onClick={signOut} className="rounded border border-border px-3 py-1 text-xs hover:bg-secondary">
-            Sign out
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+              className="p-1.5 rounded-md border border-border bg-card text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
+            >
+              {theme === 'light' ? <Moon size={14} /> : <Sun size={14} />}
+            </button>
+            <button type="button" onClick={signOut} className="rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-secondary transition-colors">
+              Sign out
+            </button>
+          </div>
         </header>
 
-        {error && (
-          <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-600 flex items-center gap-2">
-            <AlertCircle size={14} /> {error}
-          </div>
-        )}
+        {error && <ErrorAlert message={error} />}
 
         <form onSubmit={submitRun} className="rounded-xl border border-border bg-card p-5 space-y-4">
           {inputEntries.map(([key, spec]) => (
-            <label key={key} className="block space-y-1 text-sm">
-              <span className="font-medium text-xs">
-                {key} {spec.required && <span className="text-red-500">*</span>}
+            <label key={key} className="block space-y-1.5 text-sm">
+              <span className="font-medium text-xs text-foreground">
+                {key} {spec.required && <span className="text-danger-text">*</span>}
                 {spec.description && <span className="text-muted-foreground font-normal"> — {spec.description}</span>}
               </span>
               {spec.type === 'bool' ? (
@@ -309,8 +327,8 @@ export default function PublishedAppPage() {
           ))}
 
           {meta.mode === 'chat' && (
-            <label className="block space-y-1 text-sm">
-              <span className="font-medium text-xs">Message</span>
+            <label className="block space-y-1.5 text-sm">
+              <span className="font-medium text-xs text-foreground">Message</span>
               <textarea
                 required
                 rows={3}
@@ -322,7 +340,7 @@ export default function PublishedAppPage() {
             </label>
           )}
 
-          <button type="submit" disabled={busy} className="inline-flex items-center gap-1.5 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50">
+          <button type="submit" disabled={busy} className="inline-flex items-center gap-1.5 h-9 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary-hover transition-colors disabled:opacity-50">
             {busy ? <Loader2 size={14} className="animate-spin" /> : meta.mode === 'chat' ? <Send size={14} /> : <FileText size={14} />}
             {meta.mode === 'chat' ? 'Send' : meta.mode === 'report' ? 'Generate report' : 'Submit'}
           </button>
@@ -330,34 +348,37 @@ export default function PublishedAppPage() {
 
         {activeRun && (
           <section className="rounded-xl border border-border bg-card p-5 space-y-4">
-            <div className="flex items-center justify-between text-sm">
-              <span className="font-semibold">Run {activeRun.status}</span>
-              <span className="text-xs text-muted-foreground">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-foreground">Run {activeRun.status}</span>
+                <StatusBadge status={activeRun.status} />
+              </div>
+              <span className="text-xs text-muted-foreground tabular-nums">
                 {activeRun.progress.completed}/{activeRun.progress.total} steps complete ({pct}%)
               </span>
             </div>
             <div className="h-2 rounded-full bg-secondary overflow-hidden">
               <div className="h-full bg-primary transition-all" style={{ width: `${pct}%` }} />
             </div>
-            {activeRun.message && <p className="text-xs text-red-600">{activeRun.message}</p>}
+            {activeRun.message && <p className="text-xs text-danger-text">{activeRun.message}</p>}
             {activeRun.outputs.length > 0 && (
               <div className="space-y-3">
                 {activeRun.outputs.map((out) => (
-                  <div key={out.artifactId} className="rounded-lg border border-border bg-muted/20 p-3 space-y-1">
+                  <div key={out.artifactId} className="rounded-lg border border-border bg-muted/30 p-3.5 space-y-1.5">
                     <div className="text-xs font-semibold text-foreground">{out.name}</div>
-                    <pre className="text-xs whitespace-pre-wrap break-words font-sans text-foreground">{renderOutputData(out.data)}</pre>
+                    <pre className="text-xs whitespace-pre-wrap break-words font-sans text-foreground leading-relaxed">{renderOutputData(out.data)}</pre>
                   </div>
                 ))}
               </div>
             )}
             {(activeRun.artifacts.length > 0 || activeRun.files.length > 0) && (
-              <div className="flex flex-wrap gap-2 pt-2 border-t border-border">
+              <div className="flex flex-wrap gap-2 pt-3 border-t border-border">
                 {activeRun.artifacts.map((art) => (
                   <button
                     key={art.id}
                     type="button"
                     onClick={() => void downloadProtected(art.downloadUrl, `${art.name}.json`)}
-                    className="inline-flex items-center gap-1.5 rounded border border-border px-3 py-1.5 text-xs hover:bg-secondary"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-secondary transition-colors"
                   >
                     <Download size={12} /> {art.name}
                   </button>
@@ -367,7 +388,7 @@ export default function PublishedAppPage() {
                     key={`${file.id}@${file.version}`}
                     type="button"
                     onClick={() => void downloadProtected(file.downloadUrl, file.name)}
-                    className="inline-flex items-center gap-1.5 rounded border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs text-primary"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-primary/40 bg-primary-soft px-3 py-1.5 text-xs font-medium text-primary hover:opacity-90"
                   >
                     <Download size={12} /> {file.name}
                   </button>
@@ -379,12 +400,17 @@ export default function PublishedAppPage() {
 
         {runs.length > 0 && (
           <section className="rounded-xl border border-border bg-card p-4 space-y-2">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Recent runs</h2>
+            <h2 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Recent runs</h2>
             <ul className="divide-y divide-border text-xs">
               {runs.map((r) => (
-                <li key={r.runId} className="py-2 flex items-center justify-between gap-2">
-                  <span>{r.status} · {r.progress.completed}/{r.progress.total} steps · {new Date(r.createdAt).toLocaleString()}</span>
-                  <button type="button" onClick={() => void loadRunDetail(r.runId)} className="text-primary hover:underline">
+                <li key={r.runId} className="py-2.5 flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusBadge status={r.status} />
+                    <span className="text-muted-foreground tabular-nums">
+                      {r.progress.completed}/{r.progress.total} steps · {new Date(r.createdAt).toLocaleString()}
+                    </span>
+                  </div>
+                  <button type="button" onClick={() => void loadRunDetail(r.runId)} className="text-primary font-medium hover:underline">
                     View
                   </button>
                 </li>
@@ -396,4 +422,3 @@ export default function PublishedAppPage() {
     </div>
   );
 }
-

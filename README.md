@@ -20,8 +20,9 @@ It prioritizes reliability, modularity, and intelligence, handling complex task 
 - **Human-in-the-Loop:** Pause execution for manual approval or intervention via REST/UI.
 - **Resiliency:** Automatic retries, panic recovery, and stage-level checkpointing.
 - **Real-time Observability:** Event-driven architecture with WebSockets for live UI updates and token usage tracking.
-- **Pluggable Providers:** Native support for Groq, OpenAI, Anthropic, and Google Gemini.
-- **Persistence:** Repository pattern with support for in-memory and PostgreSQL storage.
+- **Pluggable Providers:** Native support for Groq, OpenAI, Anthropic, Gemini, and local OpenAI-compatible endpoints (`LOCAL_LLM_URL`) with policy-driven routing.
+- **Enterprise Runtime:** Multi-workspace isolation (`000015`–`000036`), RBAC/OIDC sessions, encrypted vault credentials, `owner_epoch` execution fencing, versioned binary file handles, attributable approvals and `action_effects` ledger, concurrent budgets, isolated external workers, versioned catalog/tools, MCP/A2A interoperability, goal-driven coordination, typed decisions, Google Workspace/messaging/IMAP-SMTP connectors, domain memory, cron/interval schedules, verified event triggers, scoped knowledge retrieval, reusable templates, published user-facing apps, and multimodal/voice/document/video workers. See [progress.md](progress.md) for verification status and [todo.md](todo.md) for production release tasks.
+- **Persistence:** Repository pattern with support for in-memory and PostgreSQL 17 storage (migrations `000001`–`000036`).
 
 ---
 
@@ -202,10 +203,13 @@ The browser smoke uses a fake provider and memory storage. [Verification details
 See the [Documentation Index](docs/README.md) for the full project knowledge base, or go directly to the main guides:
 
 - [Architecture](docs/architecture.md) — System shape, runtime boundaries, and extension points.
+- [Build & Deploy](docs/build-and-deploy.md) — Enterprise deployment modes, PostgreSQL 17 migrations (`000001`–`000036`), backups, probes, and recovery playbooks.
+- [Benchmark Evidence](docs/m04-benchmark-evidence.md) — M04 multi-tenant workflow & failure matrix verification results.
 - [API Reference](docs/api-reference.md) — REST endpoints, pagination cursors, WebSocket events, and error behavior.
 - [Security](docs/security.md) — Authentication, browser sessions, CSRF protection, and scoped CI credentials.
 - [Testing](docs/testing.md) — Test suites, verification commands, and scope of evidence.
 - [Operations](docs/operations.md) — Run modes, troubleshooting, migration recovery, and scoped CI triggers.
+- [Production Release Backlog](todo.md) — Remaining hardening, live-vendor, and deployment release tasks (`R01`–`R25`).
 
 ---
 

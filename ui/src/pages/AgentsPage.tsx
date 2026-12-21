@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Shield, Cpu, Search, Users, Loader2, Plus, X, CheckCircle2, AlertCircle, Pencil } from 'lucide-react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
+import { PageHeader, ErrorAlert, EmptyState } from '@/components/ui/primitives';
 import api from '@/api/client';
 import type { Agent } from '@/types';
 
@@ -10,7 +11,7 @@ interface ToolAction {
 }
 
 const ROLES = ['EXECUTOR', 'RESEARCHER', 'PLANNER', 'REVIEWER', 'EVALUATOR'] as const;
-const field = 'w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-primary';
+const field = 'w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors';
 
 function agentTools(agent: Agent): string[] {
   if (Array.isArray(agent.tools) && agent.tools.length > 0) return agent.tools;
@@ -25,7 +26,6 @@ export default function AgentsPage() {
   const [availableTools, setAvailableTools] = useState<ToolAction[]>([]);
   const [showForm, setShowForm] = useState(false);
 
-  // Form state
   const [agentId, setAgentId] = useState('');
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -145,97 +145,90 @@ export default function AgentsPage() {
 
   if (agents.isLoading) {
     return (
-      <div className="p-6 max-w-[1600px] mx-auto flex justify-center items-center h-[50vh]">
-        <Loader2 className="animate-spin h-8 w-8 text-primary" />
+      <div className="p-6 max-w-[1440px] mx-auto flex justify-center items-center h-[50vh]">
+        <Loader2 className="animate-spin h-6 w-6 text-primary" />
       </div>
     );
   }
 
   if (agents.error) {
     return (
-      <div className="p-6 max-w-[1600px] mx-auto">
-        <div className="bg-red-500/10 border border-red-500/20 text-red-500 p-4 rounded-lg">
-          <h2 className="font-bold mb-1">Failed to Load Agents</h2>
-          <p className="text-sm font-mono">{agents.error}</p>
-          <button onClick={fetchAgents} className="mt-3 text-xs font-medium text-red-600 hover:underline">
-            Retry →
-          </button>
-        </div>
+      <div className="p-6 max-w-[1440px] mx-auto">
+        <ErrorAlert title="Failed to Load Agents" message={agents.error} onRetry={fetchAgents} />
       </div>
     );
   }
 
   return (
-    <div className="p-6 max-w-[1600px] mx-auto space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-        <div>
-          <h1 className="text-xl font-bold text-foreground">Agent Registry</h1>
-          <p className="text-sm text-muted-foreground">
-            Create, configure, and publish specialized agents with selected models and tools.
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
-          <div className="text-xs text-muted-foreground bg-secondary px-3 py-1 rounded border border-border">
-            {agents.data.length} registered
-          </div>
-          {canManage && (
-            <button
-              type="button"
-              onClick={() => { resetForm(); setFormSuccess(''); setShowForm((v) => !v); }}
-              className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90"
-            >
-              <Plus size={14} /> Create agent
-            </button>
-          )}
-        </div>
-      </div>
+    <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto space-y-6">
+      <PageHeader
+        eyebrow="CATALOG / SPECIALISTS"
+        title="Agent Registry"
+        description="Create, configure, and publish versioned specialist agents with assigned models and tools."
+        actions={
+          <>
+            <span className="text-xs font-medium text-muted-foreground bg-card px-2.5 py-1 rounded-md border border-border tabular-nums">
+              {agents.data.length} registered
+            </span>
+            {canManage && (
+              <button
+                type="button"
+                onClick={() => { resetForm(); setFormSuccess(''); setShowForm((v) => !v); }}
+                className="inline-flex items-center gap-1.5 h-8 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground hover:bg-primary-hover transition-colors"
+              >
+                <Plus size={14} /> Create agent
+              </button>
+            )}
+          </>
+        }
+      />
 
       {sessionRole && !canManage && (
-        <p role="note" className="rounded border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+        <p role="note" className="rounded-lg border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground">
           Read-only view: creating or configuring agents requires the builder or owner role.
         </p>
       )}
 
       {formSuccess && (
-        <div role="status" className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+        <div role="status" className="rounded-lg border border-success-border bg-success-bg px-4 py-2.5 text-xs text-success-text flex items-center gap-2 font-medium">
           <CheckCircle2 size={14} /> {formSuccess}
         </div>
       )}
 
       {showForm && canManage && (
-        <form onSubmit={submitAgent} className="rounded-lg border border-border bg-card p-5 space-y-4 shadow-sm">
+        <form onSubmit={submitAgent} className="rounded-md border border-border-strong bg-card p-6 space-y-4">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">Configure &amp; publish agent</h2>
-            <button type="button" onClick={() => setShowForm(false)} className="p-1 rounded hover:bg-secondary text-muted-foreground" aria-label="Close agent form">
+            <h2 className="font-display text-lg font-medium text-foreground">Configure &amp; publish agent</h2>
+            <button type="button" onClick={() => setShowForm(false)} className="p-1 rounded-md hover:bg-secondary text-muted-foreground" aria-label="Close agent form">
               <X size={16} />
             </button>
           </div>
           {formError && (
-            <div role="alert" className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 flex items-center gap-2">
+            <div role="alert" className="rounded-md border border-danger-border bg-danger-bg px-3 py-2 text-xs text-danger-text flex items-center gap-2">
               <AlertCircle size={14} /> {formError}
             </div>
           )}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <label className="space-y-1">
-              <span className="text-xs font-semibold">Agent ID</span>
+              <span className="text-xs font-semibold text-foreground">Agent ID</span>
               <input required pattern="[a-zA-Z0-9][a-zA-Z0-9_.-]*" placeholder="e.g. ops-analyst" value={agentId} onChange={(e) => setAgentId(e.target.value)} className={field} />
             </label>
             <label className="space-y-1">
-              <span className="text-xs font-semibold">Display name</span>
+              <span className="text-xs font-semibold text-foreground">Display name</span>
               <input required placeholder="e.g. Operations Analyst" value={name} onChange={(e) => setName(e.target.value)} className={field} />
             </label>
             <label className="space-y-1">
-              <span className="text-xs font-semibold">Role</span>
+              <span className="text-xs font-semibold text-foreground">Role</span>
               <select value={role} onChange={(e) => setRole(e.target.value)} className={field}>
                 {ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
               </select>
             </label>
             <label className="space-y-1">
-              <span className="text-xs font-semibold">Credential scope (optional)</span>
+              <span className="text-xs font-semibold text-foreground">Credential scope (optional)</span>
               <input placeholder="e.g. ops_team" value={credentialScope} onChange={(e) => setCredentialScope(e.target.value)} className={field} />
             </label>
             <label className="space-y-1">
-              <span className="text-xs font-semibold">Provider</span>
+              <span className="text-xs font-semibold text-foreground">Provider</span>
               <select value={provider} onChange={(e) => { setProvider(e.target.value); setModel(''); }} className={field}>
                 <option value="">None (routed at runtime)</option>
                 {providers.data.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
@@ -243,7 +236,7 @@ export default function AgentsPage() {
               </select>
             </label>
             <label className="space-y-1">
-              <span className="text-xs font-semibold">Model</span>
+              <span className="text-xs font-semibold text-foreground">Model</span>
               {providerModels.length > 0 ? (
                 <select value={model} onChange={(e) => setModel(e.target.value)} className={field}>
                   <option value="">Select model…</option>
@@ -254,23 +247,23 @@ export default function AgentsPage() {
               )}
             </label>
             <label className="space-y-1 md:col-span-2">
-              <span className="text-xs font-semibold">Description</span>
+              <span className="text-xs font-semibold text-foreground">Description</span>
               <input placeholder="What does this agent handle?" value={description} onChange={(e) => setDescription(e.target.value)} className={field} />
             </label>
             <label className="space-y-1 md:col-span-2">
-              <span className="text-xs font-semibold">System instructions</span>
+              <span className="text-xs font-semibold text-foreground">System instructions</span>
               <textarea rows={3} placeholder="Guide how this agent behaves and formats outputs…" value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} className={field} />
             </label>
           </div>
 
-          <div className="space-y-2">
-            <span className="text-xs font-semibold block">Tools &amp; capabilities</span>
+          <div className="space-y-2.5">
+            <span className="text-xs font-semibold block text-foreground">Tools &amp; capabilities</span>
             {availableTools.length > 0 && (
               <div className="flex flex-wrap gap-2">
                 {availableTools.map((tool) => (
-                  <label key={tool.name} className="inline-flex items-center gap-1.5 rounded border border-border bg-secondary/40 px-2.5 py-1 text-xs cursor-pointer">
+                  <label key={tool.name} className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/60 px-2.5 py-1 text-xs cursor-pointer hover:bg-secondary">
                     <input type="checkbox" checked={selectedTools.includes(tool.name)} onChange={() => toggleTool(tool.name)} className="accent-primary" />
-                    <span>{tool.name}</span>
+                    <span className="font-mono text-[11px]">{tool.name}</span>
                   </label>
                 ))}
               </div>
@@ -283,16 +276,16 @@ export default function AgentsPage() {
                 value={customTool}
                 onChange={(e) => setCustomTool(e.target.value)}
                 onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addCustomTool(); } }}
-                className="h-8 w-64 rounded-md border border-border bg-background px-2.5 text-xs"
+                className="h-8 w-64 rounded-md border border-input bg-background px-2.5 text-xs focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
               />
-              <button type="button" onClick={addCustomTool} className="h-8 rounded-md border border-border px-3 text-xs hover:bg-secondary">
+              <button type="button" onClick={addCustomTool} className="h-8 rounded-md border border-border bg-card px-3 text-xs font-medium hover:bg-secondary">
                 Add tool
               </button>
             </div>
             {selectedTools.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
                 {selectedTools.map((tool) => (
-                  <span key={tool} className="inline-flex items-center gap-1 rounded bg-primary/10 border border-primary/20 px-2 py-0.5 text-xs text-primary">
+                  <span key={tool} className="inline-flex items-center gap-1 rounded-md bg-accent border border-border px-2 py-0.5 text-xs font-medium text-accent-foreground">
                     {tool}
                     <button type="button" onClick={() => toggleTool(tool)} aria-label={`Remove ${tool}`} className="hover:text-foreground">×</button>
                   </span>
@@ -301,20 +294,20 @@ export default function AgentsPage() {
             )}
           </div>
 
-          <div className="flex items-center gap-2 pt-2 border-t border-border">
-            <button type="submit" disabled={saving} className="inline-flex items-center gap-1.5 rounded-md bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50">
+          <div className="flex items-center gap-2 pt-3 border-t border-border">
+            <button type="submit" disabled={saving} className="inline-flex items-center gap-1.5 rounded-md bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-50">
               {saving && <Loader2 size={13} className="animate-spin" />}
               Save &amp; publish agent
             </button>
-            <button type="button" onClick={() => setShowForm(false)} className="rounded-md border border-border px-4 py-2 text-xs hover:bg-secondary">
+            <button type="button" onClick={() => setShowForm(false)} className="rounded-md border border-border bg-card px-4 py-2 text-xs font-medium hover:bg-secondary">
               Cancel
             </button>
           </div>
         </form>
       )}
 
-      <div className="bg-card border border-border rounded-lg shadow-sm overflow-hidden flex flex-col">
-        <div className="p-3 border-b border-border flex items-center gap-3 bg-muted/20">
+      <div className="bg-card border border-border rounded-md overflow-hidden flex flex-col">
+        <div className="px-5 py-3 border-b border-border flex items-center gap-3 bg-secondary/45">
           <div className="relative flex-1 max-w-md">
             <Search className="absolute left-2.5 top-2 text-muted-foreground" size={14} />
             <input
@@ -322,84 +315,82 @@ export default function AgentsPage() {
               placeholder="Filter by name, role, provider, or ID..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="h-8 w-full bg-background border border-border rounded-md pl-8 pr-3 text-xs focus:outline-none focus:ring-1 focus:ring-primary transition-colors"
+              className="h-8 w-full bg-card border border-input rounded-md pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
             />
           </div>
         </div>
 
         {filtered.length === 0 ? (
-          <div className="py-20 text-center">
-            <Users size={48} className="mx-auto text-muted-foreground opacity-20 mb-4" />
-            <p className="text-muted-foreground text-sm">
-              {search ? 'No agents match your search.' : 'No registered agents found in the registry.'}
-            </p>
-            {!search && (
-              <p className="text-xs text-muted-foreground mt-2">
-                {canManage
+          <EmptyState
+            icon={<Users size={20} />}
+            title={search ? 'No agents match your search' : 'No registered agents yet'}
+            description={
+              search
+                ? 'Try a different filter.'
+                : canManage
                   ? 'Click "Create agent" above to configure an agent, select its model, and assign tools.'
-                  : 'Agents appear here after a builder or owner publishes one.'}
-              </p>
-            )}
-          </div>
+                  : 'Agents appear here after a builder or owner publishes one.'
+            }
+          />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-muted/50 border-b border-border text-[11px] text-muted-foreground uppercase tracking-wider font-bold">
-                  <th className="px-4 py-3">Agent Name / ID</th>
-                  <th className="px-4 py-3">Role</th>
-                  <th className="px-4 py-3">Intelligence Source</th>
-                  <th className="px-4 py-3">Tools</th>
-                  {canManage && <th className="px-4 py-3 text-right">Actions</th>}
+                <tr className="bg-muted/40 border-b border-border text-[11px] text-muted-foreground uppercase tracking-wider font-semibold">
+                  <th className="px-4 py-2.5">Agent</th>
+                  <th className="px-4 py-2.5">Role</th>
+                  <th className="px-4 py-2.5">Model Source</th>
+                  <th className="px-4 py-2.5">Tools</th>
+                  {canManage && <th className="px-4 py-2.5 text-right">Actions</th>}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-border text-sm font-medium">
+              <tbody className="divide-y divide-border text-sm">
                 {filtered.map((agent) => {
                   const tools = agentTools(agent);
                   return (
-                    <tr key={agent.id} className="hover:bg-secondary/20 transition-colors">
-                      <td className="px-4 py-4">
+                    <tr key={agent.id} className="hover:bg-secondary/45 transition-colors">
+                      <td className="px-4 py-3.5">
                         <div className="flex flex-col">
-                          <span className="text-foreground">{agent.name || '—'}</span>
-                          <span className="text-[10px] text-muted-foreground font-mono">{agent.id}</span>
+                          <span className="font-semibold text-foreground">{agent.name || '—'}</span>
+                          <span className="text-[11px] text-muted-foreground font-mono">{agent.id}</span>
                         </div>
                       </td>
-                      <td className="px-4 py-4">
-                        <div className="flex items-center gap-2">
-                          <Shield size={14} className="text-blue-500" />
-                          <span className="text-xs">{agent.role || '—'}</span>
+                      <td className="px-4 py-3.5">
+                        <div className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+                          <Shield size={13} className="text-info-text" />
+                          <span>{agent.role || '—'}</span>
                         </div>
                       </td>
-                      <td className="px-4 py-4">
-                        <div className="flex items-center gap-2">
-                          <Cpu size={14} className="text-purple-500" />
-                          <span className="text-xs">
-                            {agent.provider ? `${agent.provider}${agent.model ? ` (${agent.model})` : ''}` : '—'}
+                      <td className="px-4 py-3.5">
+                        <div className="inline-flex items-center gap-1.5 text-xs text-foreground">
+                          <Cpu size={13} className="text-primary" />
+                          <span className="font-mono text-[11px]">
+                            {agent.provider ? `${agent.provider}${agent.model ? ` / ${agent.model}` : ''}` : '—'}
                           </span>
                         </div>
                       </td>
-                      <td className="px-4 py-4">
+                      <td className="px-4 py-3.5">
                         <div className="flex flex-wrap gap-1">
                           {tools.length > 0 ? (
                             tools.map((cap) => (
                               <span
                                 key={cap}
-                                className="px-1.5 py-0.5 bg-secondary text-[10px] rounded border border-border text-muted-foreground"
+                                className="px-2 py-0.5 bg-secondary text-[10px] font-mono rounded-md border border-border text-foreground"
                               >
                                 {cap}
                               </span>
                             ))
                           ) : (
-                            <span className="text-[10px] text-muted-foreground italic">Generic (no tools)</span>
+                            <span className="text-[11px] text-muted-foreground">Generic (no tools)</span>
                           )}
                         </div>
                       </td>
                       {canManage && (
-                        <td className="px-4 py-4 text-right">
+                        <td className="px-4 py-3.5 text-right">
                           <button
                             type="button"
                             onClick={() => openEdit(agent)}
-                            className="inline-flex items-center gap-1 rounded border border-border px-2.5 py-1 text-xs hover:bg-secondary"
+                            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium hover:bg-secondary transition-colors"
                           >
                             <Pencil size={12} /> Configure
                           </button>

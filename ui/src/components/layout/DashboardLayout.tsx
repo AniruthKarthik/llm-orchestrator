@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -6,7 +6,6 @@ import {
   Package,
   Settings,
   Activity,
-  Terminal,
   Database,
   Users,
   HardDrive,
@@ -14,8 +13,9 @@ import {
   Sun,
   Moon,
   Coins,
-  ChevronDown,
-  ChevronRight,
+  Plus,
+  Search,
+  Layers,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useWebSocket } from '@/hooks/useWebSocket';
@@ -23,30 +23,9 @@ import { WsContext } from '@/context/WsContext';
 import { useStorageMode } from '@/hooks/useStorageMode';
 import { useTheme } from '@/hooks/useTheme';
 import { InMemoryBanner } from '@/components/ui/InMemoryBanner';
+import { CommandPalette } from '@/components/layout/CommandPalette';
 import { toast } from '@/store/useToastStore';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
-
-interface SidebarItemProps {
-  icon: React.ReactNode;
-  label: string;
-  to: string;
-  active?: boolean;
-}
-
-const SidebarItem = ({ icon, label, to, active }: SidebarItemProps) => (
-  <Link
-    to={to}
-    className={cn(
-      'flex items-center gap-2.5 px-3 py-2 rounded-md transition-colors text-sm',
-      active
-        ? 'bg-secondary text-secondary-foreground font-medium'
-        : 'text-muted-foreground hover:bg-secondary/50 hover:text-foreground font-medium'
-    )}
-  >
-    {icon}
-    <span>{label}</span>
-  </Link>
-);
 
 function useTokenUsage() {
   const usage = useWorkflowStore((state) => state.metrics?.tokenUsage);
@@ -75,9 +54,19 @@ function fmt(n: number): string {
   return String(n);
 }
 
-function TokenUsagePanel() {
+function TokenUsagePopover() {
   const usage = useTokenUsage();
-  const [expanded, setExpanded] = useState(false);
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onClick = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    window.addEventListener('mousedown', onClick);
+    return () => window.removeEventListener('mousedown', onClick);
+  }, [open]);
 
   const total = usage?.totalTokens ?? 0;
   const prompt = usage?.totalPromptTokens ?? 0;
@@ -85,86 +74,102 @@ function TokenUsagePanel() {
   const byModel = usage?.byModel ?? [];
 
   return (
-    <div className="rounded-md border border-border bg-muted/30 overflow-hidden text-xs">
+    <div ref={wrapRef} className="relative">
       <button
-        onClick={() => setExpanded((e) => !e)}
-        className="w-full flex items-center justify-between px-2.5 py-2 hover:bg-muted/50 transition-colors"
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border bg-card hover:bg-secondary text-xs font-medium text-foreground transition-colors"
       >
-        <div className="flex items-center gap-1.5 text-muted-foreground font-medium">
-          <Coins size={12} className="text-amber-500" />
-          <span>Token Usage</span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <span className="font-bold text-foreground">{total === 0 ? '–' : fmt(total)}</span>
-          {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-        </div>
+        <Coins size={13} className="text-warning-text" />
+        <span className="hidden sm:inline text-muted-foreground">Token Usage</span>
+        <span className="font-mono font-semibold tabular-nums">{total === 0 ? '—' : fmt(total)}</span>
       </button>
 
-      {expanded && (
-        <div className="border-t border-border px-2.5 py-2 space-y-2">
+      {open && (
+        <div className="absolute right-0 mt-2 w-64 rounded-md border border-border-strong bg-popover shadow-xl p-3.5 text-xs space-y-2.5 z-50">
+          <div className="flex items-center justify-between border-b border-border pb-2">
+            <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground font-semibold">
+              Token Usage
+            </span>
+            <span className="font-mono font-semibold text-foreground tabular-nums">
+              {total === 0 ? '0' : fmt(total)}
+            </span>
+          </div>
           {total === 0 ? (
-            <p className="text-muted-foreground/60 italic">No token usage recorded yet.</p>
+            <p className="text-muted-foreground">No token usage recorded yet.</p>
           ) : (
-            <>
+            <div className="space-y-1.5">
               <div className="flex justify-between text-muted-foreground">
                 <span>Prompt</span>
-                <span className="font-medium text-foreground">{fmt(prompt)}</span>
+                <span className="font-mono font-medium text-foreground tabular-nums">{fmt(prompt)}</span>
               </div>
               <div className="flex justify-between text-muted-foreground">
                 <span>Completion</span>
-                <span className="font-medium text-foreground">{fmt(completion)}</span>
+                <span className="font-mono font-medium text-foreground tabular-nums">{fmt(completion)}</span>
               </div>
               {byModel.length > 0 && (
-                <div className="pt-1 border-t border-border/50 space-y-1">
-                  <p className="text-[10px] uppercase tracking-wider text-muted-foreground font-semibold">By model</p>
+                <div className="pt-2 border-t border-border space-y-1">
+                  <div className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">By model</div>
                   {byModel.map((m) => (
-                    <div key={m.model} className="flex justify-between items-center gap-1">
-                      <span className="truncate text-muted-foreground max-w-[120px]" title={m.model}>
+                    <div key={m.model} className="flex justify-between items-center gap-2">
+                      <span className="truncate font-mono text-[11px] text-muted-foreground" title={m.model}>
                         {m.model}
                       </span>
-                      <span className="font-medium text-foreground shrink-0">{fmt(m.totalTokens)}</span>
+                      <span className="font-mono font-medium text-foreground tabular-nums shrink-0">{fmt(m.totalTokens)}</span>
                     </div>
                   ))}
                 </div>
               )}
-            </>
+            </div>
           )}
-          <p className="text-[10px] text-muted-foreground/60 pt-0.5">Totals from recorded executions</p>
+          <p className="text-[10px] text-muted-foreground pt-1 border-t border-border">
+            Totals from recorded executions
+          </p>
         </div>
       )}
     </div>
   );
 }
 
+const navItems = [
+  { icon: <LayoutDashboard size={13} />, label: 'Dashboard', to: '/' },
+  { icon: <GitBranch size={13} />, label: 'Workflows', to: '/workflows' },
+  { icon: <Package size={13} />, label: 'Templates', to: '/templates' },
+  { icon: <Activity size={13} />, label: 'Executions', to: '/executions' },
+  { icon: <ListTodo size={13} />, label: 'Queues & Tasks', to: '/queues' },
+  { icon: <Users size={13} />, label: 'Agents', to: '/agents' },
+  { icon: <HardDrive size={13} />, label: 'Providers', to: '/providers' },
+  { icon: <Database size={13} />, label: 'Artifacts & Memory', to: '/artifacts' },
+  { icon: <Settings size={13} />, label: 'Settings', to: '/config' },
+];
+
 export const DashboardLayout = ({ children }: { children: React.ReactNode }) => {
   const location = useLocation();
   const { isConnected, events, addListener } = useWebSocket();
   const storageMode = useStorageMode();
   const { theme, toggleTheme } = useTheme();
+  const [cmdOpen, setCmdOpen] = useState(false);
 
-  const primaryItems = [
-    { icon: <LayoutDashboard size={16} />, label: 'Dashboard', to: '/' },
-    { icon: <GitBranch size={16} />, label: 'Workflows', to: '/workflows' },
-    { icon: <Package size={16} />, label: 'Templates', to: '/templates' },
-    { icon: <Activity size={16} />, label: 'Executions', to: '/executions' },
-  ];
-
-  const secondaryItems = [
-    { icon: <ListTodo size={16} />, label: 'Queues & Tasks', to: '/queues' },
-    { icon: <Users size={16} />, label: 'Agents', to: '/agents' },
-    { icon: <HardDrive size={16} />, label: 'Providers', to: '/providers' },
-    { icon: <Database size={16} />, label: 'Artifacts & Memory', to: '/artifacts' },
-    { icon: <Settings size={16} />, label: 'Settings', to: '/config' },
-  ];
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((o) => !o);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   React.useEffect(() => {
     return addListener((e) => {
       switch (e.type) {
         case 'WORKFLOW_STARTED':
-          toast.info(`Workflow execution started`);
+          toast.info('Workflow execution started');
           break;
         case 'WORKFLOW_COMPLETED':
-          toast.success(`Workflow completed successfully`);
+          toast.success('Workflow completed successfully');
           break;
         case 'WORKFLOW_FAILED': {
           const error = e.payload?.error;
@@ -183,120 +188,150 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
     });
   }, [addListener]);
 
-  const allItems = [...primaryItems, ...secondaryItems];
+  const isRouteActive = (to: string) =>
+    location.pathname === to || (to !== '/' && location.pathname.startsWith(to));
 
   return (
-    <div className="flex h-screen bg-muted/20 overflow-hidden text-sm">
-      {/* Sidebar */}
-      <aside className="w-[240px] border-r border-border bg-card flex flex-col shrink-0">
-        <div className="h-12 border-b border-border flex items-center px-4">
-          <div className="flex items-center gap-2 font-bold text-foreground">
-            <div className="w-6 h-6 bg-primary rounded flex items-center justify-center text-primary-foreground">
-              <Terminal size={14} />
-            </div>
-            <span>LLM Orchestrator</span>
-          </div>
-        </div>
+    <div className="min-h-screen h-screen flex flex-col bg-background overflow-hidden text-sm">
+      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} />
 
-        <div className="flex-1 overflow-y-auto py-3 px-3 space-y-6">
-          <div>
-            <div className="px-2 mb-2 text-xs font-semibold text-muted-foreground uppercase tracking-wider">Core</div>
-            <nav className="space-y-0.5">
-              {primaryItems.map((item) => (
-                <SidebarItem
-                  key={item.to}
-                  {...item}
-                  active={location.pathname === item.to || (item.to !== '/' && location.pathname.startsWith(item.to))}
-                />
-              ))}
-            </nav>
-          </div>
-
-          <div>
-            <div className="px-2 mb-2 text-xs font-semibold text-muted-foreground uppercase tracking-wider">Resources</div>
-            <nav className="space-y-0.5">
-              {secondaryItems.map((item) => (
-                <SidebarItem
-                  key={item.to}
-                  {...item}
-                  active={location.pathname === item.to || (item.to !== '/' && location.pathname.startsWith(item.to))}
-                />
-              ))}
-            </nav>
-          </div>
-        </div>
-
-        <div className="p-3 border-t border-border mt-auto space-y-2">
-          {/* Token usage panel */}
-          <TokenUsagePanel />
-
-          <div
-            className={cn(
-              'flex items-center gap-2 px-2 py-1.5 rounded border text-xs font-medium',
-              isConnected
-                ? 'bg-green-500/10 border-green-500/20 text-green-700'
-                : 'bg-red-500/10 border-red-500/20 text-red-600'
-            )}
-          >
-            <div
+      {/* Dual-tier full-width Editorial Masthead (no permanent left sidebar) */}
+      <header
+        className="bg-card/95 backdrop-blur-md shrink-0 z-30 relative"
+        style={{ boxShadow: 'var(--shadow-masthead)' }}
+      >
+        <span
+          aria-hidden="true"
+          className="absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-primary via-gold to-primary opacity-80"
+        />
+        {/* Tier 1: Brand + Command Search + Actions */}
+        <div className="h-14 px-4 sm:px-6 flex items-center justify-between gap-4 border-b border-border/75">
+          <div className="flex items-center gap-3 min-w-0">
+            <Link to="/" className="flex items-center gap-2.5 group shrink-0">
+              <div className="w-8 h-8 rounded-sm bg-gradient-to-br from-primary to-primary-hover text-primary-foreground flex items-center justify-center shadow-[var(--shadow-primary)] ring-1 ring-white/15 group-hover:scale-[1.03] transition-transform">
+                <Layers size={15} />
+              </div>
+              <div className="flex flex-col leading-none">
+                <span className="font-display text-[17px] font-semibold tracking-tight text-foreground">
+                  LLM Orchestrator
+                </span>
+                <span className="font-mono text-[8.5px] uppercase tracking-[0.2em] text-muted-foreground mt-0.5 hidden sm:block">
+                  Atelier Control Room
+                </span>
+              </div>
+            </Link>
+            <span className="hidden md:inline-block h-5 w-px bg-border" aria-hidden="true" />
+            <span
+              title={isConnected ? 'Real-time event stream connected' : 'Real-time event stream disconnected'}
               className={cn(
-                'w-1.5 h-1.5 rounded-full',
-                isConnected ? 'bg-green-500 animate-pulse' : 'bg-red-500'
-              )}
-            />
-            <span>{isConnected ? 'Engine Connected' : 'Engine Disconnected'}</span>
-          </div>
-        </div>
-      </aside>
-
-      {/* Main Content */}
-      <main className="flex-1 flex flex-col min-w-0">
-        <header className="h-12 border-b border-border bg-card flex items-center justify-between px-4 shrink-0">
-          <div className="flex items-center gap-2 text-sm">
-            <span className="font-semibold text-foreground">
-              {allItems.find(
-                (item) =>
-                  location.pathname === item.to ||
-                  (item.to !== '/' && location.pathname.startsWith(item.to))
-              )?.label || 'Dashboard'}
-            </span>
-          </div>
-          <div className="flex items-center gap-3">
-            <button
-              onClick={toggleTheme}
-              className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors border border-border"
-              title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
-            >
-              {theme === 'light' ? <Moon size={16} /> : <Sun size={16} />}
-            </button>
-            <div
-              className={cn(
-                'flex items-center gap-1.5 px-2 py-1 rounded border text-[10px] font-semibold',
+                'hidden sm:inline-flex items-center gap-1.5 font-mono text-[10px] font-medium uppercase tracking-[0.1em] px-2.5 py-0.5 rounded-sm border shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]',
                 isConnected
-                  ? 'bg-green-500/10 border-green-500/20 text-green-600'
-                  : 'bg-red-500/10 border-red-500/20 text-red-600'
+                  ? 'bg-success-bg border-success-border text-success-text'
+                  : 'bg-danger-bg border-danger-border text-danger-text'
               )}
             >
-              <div
+              <span
                 className={cn(
-                  'w-1 h-1 rounded-full',
-                  isConnected ? 'bg-green-500 animate-pulse' : 'bg-red-500'
+                  'w-1.5 h-1.5 rounded-full',
+                  isConnected ? 'bg-success-text animate-pulse' : 'bg-danger-text'
                 )}
               />
-              {isConnected ? 'WS LIVE' : 'WS OFFLINE'}
-            </div>
+              {isConnected ? 'Live' : 'Offline'}
+            </span>
           </div>
-        </header>
 
-        <div className="flex-1 overflow-auto bg-muted/20">
-          <WsContext.Provider value={{ isConnected, events, addListener }}>
-            {storageMode === 'memory' && <InMemoryBanner />}
-            {children}
-          </WsContext.Provider>
+          {/* Center Quick Jump trigger */}
+          <button
+            type="button"
+            onClick={() => setCmdOpen(true)}
+            className="hidden lg:flex items-center justify-between gap-6 h-8 w-80 px-3 rounded-md border border-input bg-background/80 hover:bg-card hover:border-border-strong text-xs text-muted-foreground transition-all shadow-[inset_0_1px_2px_rgba(25,23,20,0.04)]"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Search size={13} className="text-primary/80" />
+              Jump to page or action…
+            </span>
+            <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded-sm border border-border-strong/70 bg-card text-muted-foreground shadow-2xs">
+              ⌘K
+            </kbd>
+          </button>
+
+          {/* Right Utilities */}
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCmdOpen(true)}
+              aria-label="Open quick navigation"
+              className="lg:hidden inline-flex items-center justify-center h-8 w-8 rounded-md border border-border bg-card text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
+            >
+              <Search size={14} />
+            </button>
+
+            <TokenUsagePopover />
+
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+              title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+              className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-secondary transition-all border border-border bg-card shadow-[var(--shadow-card)]"
+            >
+              {theme === 'light' ? <Moon size={13} className="text-gold" /> : <Sun size={13} className="text-gold" />}
+              <span className="hidden md:inline">{theme === 'light' ? 'Dark' : 'Light'}</span>
+            </button>
+
+            {!['/', '/workflows', '/workflows/new'].includes(location.pathname) && (
+              <Link
+                to="/workflows/new"
+                className="btn-primary inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all"
+              >
+                <Plus size={13} />
+                <span className="hidden sm:inline">New workflow</span>
+              </Link>
+            )}
+          </div>
         </div>
 
+        {/* Tier 2: Horizontal Underline Navigation Rail */}
+        <nav
+          aria-label="Primary navigation"
+          className="px-4 sm:px-6 flex items-center gap-1 overflow-x-auto h-10 bg-sidebar/85"
+        >
+          {navItems.map((item) => {
+            const active = isRouteActive(item.to);
+            return (
+              <Link
+                key={item.to}
+                to={item.to}
+                className={cn(
+                  'relative h-full inline-flex items-center gap-1.5 px-3 text-[12px] font-medium whitespace-nowrap transition-all',
+                  active
+                    ? 'text-foreground bg-primary-soft/55'
+                    : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
+                )}
+              >
+                <span className={cn('transition-colors', active ? 'text-primary' : 'text-muted-foreground')}>
+                  {item.icon}
+                </span>
+                <span>{item.label}</span>
+                {active && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute bottom-0 inset-x-0 h-[2px] bg-gradient-to-r from-primary via-primary to-gold"
+                  />
+                )}
+              </Link>
+            );
+          })}
+        </nav>
+      </header>
+
+      {/* Main Content — 100% edge-to-edge workspace with subtle ambient wash */}
+      <main className="flex-1 min-h-0 overflow-auto workspace-canvas flex flex-col">
+        <WsContext.Provider value={{ isConnected, events, addListener }}>
+          {storageMode === 'memory' && <InMemoryBanner />}
+          <div className="flex-1 min-h-0 flex flex-col">{children}</div>
+        </WsContext.Provider>
       </main>
     </div>
   );
 };
-

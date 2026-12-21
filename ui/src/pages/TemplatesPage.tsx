@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { Package, Download, Upload, RotateCcw, ArrowUpCircle, Pin, PinOff, CheckCircle2, AlertCircle, Play, Globe, Ban } from 'lucide-react';
+import { Package, Download, Upload, RotateCcw, ArrowUpCircle, Pin, PinOff, CheckCircle2, Play, Globe, Ban } from 'lucide-react';
+import { PageHeader, StatusBadge, ErrorAlert } from '@/components/ui/primitives';
 import api from '@/api/client';
 
 interface ConnectionReq {
@@ -71,7 +72,7 @@ interface PublishedApp {
   status: string;
 }
 
-const field = 'rounded-md border border-border bg-background px-3 py-1.5 text-sm';
+const field = 'rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors';
 
 export default function TemplatesPage() {
   const [heads, setHeads] = useState<TemplateHead[]>([]);
@@ -256,72 +257,66 @@ export default function TemplatesPage() {
   const templateIds = Array.from(grouped.keys()).sort();
 
   return (
-    <div className="p-6 max-w-[1600px] mx-auto space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-foreground flex items-center gap-2">
-            <Package size={20} className="text-primary" /> Reusable Templates
-          </h1>
-          <p className="text-sm text-muted-foreground">
-            Publish versioned workflow/agent compositions, transfer bundles across workspaces, and manage pinned instances.
-          </p>
-        </div>
-        {canAuthor && (
-          <label className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-secondary cursor-pointer">
-            <Upload size={14} /> Import bundle
-            <input
-              type="file"
-              accept=".json,application/json"
-              className="sr-only"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) void importBundle(f);
-                e.target.value = '';
-              }}
-            />
-          </label>
-        )}
-      </div>
+    <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto space-y-7">
+      <PageHeader
+        eyebrow="BLUEPRINTS & APPS"
+        title="Reusable Templates"
+        description="Publish versioned workflow compositions, transfer portable bundles, and launch standalone user-facing apps."
+        icon={<Package size={20} className="text-primary" />}
+        actions={
+          canAuthor && (
+            <label className="inline-flex items-center gap-1.5 h-8 rounded-md border border-border bg-card px-3 text-xs font-medium text-foreground hover:bg-secondary cursor-pointer transition-colors">
+              <Upload size={13} /> Import bundle
+              <input
+                type="file"
+                accept=".json,application/json"
+                className="sr-only"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void importBundle(f);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          )
+        }
+      />
 
       {sessionRole && !canInstantiate && (
-        <p role="note" className="rounded border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+        <p role="note" className="rounded-lg border border-border bg-muted/50 px-3.5 py-2.5 text-xs text-muted-foreground">
           Read-only view: publishing requires builder or owner; instantiating and upgrading require operator, builder, or owner.
         </p>
       )}
-      {error && (
-        <div role="alert" className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 flex items-center gap-2">
-          <AlertCircle size={14} /> {error}
-        </div>
-      )}
+      {error && <ErrorAlert message={error} />}
       {statusMsg && (
-        <div role="status" className="rounded border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+        <div role="status" className="rounded-lg border border-success-border bg-success-bg px-4 py-2.5 text-xs text-success-text font-medium flex items-center gap-2">
           <CheckCircle2 size={14} /> {statusMsg}
         </div>
       )}
 
       {instTarget && (
-        <form onSubmit={submitInstantiate} className="rounded-lg border border-primary/40 bg-card p-5 space-y-4">
+        <form onSubmit={submitInstantiate} className="rounded-xl border border-primary/40 bg-card p-5 space-y-4">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">Instantiate {instTarget.spec.name} (v{instTarget.version})</h2>
+            <h2 className="text-sm font-semibold text-foreground">Instantiate {instTarget.spec.name} (v{instTarget.version})</h2>
             <button type="button" onClick={() => setInstTarget(null)} className="text-xs text-muted-foreground hover:text-foreground">Cancel</button>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <label className="space-y-1 text-xs">
-              <span className="font-semibold block">New Workflow ID (optional)</span>
+              <span className="font-semibold block text-foreground">New Workflow ID (optional)</span>
               <input value={wfId} onChange={(e) => setWfId(e.target.value)} placeholder="auto-generated" className={`${field} w-full`} />
             </label>
             <label className="space-y-1 text-xs">
-              <span className="font-semibold block">Workflow Name</span>
+              <span className="font-semibold block text-foreground">Workflow Name</span>
               <input value={wfName} onChange={(e) => setWfName(e.target.value)} placeholder={instTarget.spec.workflow.name} className={`${field} w-full`} />
             </label>
           </div>
           {(instTarget.spec.requiredConnections ?? []).length > 0 && (
             <div className="space-y-2">
-              <div className="text-xs font-semibold">Bind workspace connections</div>
+              <div className="text-xs font-semibold text-foreground">Bind workspace connections</div>
               {(instTarget.spec.requiredConnections ?? []).map((req) => (
                 <div key={req.alias} className="grid grid-cols-1 md:grid-cols-2 gap-2 items-center text-xs">
-                  <span>
-                    <strong>{req.alias}</strong> · {req.provider} · scopes: <span className="font-mono">{req.scopes.join(', ')}</span>
+                  <span className="text-foreground">
+                    <strong>{req.alias}</strong> · {req.provider} · scopes: <span className="font-mono text-muted-foreground">{req.scopes.join(', ')}</span>
                   </span>
                   <select
                     required
@@ -341,12 +336,12 @@ export default function TemplatesPage() {
               ))}
             </div>
           )}
-          <label className="inline-flex items-center gap-2 text-xs">
+          <label className="inline-flex items-center gap-2 text-xs text-foreground">
             <input type="checkbox" checked={pinned} onChange={(e) => setPinned(e.target.checked)} className="accent-primary" />
-            Pin instance to version {instTarget.version} (blocks automatic/accidental upgrades)
+            Pin instance to version {instTarget.version} (blocks accidental upgrades)
           </label>
           <div>
-            <button type="submit" disabled={busy} className="inline-flex items-center gap-1.5 rounded-md bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:opacity-90">
+            <button type="submit" disabled={busy} className="inline-flex items-center gap-1.5 rounded-md bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:bg-primary-hover">
               <Play size={13} /> Instantiate workflow
             </button>
           </div>
@@ -354,9 +349,9 @@ export default function TemplatesPage() {
       )}
 
       <section className="space-y-3">
-        <h2 className="text-base font-semibold">Template Catalog ({templateIds.length})</h2>
+        <h2 className="font-display text-xl font-medium text-foreground border-b border-border pb-2">Template Catalog ({templateIds.length})</h2>
         {templateIds.length === 0 ? (
-          <div className="rounded-lg border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
+          <div className="rounded-xl border border-dashed border-border bg-card p-8 text-center text-sm text-muted-foreground">
             No templates yet. Open a saved workflow in the Builder and click &ldquo;Package as Template&rdquo;, or import a bundle.
           </div>
         ) : (
@@ -365,35 +360,29 @@ export default function TemplatesPage() {
             const head = heads.find((h) => h.id === id);
             const latest = list[0];
             return (
-              <div key={id} className="rounded-lg border border-border bg-card p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              <div key={id} className="rounded-xl border border-border bg-card overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-border bg-muted/30 flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="font-semibold text-foreground flex items-center gap-2">
+                    <div className="font-semibold text-foreground flex flex-wrap items-center gap-2">
                       {latest.spec.name}
                       <span className="text-xs font-mono text-muted-foreground">{id}</span>
-                      {head && (
-                        <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
-                          ACTIVE v{head.currentVersion}
-                        </span>
-                      )}
+                      {head && <StatusBadge tone="success">ACTIVE v{head.currentVersion}</StatusBadge>}
                     </div>
                     {latest.spec.description && <p className="text-xs text-muted-foreground mt-0.5">{latest.spec.description}</p>}
                   </div>
                   {canAuthor && head && head.previousVersion ? (
-                    <button type="button" disabled={busy} onClick={() => void rollback(id, 0)} className="inline-flex items-center gap-1 rounded border border-border px-2.5 py-1 text-xs hover:bg-secondary">
+                    <button type="button" disabled={busy} onClick={() => void rollback(id, 0)} className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium hover:bg-secondary">
                       <RotateCcw size={12} /> Rollback to v{head.previousVersion}
                     </button>
                   ) : null}
                 </div>
-                <div className="divide-y divide-border text-xs">
+                <div className="divide-y divide-border text-xs px-5">
                   {list.map((tv) => (
-                    <div key={tv.version} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                    <div key={tv.version} className="py-3 flex flex-wrap items-center justify-between gap-2">
                       <div className="space-y-0.5">
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold">v{tv.version}</span>
-                          <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${tv.status === 'PUBLISHED' ? 'bg-primary/15 text-primary' : 'bg-secondary text-muted-foreground'}`}>
-                            {tv.status}
-                          </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-foreground tabular-nums">v{tv.version}</span>
+                          <StatusBadge status={tv.status} />
                           <span className="text-muted-foreground">
                             {tv.spec.workflow.tasks.length} tasks · {(tv.spec.agents ?? []).length} agents · {(tv.spec.requiredConnections ?? []).length} connections
                           </span>
@@ -406,20 +395,20 @@ export default function TemplatesPage() {
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         {canAuthor && tv.status !== 'PUBLISHED' && (
-                          <button type="button" disabled={busy} onClick={() => void publish(id, tv.version)} className="rounded border border-primary/40 bg-primary/10 px-2.5 py-1 text-primary font-medium">
+                          <button type="button" disabled={busy} onClick={() => void publish(id, tv.version)} className="rounded-md border border-primary/40 bg-primary-soft px-2.5 py-1 text-primary font-medium">
                             Publish
                           </button>
                         )}
                         {canInstantiate && tv.status === 'PUBLISHED' && (
                           <>
-                            <button type="button" disabled={busy} onClick={() => void exportBundle(id, tv.version)} className="inline-flex items-center gap-1 rounded border border-border px-2.5 py-1 hover:bg-secondary">
+                            <button type="button" disabled={busy} onClick={() => void exportBundle(id, tv.version)} className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 font-medium hover:bg-secondary">
                               <Download size={12} /> Export
                             </button>
                             <button
                               type="button"
                               disabled={busy}
                               onClick={() => { setInstTarget(tv); setWfName(tv.spec.workflow.name); setBindings({}); }}
-                              className="inline-flex items-center gap-1 rounded bg-primary px-2.5 py-1 text-primary-foreground font-medium hover:opacity-90"
+                              className="inline-flex items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-primary-foreground font-medium hover:bg-primary-hover"
                             >
                               <Play size={12} /> Instantiate
                             </button>
@@ -436,46 +425,42 @@ export default function TemplatesPage() {
       </section>
 
       <section className="space-y-3">
-        <h2 className="text-base font-semibold">Workspace Instances ({instances.length})</h2>
+        <h2 className="font-display text-xl font-medium text-foreground border-b border-border pb-2">Workspace Instances ({instances.length})</h2>
         {instances.length === 0 ? (
           <p className="text-sm text-muted-foreground">No workflows instantiated from templates in this workspace.</p>
         ) : (
-          <div className="rounded-lg border border-border bg-card divide-y divide-border text-xs">
+          <div className="rounded-xl border border-border bg-card divide-y divide-border text-xs overflow-hidden">
             {instances.map((inst) => {
               const head = heads.find((h) => h.id === inst.templateId);
               const behind = head && head.currentVersion !== inst.templateVersion;
               return (
-                <div key={inst.id} className="p-3 flex flex-wrap items-center justify-between gap-2">
+                <div key={inst.id} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
                   <div className="space-y-0.5">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Link to={`/workflows/${encodeURIComponent(inst.workflowId)}`} className="font-semibold text-primary hover:underline">
                         {inst.workflowId}
                       </Link>
-                      <span className="text-muted-foreground">from {inst.templateId}@v{inst.templateVersion}</span>
+                      <span className="text-muted-foreground font-mono text-[11px]">from {inst.templateId}@v{inst.templateVersion}</span>
                       {inst.pinned && (
-                        <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-700 dark:text-amber-300">
-                          <Pin size={10} /> PINNED
-                        </span>
+                        <StatusBadge tone="warning"><Pin size={10} /> PINNED</StatusBadge>
                       )}
                       {behind && head && (
-                        <span className="rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 dark:text-blue-300">
-                          head is v{head.currentVersion}
-                        </span>
+                        <StatusBadge tone="info">head is v{head.currentVersion}</StatusBadge>
                       )}
                     </div>
                     {inst.connectionBindings && Object.keys(inst.connectionBindings).length > 0 && (
-                      <div className="text-muted-foreground">
+                      <div className="text-muted-foreground font-mono text-[11px]">
                         Bindings: {Object.entries(inst.connectionBindings).map(([k, v]) => `${k}→${v}`).join(', ')}
                       </div>
                     )}
                   </div>
                   {canInstantiate && (
                     <div className="flex items-center gap-2">
-                      <button type="button" disabled={busy} onClick={() => void togglePin(inst)} className="inline-flex items-center gap-1 rounded border border-border px-2.5 py-1 hover:bg-secondary">
+                      <button type="button" disabled={busy} onClick={() => void togglePin(inst)} className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 font-medium hover:bg-secondary">
                         {inst.pinned ? <><PinOff size={12} /> Unpin</> : <><Pin size={12} /> Pin</>}
                       </button>
                       {behind && (
-                        <button type="button" disabled={busy} onClick={() => void upgradeInstance(inst)} className="inline-flex items-center gap-1 rounded border border-border px-2.5 py-1 hover:bg-secondary">
+                        <button type="button" disabled={busy} onClick={() => void upgradeInstance(inst)} className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 font-medium hover:bg-secondary">
                           <ArrowUpCircle size={12} /> Upgrade to v{head?.currentVersion}
                         </button>
                       )}
@@ -489,42 +474,44 @@ export default function TemplatesPage() {
       </section>
 
       <section className="space-y-3">
-        <h2 className="text-base font-semibold flex items-center gap-2">
-          <Globe size={18} className="text-primary" /> Published User-Facing Apps ({apps.length})
+        <h2 className="font-display text-xl font-medium text-foreground border-b border-border pb-2 flex items-center gap-2">
+          <Globe size={17} className="text-primary" /> Published User-Facing Apps ({apps.length})
         </h2>
         {issuedToken && (
-          <div role="status" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs space-y-1">
+          <div role="status" className="rounded-xl border border-warning-border bg-warning-bg p-4 text-xs space-y-2 text-warning-text">
             <div className="font-semibold">Save the access key for &ldquo;{issuedToken.slug}&rdquo; now (shown once):</div>
-            <div className="font-mono break-all select-all">{issuedToken.token}</div>
-            <button type="button" onClick={() => setIssuedToken(null)} className="underline">Dismiss key</button>
+            <div className="font-mono break-all select-all rounded-md border border-warning-border bg-card px-3 py-2 text-foreground">
+              {issuedToken.token}
+            </div>
+            <button type="button" onClick={() => setIssuedToken(null)} className="font-semibold underline">Dismiss key</button>
           </div>
         )}
         {apps.length > 0 && (
-          <div className="rounded-lg border border-border bg-card divide-y divide-border text-xs">
+          <div className="rounded-xl border border-border bg-card divide-y divide-border text-xs overflow-hidden">
             {apps.map((app) => (
-              <div key={app.slug} className="p-3 flex flex-wrap items-center justify-between gap-2">
+              <div key={app.slug} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
                 <div className="space-y-0.5">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold text-foreground">{app.title}</span>
-                    <span className="font-mono text-muted-foreground">/apps/{app.slug}</span>
-                    <span className="rounded bg-secondary px-1.5 py-0.5 uppercase text-[10px] font-semibold">{app.mode}</span>
-                    <span className={`rounded px-1.5 py-0.5 uppercase text-[10px] font-bold ${app.status === 'ACTIVE' ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-red-500/15 text-red-700 dark:text-red-300'}`}>
-                      {app.status} v{app.activeVersion}
+                    <span className="font-mono text-[11px] text-muted-foreground">/apps/{app.slug}</span>
+                    <span className="rounded-md border border-border bg-secondary px-1.5 py-0.5 uppercase text-[10px] font-semibold text-foreground">
+                      {app.mode}
                     </span>
+                    <StatusBadge status={app.status}>{app.status} v{app.activeVersion}</StatusBadge>
                   </div>
-                  <div className="text-muted-foreground">Template: {app.templateId}</div>
+                  <div className="text-muted-foreground font-mono text-[11px]">Template: {app.templateId}</div>
                 </div>
                 <div className="flex items-center gap-2">
-                  <a href={`/apps/${encodeURIComponent(app.slug)}`} target="_blank" rel="noreferrer" className="rounded border border-border px-2.5 py-1 hover:bg-secondary">
+                  <a href={`/apps/${encodeURIComponent(app.slug)}`} target="_blank" rel="noreferrer" className="rounded-md border border-border bg-card px-2.5 py-1 font-medium hover:bg-secondary">
                     Open app
                   </a>
                   {canAuthor && app.previousVersion ? (
-                    <button type="button" disabled={busy} onClick={() => void rollbackApp(app.slug)} className="inline-flex items-center gap-1 rounded border border-border px-2.5 py-1 hover:bg-secondary">
+                    <button type="button" disabled={busy} onClick={() => void rollbackApp(app.slug)} className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 font-medium hover:bg-secondary">
                       <RotateCcw size={12} /> Rollback
                     </button>
                   ) : null}
                   {canInstantiate && app.status === 'ACTIVE' && (
-                    <button type="button" disabled={busy} onClick={() => void revokeApp(app.slug)} className="inline-flex items-center gap-1 rounded border border-red-500/30 px-2.5 py-1 text-red-600 hover:bg-red-500/10">
+                    <button type="button" disabled={busy} onClick={() => void revokeApp(app.slug)} className="inline-flex items-center gap-1 rounded-md border border-danger-border bg-danger-bg px-2.5 py-1 font-medium text-danger-text hover:opacity-90">
                       <Ban size={12} /> Revoke
                     </button>
                   )}
@@ -534,7 +521,7 @@ export default function TemplatesPage() {
           </div>
         )}
         {canAuthor && instances.some((i) => i.pinned) && (
-          <form onSubmit={publishApp} className="rounded-lg border border-border bg-card p-4 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <form onSubmit={publishApp} className="rounded-xl border border-border bg-card p-5 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
             <input required pattern="[a-z0-9][a-z0-9-]{1,63}" placeholder="App slug (e.g. weekly-brief)" aria-label="App slug" value={appSlug} onChange={(e) => setAppSlug(e.target.value)} className={field} />
             <input required placeholder="App title" aria-label="App title" value={appTitle} onChange={(e) => setAppTitle(e.target.value)} className={field} />
             <select required value={appInstId} onChange={(e) => setAppInstId(e.target.value)} aria-label="Pinned template instance" className={field}>
@@ -550,7 +537,7 @@ export default function TemplatesPage() {
             </select>
             <input placeholder="Allowed output fields (comma-separated, optional)" aria-label="Allowed outputs" value={appOutputs} onChange={(e) => setAppOutputs(e.target.value)} className={`${field} md:col-span-2`} />
             <div className="md:col-span-2">
-              <button type="submit" disabled={busy} className="rounded-md bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:opacity-90">
+              <button type="submit" disabled={busy} className="rounded-md bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:bg-primary-hover">
                 Publish app release
               </button>
             </div>
@@ -560,4 +547,3 @@ export default function TemplatesPage() {
     </div>
   );
 }
-

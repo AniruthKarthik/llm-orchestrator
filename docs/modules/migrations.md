@@ -16,7 +16,29 @@
 | 12 | Audit cursor (`migrations/000012_audit_cursor.up.sql`) adds an event sequence and indexes for recovery |
 | 13 | Listing indexes (`migrations/000013_listing_indexes.up.sql`) supports keyset workflow and queue projections |
 | 14 | Token totals (`migrations/000014_model_token_totals.up.sql`) adds and backfills durable per-model usage rollups |
+| 15 | Workspace binding (`migrations/000015_workspace.up.sql`) binds each schema to one `workspace_id` |
+| 16 | Workspace members (`migrations/000016_workspace_members.up.sql`) adds `workspace_members` for built-in, service, and SSO identities |
+| 17 | Credentials (`migrations/000017_credentials.up.sql`) adds encrypted vault `credentials` |
+| 18 | Execution owner (`migrations/000018_execution_owner.up.sql`) adds monotonic `owner_epoch` fencing on `workspace_binding` |
+| 19 | Files (`migrations/000019_files.up.sql`) adds versioned binary `files` and `file_versions` |
+| 20 | Side effects (`migrations/000020_side_effects.up.sql`) adds `action_effects` and approval status index |
+| 21 | Budgets (`migrations/000021_budgets.up.sql`) adds `workspace_budget` and `usage_reservations` |
+| 22 | External workers (`migrations/000022_external_workers.up.sql`) adds `external_workers` and `worker_assignments` |
+| 23 | Versioned catalog (`migrations/000023_versioned_catalog.up.sql`) adds `skill_versions`, `skill_heads`, `agent_versions`, and `agent_heads` |
+| 24 | Governed tools (`migrations/000024_tools.up.sql`) adds declarative `tool_actions` |
+| 25 | Coordination (`migrations/000025_coordination.up.sql`) adds `coordination_handoffs` |
+| 26 | Model connections (`migrations/000026_model_connections.up.sql`) adds `model_connections` |
+| 27 | Connectors (`migrations/000027_connectors.up.sql`) adds `connector_grants` |
+| 28 | Channel identities (`migrations/000028_channel_identities.up.sql`) adds `channel_identities` and `channel_deliveries` |
+| 29 | Domain memory (`migrations/000029_domain_memory.up.sql`) adds `domain_memories` |
+| 30 | Schedules (`migrations/000030_schedules.up.sql`) adds `schedules` and `schedule_deliveries` |
+| 31 | Event triggers (`migrations/000031_event_triggers.up.sql`) adds `event_triggers` and `trigger_deliveries` |
+| 32 | Knowledge (`migrations/000032_knowledge.up.sql`) adds `knowledge_documents` and `knowledge_chunks` |
+| 33 | Templates (`migrations/000033_templates.up.sql`) adds `template_versions`, `template_heads`, and `template_instances` |
+| 34 | Published apps (`migrations/000034_published_apps.up.sql`) adds `published_apps`, `app_releases`, and `app_runs` |
+| 35 | Reservation retention (`migrations/000035_reservation_retain_on_failure.up.sql`) adds `retain_on_failure` on `usage_reservations` |
+| 36 | Voice sessions (`migrations/000036_voice_sessions.up.sql`) adds `voice_sessions` with retention and member indexes |
 
 ## Schema consequences
 
-Every migration has a corresponding down file. Clean startup applies pending versions. Version 10 preserves legacy workflow/task rows and audit records and archives old artifacts where run identity is unavailable. Fresh bootstrap, upgrade from version 7 and verified dirty version 4 recovery are covered by integration tests. Follow the root recovery instructions before changing dirty migration state. [Recovery instructions](../operations.md#database-migration-recovery) · Integration tests (`internal/store/postgres_test.go`)
+Every migration has a corresponding down file. Clean startup applies pending versions `000001`–`000036`. Version 10 preserves legacy workflow/task rows and audit records and archives old artifacts where run identity is unavailable. Version 15 binds populated legacy schemas to `default`. Fresh bootstrap, upgrade from version 7, dirty version 4 recovery, and full PostgreSQL 17 v36 `pg_dump`/`pg_restore` verification are covered by integration tests and drills. Follow the root recovery instructions before changing dirty migration state. [Recovery instructions](../operations.md#database-migration-recovery) · Integration tests (`internal/store/postgres_test.go`)

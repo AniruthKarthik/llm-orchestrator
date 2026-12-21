@@ -17,6 +17,7 @@ import {
 import api from '@/api/client';
 import { cn } from '@/lib/utils';
 import { getExecutionEvents } from '@/lib/executionEvents';
+import { PageHeader, StatusBadge, ErrorAlert } from '@/components/ui/primitives';
 import { ExecutionHistory } from './ExecutionHistory';
 import type { WsEvent } from '@/hooks/useWebSocket';
 
@@ -51,6 +52,8 @@ interface ActionEffect {
   attempts: number;
 }
 
+const EVENT_CATS = ['ALL', 'FAILED', 'COMPLETED', 'STARTED', 'APPROVAL'] as const;
+
 export default function ExecutionsPage() {
   const [params] = useSearchParams();
   const runId = params.get('run');
@@ -66,6 +69,7 @@ export default function ExecutionsPage() {
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const [sessionRole, setSessionRole] = useState<string>('');
   const [filter, setFilter] = useState('');
+  const [eventCat, setEventCat] = useState<(typeof EVENT_CATS)[number]>('ALL');
   const [historyEvents, setHistoryEvents] = useState<WsEvent[]>([]);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const cursor = useRef<number | 'latest'>('latest');
@@ -177,24 +181,27 @@ export default function ExecutionsPage() {
   };
 
   const getEventIcon = (type: string) => {
-    if (type.includes('STARTED')) return <PlayCircle size={14} className="text-blue-500" />;
-    if (type.includes('COMPLETED')) return <CheckCircle2 size={14} className="text-green-500" />;
-    if (type.includes('FAILED')) return <XCircle size={14} className="text-red-500" />;
-    if (type.includes('APPROVAL') || type.includes('WAITING')) return <AlertTriangle size={14} className="text-amber-500" />;
-    return <Activity size={14} className="text-muted-foreground" />;
+    if (type.includes('STARTED')) return <PlayCircle size={13} className="text-info-text shrink-0" />;
+    if (type.includes('COMPLETED')) return <CheckCircle2 size={13} className="text-success-text shrink-0" />;
+    if (type.includes('FAILED')) return <XCircle size={13} className="text-danger-text shrink-0" />;
+    if (type.includes('APPROVAL') || type.includes('WAITING')) return <AlertTriangle size={13} className="text-warning-text shrink-0" />;
+    return <Activity size={13} className="text-console-muted shrink-0" />;
   };
 
-  const getEventColor = (type: string) => {
-    if (type.includes('STARTED')) return 'border-blue-500/20 bg-blue-500/5';
-    if (type.includes('COMPLETED')) return 'border-green-500/20 bg-green-500/5';
-    if (type.includes('FAILED')) return 'border-red-500/20 bg-red-500/5';
-    if (type.includes('APPROVAL') || type.includes('WAITING')) return 'border-amber-500/20 bg-amber-500/5';
-    return 'border-border bg-transparent';
+  const getEventBorder = (type: string) => {
+    if (type.includes('STARTED')) return 'border-l-info-text';
+    if (type.includes('COMPLETED')) return 'border-l-success-text';
+    if (type.includes('FAILED')) return 'border-l-danger-text';
+    if (type.includes('APPROVAL') || type.includes('WAITING')) return 'border-l-warning-text';
+    return 'border-l-border';
   };
 
   const visibleApprovals = runId ? approvals.filter((approval) => approval.runId === runId) : approvals;
   const visibleEffects = runId ? uncertainEffects.filter((effect) => effect.runId === runId) : uncertainEffects;
-  const { totalEvents, visibleEvents } = getExecutionEvents(historyEvents, events, filter);
+  const { totalEvents, visibleEvents: rawEvents } = getExecutionEvents(historyEvents, events, filter);
+  const visibleEvents = eventCat === 'ALL'
+    ? rawEvents
+    : rawEvents.filter((e) => e.type.toUpperCase().includes(eventCat) || (eventCat === 'APPROVAL' && e.type.toUpperCase().includes('WAITING')));
 
   const getPayload = (payload: unknown): Record<string, unknown> => {
     if (!payload || typeof payload !== 'object') return {};
@@ -202,195 +209,324 @@ export default function ExecutionsPage() {
   };
 
   return (
-    <div className="p-6 max-w-[1600px] mx-auto space-y-4">
-      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-        <div>
-          <h1 className="text-xl font-bold text-foreground">Execution Monitor</h1>
-          <p className="text-sm text-muted-foreground">
-            Real-time log streaming and workflow orchestration trace.
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
+    <div className="px-6 sm:px-8 py-7 max-w-[1480px] w-full mx-auto space-y-6 animate-rise">
+      <PageHeader
+        eyebrow="RUNTIME / TELEMETRY & REVIEW"
+        title="Execution Monitor"
+        description="Review gated side effects, inspect durable run histories, and trace live workspace events side by side."
+        actions={
           <div
             className={cn(
-              'flex items-center gap-2 px-2.5 py-1 rounded border text-xs font-semibold',
+              'inline-flex items-center gap-2 px-3 py-1.5 rounded-sm border font-mono text-[10px] font-medium uppercase tracking-[0.12em] shadow-[var(--shadow-card)]',
               isConnected
-                ? 'bg-green-500/10 border-green-500/20 text-green-600'
-                : 'bg-red-500/10 border-red-500/20 text-red-600'
+                ? 'bg-success-bg border-success-border text-success-text'
+                : 'bg-danger-bg border-danger-border text-danger-text'
             )}
           >
-            <div
-              className={cn(
-                'w-1.5 h-1.5 rounded-full',
-                isConnected ? 'bg-green-500 animate-pulse' : 'bg-red-500'
-              )}
-            />
+            <span className={cn('w-1.5 h-1.5 rounded-full', isConnected ? 'bg-success-text animate-pulse' : 'bg-danger-text')} />
             {isConnected ? 'LIVE STREAM' : 'DISCONNECTED'}
           </div>
-        </div>
-      </div>
+        }
+      />
 
-      <ExecutionHistory />
+      {historyError && <ErrorAlert message={historyError} />}
+      {approvalError && <ErrorAlert message={approvalError} />}
 
-      {historyError && <p role="alert" className="text-xs text-red-600">{historyError}</p>}
-
-      {approvalError && (
-        <div className="bg-red-500/10 border border-red-500/20 text-red-600 px-4 py-2 rounded text-xs flex items-center gap-2">
-          <XCircle size={14} />
-          {approvalError}
-        </div>
-      )}
-
+      {/* Signed Review Tickets (Approvals + Uncertain Effects) */}
       {visibleApprovals.length > 0 && (
-        <section className="rounded-lg border border-amber-500/30 bg-card p-4 space-y-3">
-          <h2 className="flex items-center gap-2 text-sm font-semibold">
-            <ShieldCheck size={16} /> Pending approvals
-          </h2>
-          {sessionRole && !['owner', 'approver'].includes(sessionRole) && (
-            <p role="note" className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300">
-              Your role ({sessionRole}) is read-only for approvals. Approving or rejecting requires the approver or owner role.
-            </p>
-          )}
-          {visibleApprovals.map((approval) => (
-            <div key={approval.id} className="rounded border border-border p-3 space-y-2 text-xs">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="space-y-1 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2 text-sm">
-                    <span className="font-medium">{approval.taskName}</span>
-                    {approval.category && (
-                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-700 dark:text-amber-400">
-                        {approval.category}
+        <section className="editorial-card-static border-warning-border border-l-4 border-l-gold overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-warning-border/70 bg-warning-bg/70 flex items-center justify-between gap-3">
+            <h2 className="flex items-center gap-2.5 font-display text-lg font-medium text-foreground">
+              <span className="w-7 h-7 rounded-sm bg-card border border-warning-border flex items-center justify-center text-warning-text shadow-2xs">
+                <ShieldCheck size={15} />
+              </span>
+              Pending approvals ({visibleApprovals.length})
+            </h2>
+            <span className="font-mono text-[9.5px] uppercase tracking-[0.14em] text-warning-text border border-warning-border bg-card/70 px-2 py-0.5 rounded-sm">
+              Action Required
+            </span>
+          </div>
+          <div className="p-5 space-y-4">
+            {sessionRole && !['owner', 'approver'].includes(sessionRole) && (
+              <p role="note" className="rounded-sm border border-warning-border bg-warning-bg px-3.5 py-2.5 text-xs text-warning-text">
+                Your role ({sessionRole}) is read-only for approvals. Approving or rejecting requires the approver or owner role.
+              </p>
+            )}
+            <div className="space-y-3">
+              {visibleApprovals.map((approval) => (
+                <div key={approval.id} className="rounded-md border border-border bg-background/70 p-4 space-y-3 text-xs shadow-[inset_0_1px_0_rgba(255,255,255,0.4)]">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="space-y-1.5 flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-sm">
+                        <span className="font-display text-lg font-medium text-foreground">{approval.taskName}</span>
+                        {approval.category && <StatusBadge tone="warning">{approval.category}</StatusBadge>}
+                        {approval.operation && <span className="font-mono text-[11px] px-1.5 py-0.5 rounded-sm bg-card border border-border text-foreground">{approval.operation}</span>}
+                        <span className="font-mono text-[11px] text-muted-foreground">{approval.workflowId}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-2 text-[11px] text-muted-foreground">
+                        {approval.destination && (
+                          <span className="px-2 py-0.5 rounded-sm bg-card border border-border">
+                            Destination: <span className="font-mono text-foreground">{approval.destination}</span>
+                          </span>
+                        )}
+                        {approval.scope && (
+                          <span className="px-2 py-0.5 rounded-sm bg-card border border-border">
+                            Scope: <span className="font-mono text-foreground">{approval.scope}</span>
+                          </span>
+                        )}
+                        {approval.requestedBy && (
+                          <span className="px-2 py-0.5 rounded-sm bg-card border border-border">
+                            Requested by: <span className="text-foreground font-medium">{approval.requestedBy}</span>
+                          </span>
+                        )}
+                        {approval.expiresAt && (
+                          <span className="px-2 py-0.5 rounded-sm bg-card border border-border tabular-nums">
+                            Expires: {new Date(approval.expiresAt).toLocaleString()}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={approving !== null}
+                        onClick={() => void decide(approval, 'reject')}
+                        className="rounded-md border border-border-strong bg-card px-3.5 py-1.5 text-xs font-medium text-foreground hover:bg-danger-bg hover:text-danger-text hover:border-danger-border transition-colors disabled:opacity-50 shadow-2xs"
+                      >
+                        Reject
+                      </button>
+                      <button
+                        type="button"
+                        disabled={approving !== null}
+                        onClick={() => void decide(approval, 'approve')}
+                        className="btn-primary rounded-md bg-primary px-3.5 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary-hover transition-all disabled:opacity-50"
+                      >
+                        Approve
+                      </button>
+                    </div>
+                  </div>
+                  {approval.preview && (
+                    <pre className="overflow-auto rounded-sm border border-console-border bg-console-bg text-console-fg p-3.5 font-mono text-[11px] whitespace-pre-wrap break-all shadow-[inset_0_1px_3px_rgba(25,23,20,0.06)]">
+                      {approval.preview}
+                    </pre>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder="Optional decision note..."
+                      aria-label={`Decision note for ${approval.taskName}`}
+                      value={approvalNotes[approval.id] ?? ''}
+                      onChange={(e) => setApprovalNotes((current) => ({ ...current, [approval.id]: e.target.value }))}
+                      className="h-8 flex-1 min-w-[200px] rounded-md border border-input bg-card px-3 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20"
+                    />
+                    {approval.paramDigest && (
+                      <span className="font-mono text-[10px] text-warning-text bg-gold-soft px-2.5 py-1 rounded-sm border border-gold-border">
+                        digest {approval.paramDigest.slice(0, 12)}
                       </span>
                     )}
-                    {approval.operation && <span className="font-mono text-xs text-foreground">{approval.operation}</span>}
-                    <span className="text-xs text-muted-foreground">{approval.workflowId}</span>
-                  </div>
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
-                    {approval.destination && <span>Destination: <span className="font-mono text-foreground">{approval.destination}</span></span>}
-                    {approval.scope && <span>Scope: <span className="font-mono text-foreground">{approval.scope}</span></span>}
-                    {approval.requestedBy && <span>Requested by: {approval.requestedBy}</span>}
-                    {approval.expiresAt && <span>Expires: {new Date(approval.expiresAt).toLocaleString()}</span>}
                   </div>
                 </div>
-                <div className="flex gap-2 shrink-0">
-                  <button disabled={approving !== null} onClick={() => decide(approval, 'reject')} className="rounded border px-2.5 py-1 text-xs">Reject</button>
-                  <button disabled={approving !== null} onClick={() => decide(approval, 'approve')} className="rounded bg-amber-500 px-2.5 py-1 text-xs font-medium text-amber-950">Approve</button>
-                </div>
-              </div>
-              {approval.preview && (
-                <pre className="overflow-auto rounded bg-muted p-2 font-mono text-[11px] whitespace-pre-wrap break-all">{approval.preview}</pre>
-              )}
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  placeholder="Optional decision note..."
-                  aria-label={`Decision note for ${approval.taskName}`}
-                  value={approvalNotes[approval.id] ?? ''}
-                  onChange={(e) => setApprovalNotes((current) => ({ ...current, [approval.id]: e.target.value }))}
-                  className="h-7 flex-1 min-w-[180px] rounded border border-border bg-background px-2 text-xs"
-                />
-                {approval.paramDigest && (
-                  <span className="font-mono text-[10px] text-muted-foreground">digest {approval.paramDigest.slice(0, 12)}</span>
-                )}
-              </div>
+              ))}
             </div>
-          ))}
+          </div>
         </section>
       )}
 
       {visibleEffects.length > 0 && (
-        <section className="rounded-lg border border-red-500/30 bg-card p-4 space-y-3">
-          <h2 className="flex items-center gap-2 text-sm font-semibold">
-            <AlertTriangle size={16} className="text-red-500" /> Uncertain actions requiring review
-          </h2>
-          {visibleEffects.map((effect) => (
-            <div key={effect.idempotencyKey} className="rounded border border-border p-3 space-y-2 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded bg-red-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-red-600">{effect.category}</span>
-                <span className="font-mono font-medium">{effect.operation}</span>
-                {effect.destination && <span className="text-muted-foreground">→ {effect.destination}</span>}
-                <span className="text-muted-foreground">attempts: {effect.attempts}</span>
+        <section className="editorial-card-static border-danger-border border-l-4 border-l-danger-text overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-danger-border/70 bg-danger-bg/60">
+            <h2 className="flex items-center gap-2 font-display text-lg font-medium text-foreground">
+              <AlertTriangle size={16} className="text-danger-text" />
+              Uncertain actions requiring review ({visibleEffects.length})
+            </h2>
+          </div>
+          <div className="p-5 space-y-3">
+            {visibleEffects.map((effect) => (
+              <div key={effect.idempotencyKey} className="rounded-md border border-border bg-background/70 p-4 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge tone="danger">{effect.category}</StatusBadge>
+                  <span className="font-mono font-semibold text-foreground">{effect.operation}</span>
+                  {effect.destination && <span className="text-muted-foreground font-mono">→ {effect.destination}</span>}
+                  <span className="font-mono text-muted-foreground tabular-nums ml-auto">attempts: {effect.attempts}</span>
+                </div>
+                {effect.error && <p className="text-danger-text break-words">{effect.error}</p>}
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="External reference (optional)"
+                    value={effectRefs[effect.idempotencyKey] ?? ''}
+                    onChange={(e) => setEffectRefs((current) => ({ ...current, [effect.idempotencyKey]: e.target.value }))}
+                    className="h-8 rounded-md border border-input bg-card px-2.5 text-xs"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Verification note"
+                    value={effectReasons[effect.idempotencyKey] ?? ''}
+                    onChange={(e) => setEffectReasons((current) => ({ ...current, [effect.idempotencyKey]: e.target.value }))}
+                    className="h-8 flex-1 min-w-[160px] rounded-md border border-input bg-card px-2.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={resolving !== null}
+                    onClick={() => void resolveEffect(effect, 'not_applied')}
+                    className="rounded-md border border-border-strong bg-card px-3 py-1.5 text-xs font-medium hover:bg-secondary disabled:opacity-50"
+                  >
+                    Mark not applied
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resolving !== null}
+                    onClick={() => void resolveEffect(effect, 'applied')}
+                    className="btn-primary rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary-hover disabled:opacity-50"
+                  >
+                    Mark applied
+                  </button>
+                </div>
               </div>
-              {effect.error && <p className="text-red-600 break-words">{effect.error}</p>}
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  placeholder="External reference (optional)"
-                  value={effectRefs[effect.idempotencyKey] ?? ''}
-                  onChange={(e) => setEffectRefs((current) => ({ ...current, [effect.idempotencyKey]: e.target.value }))}
-                  className="h-7 rounded border border-border bg-background px-2 text-xs"
-                />
-                <input
-                  type="text"
-                  placeholder="Verification note"
-                  value={effectReasons[effect.idempotencyKey] ?? ''}
-                  onChange={(e) => setEffectReasons((current) => ({ ...current, [effect.idempotencyKey]: e.target.value }))}
-                  className="h-7 flex-1 min-w-[160px] rounded border border-border bg-background px-2 text-xs"
-                />
-                <button disabled={resolving !== null} onClick={() => resolveEffect(effect, 'not_applied')} className="rounded border px-2.5 py-1 text-xs">Mark not applied</button>
-                <button disabled={resolving !== null} onClick={() => resolveEffect(effect, 'applied')} className="rounded bg-primary px-2.5 py-1 text-xs text-primary-foreground">Mark applied</button>
-              </div>
-            </div>
-          ))}
+            ))}
+          </div>
         </section>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
-        {/* Main Logs Area */}
-        <div className="lg:col-span-3 bg-card border border-border rounded-lg shadow-sm flex flex-col h-[700px]">
-          <div className="h-10 border-b border-border flex items-center px-3 gap-2 bg-muted/30 shrink-0">
-            <Terminal size={14} className="text-muted-foreground" />
-            <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Event Trace</span>
-            <div className="ml-auto flex items-center gap-2">
-              <div className="relative">
-                <Search size={12} className="absolute left-2 top-1.5 text-muted-foreground" />
-                <input
-                  type="text"
-                  placeholder="Filter events..."
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                  className="h-6 bg-background border border-border rounded text-xs pl-6 pr-2 focus:outline-none focus:ring-1 focus:ring-primary w-48"
-                />
-              </div>
+      {/* True Side-by-Side Master-Detail Workbench */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        <div className="xl:col-span-5 space-y-5">
+          <ExecutionHistory />
+
+          <div className="editorial-card-static overflow-hidden">
+            <div className="px-4 py-3 border-b border-border bg-secondary/50 flex items-center justify-between">
+              <h4 className="font-mono text-[10px] uppercase tracking-[0.12em] text-foreground flex items-center gap-1.5 font-semibold">
+                <CheckCircle2 size={12} className="text-success-text" /> Configured Providers
+              </h4>
+              <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                {providers.data.length}
+              </span>
+            </div>
+            <div className="p-4">
+              {providers.isLoading ? (
+                <div className="flex justify-center py-2"><Loader2 size={14} className="animate-spin text-primary" /></div>
+              ) : providers.data.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No providers configured</p>
+              ) : (
+                <div className="divide-y divide-border text-xs">
+                  {providers.data.map((p) => (
+                    <div key={p.name} className="py-2.5 first:pt-0 last:pb-0 flex items-center justify-between">
+                      <span className="capitalize font-medium text-foreground">{p.name}</span>
+                      <span className="font-mono text-[10px] text-foreground bg-secondary border border-border px-2 py-0.5 rounded-sm tabular-nums">
+                        {p.models.length} models
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Live Structured Event Timeline */}
+        <div className="xl:col-span-7 editorial-card-static overflow-hidden flex flex-col h-[680px]">
+          <div className="border-b border-border px-4 py-3 flex flex-wrap items-center justify-between gap-2 bg-secondary/55 shrink-0">
+            <div className="flex items-center gap-2">
+              <span className="w-6 h-6 rounded-sm bg-accent border border-primary/25 text-primary flex items-center justify-center">
+                <Terminal size={13} />
+              </span>
+              <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.11em] text-foreground">
+                Event Trace
+              </span>
+              <span className="font-mono text-[10px] text-muted-foreground bg-card border border-border px-1.5 py-0.5 rounded-sm tabular-nums">
+                {visibleEvents.length}/{totalEvents}
+              </span>
+            </div>
+            <div className="relative">
+              <Search size={12} className="absolute left-2.5 top-2 text-muted-foreground" />
+              <input
+                type="text"
+                placeholder="Filter events…"
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                className="h-7 bg-card border border-input rounded-md text-xs pl-7 pr-2.5 text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 w-48"
+              />
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto font-mono text-xs bg-[#0d1117] text-[#e6edf3]">
+          <div className="px-4 py-2 border-b border-border bg-card flex flex-wrap gap-1.5 shrink-0">
+            {EVENT_CATS.map((cat) => {
+              const dot =
+                cat === 'FAILED' ? 'bg-danger-text'
+                : cat === 'COMPLETED' ? 'bg-success-text'
+                : cat === 'STARTED' ? 'bg-info-text'
+                : cat === 'APPROVAL' ? 'bg-warning-text'
+                : 'bg-primary';
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setEventCat(cat)}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-sm font-mono text-[9.5px] uppercase tracking-[0.08em] border transition-all',
+                    eventCat === cat
+                      ? 'bg-accent text-accent-foreground border-primary/40 font-semibold shadow-2xs'
+                      : 'bg-transparent text-muted-foreground border-border hover:text-foreground hover:bg-secondary'
+                  )}
+                >
+                  <span className={cn('w-1.5 h-1.5 rounded-full', dot)} aria-hidden="true" />
+                  {cat}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex-1 overflow-y-auto font-mono text-xs bg-console-bg text-console-fg">
             {visibleEvents.length === 0 ? (
-              <div className="p-8 text-center text-muted-foreground flex flex-col items-center gap-2 h-full justify-center opacity-50">
-                <Clock size={24} />
-                <span>
-                  {isConnected
-                    ? 'Waiting for execution events...'
-                    : 'WebSocket disconnected — reconnecting...'}
+              <div className="p-8 text-center text-console-muted flex flex-col items-center gap-2 h-full justify-center">
+                <Clock size={22} className="opacity-50" />
+                <span className="font-sans text-xs">
+                  {isConnected ? 'Waiting for execution events…' : 'WebSocket disconnected — reconnecting…'}
                 </span>
               </div>
             ) : (
-              <div className="divide-y divide-white/5">
+              <div className="divide-y divide-console-border">
                 {visibleEvents.map((event, i) => {
                   const payload = getPayload(event.payload);
+                  const eventTint =
+                    event.type.includes('FAILED') ? 'bg-danger-bg/25'
+                    : event.type.includes('COMPLETED') ? 'bg-success-bg/20'
+                    : event.type.includes('APPROVAL') || event.type.includes('WAITING') ? 'bg-warning-bg/25'
+                    : '';
                   return (
-                    <div key={i} className={cn('p-2 hover:bg-white/5 transition-colors border-l-2', getEventColor(event.type))}>
+                    <div
+                      key={event.id || i}
+                      className={cn('px-4 py-3 hover:bg-secondary/50 transition-colors border-l-[3px]', getEventBorder(event.type), eventTint)}
+                    >
                       <div className="flex items-start gap-3">
-                        <div className="w-24 shrink-0 text-muted-foreground text-[10px]">
+                        <div className="w-[74px] shrink-0 text-console-muted text-[10px] tabular-nums pt-0.5">
                           {new Date(event.timestamp).toLocaleTimeString()}
                         </div>
                         <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-2 mb-1">
+                          <div className="flex flex-wrap items-center gap-2 mb-1">
                             {getEventIcon(event.type)}
                             <span
                               className={cn(
-                                'font-bold uppercase tracking-tight',
-                                event.type.includes('FAILED') ? 'text-red-400' : 'text-blue-400'
+                                'font-semibold uppercase tracking-tight text-[11px]',
+                                event.type.includes('FAILED') ? 'text-danger-text'
+                                : event.type.includes('COMPLETED') ? 'text-success-text'
+                                : event.type.includes('APPROVAL') || event.type.includes('WAITING') ? 'text-warning-text'
+                                : 'text-info-text'
                               )}
                             >
                               {event.type}
                             </span>
+                            {event.taskId && (
+                              <span className="text-[10px] text-foreground/80 bg-card border border-console-border px-1.5 py-0.5 rounded-sm truncate">
+                                {event.taskId}
+                              </span>
+                            )}
                           </div>
-                          <div className="text-[#8b949e] break-all p-1 rounded font-mono text-[11px]">
-                            {JSON.stringify(payload, null, 2)}
-                          </div>
-
+                          {Object.keys(payload).length > 0 && (
+                            <pre className="mt-1.5 rounded-sm border border-console-border/80 bg-card/60 px-2.5 py-2 text-console-muted break-all whitespace-pre-wrap font-mono text-[10.5px] leading-relaxed">
+                              {JSON.stringify(payload, null, 2)}
+                            </pre>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -398,55 +534,6 @@ export default function ExecutionsPage() {
                 })}
               </div>
             )}
-          </div>
-        </div>
-
-        {/* Sidebar Summary */}
-        <div className="space-y-4">
-          <div className="bg-card border border-border rounded-lg shadow-sm p-4">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-3 flex items-center gap-2">
-              <Activity size={14} /> Real-time Feed
-            </h3>
-            <div className="space-y-4">
-              <div>
-                <div className="text-xs text-muted-foreground mb-1">WebSocket Status</div>
-                <div className={cn('text-xs font-bold', isConnected ? 'text-green-600' : 'text-red-600')}>
-                  {isConnected ? 'CONNECTED' : 'DISCONNECTED'}
-                </div>
-              </div>
-              <div>
-                <div className="text-xs text-muted-foreground mb-1">Total Session Events</div>
-                <div className="text-xl font-bold text-foreground">{totalEvents}</div>
-              </div>
-              <div>
-                <div className="text-xs text-muted-foreground mb-1">Filtered</div>
-                <div className="text-xl font-bold text-foreground">{visibleEvents.length}</div>
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-card border border-border rounded-lg shadow-sm p-4">
-            <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-3 flex items-center gap-2">
-              <CheckCircle2 size={14} /> Configured Providers
-            </h4>
-            <div className="space-y-2">
-              {providers.isLoading ? (
-                <div className="flex justify-center py-2">
-                  <Loader2 size={14} className="animate-spin text-muted-foreground" />
-                </div>
-              ) : providers.data.length === 0 ? (
-                <div className="text-xs text-muted-foreground italic">No providers configured</div>
-              ) : (
-                providers.data.map((p) => (
-                  <div key={p.name} className="flex items-center justify-between text-xs">
-                    <span className="text-muted-foreground capitalize">{p.name}</span>
-                    <span className="font-semibold text-secondary-foreground bg-secondary px-1.5 py-0.5 rounded text-[10px]">
-                      {p.models.length} models
-                    </span>
-                  </div>
-                ))
-              )}
-            </div>
           </div>
         </div>
       </div>

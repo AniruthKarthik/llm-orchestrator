@@ -1,5 +1,6 @@
 import api from '@/api/client';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
+import { PageHeader, StatusBadge, ErrorAlert, EmptyState } from '@/components/ui/primitives';
 import { HardDrive, Cpu, Globe, Loader2, AlertCircle, Shield } from 'lucide-react';
 import { useEffect, useState } from 'react';
 
@@ -32,123 +33,115 @@ export default function ProvidersPage() {
 
   if (providers.isLoading) {
     return (
-      <div className="p-6 max-w-[1600px] mx-auto flex justify-center items-center h-[50vh]">
-        <Loader2 className="animate-spin h-8 w-8 text-primary" />
+      <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto flex justify-center items-center h-[50vh]">
+        <Loader2 className="animate-spin h-6 w-6 text-primary" />
       </div>
     );
   }
 
   if (providers.error) {
     return (
-      <div className="p-6 max-w-[1600px] mx-auto">
-        <div className="bg-red-500/10 border border-red-500/20 text-red-500 p-4 rounded-lg">
-          <h2 className="font-bold mb-1">Failed to Load Providers</h2>
-          <p className="text-sm font-mono">{providers.error}</p>
-          <button onClick={fetchProviders} className="mt-3 text-xs font-medium text-red-600 hover:underline">
-            Retry →
-          </button>
-        </div>
+      <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto">
+        <ErrorAlert title="Failed to Load Providers" message={providers.error} onRetry={fetchProviders} />
       </div>
     );
   }
 
   return (
-    <div className="p-6 max-w-[1600px] mx-auto space-y-6">
-      <div>
-        <h1 className="text-xl font-bold text-foreground">AI Infrastructure Providers</h1>
-        <p className="text-sm text-muted-foreground">
-          Configured providers and their most recent model catalogs.
-        </p>
-      </div>
+    <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto space-y-8 animate-rise">
+      <PageHeader
+        eyebrow="INFRASTRUCTURE / INFERENCE"
+        title="AI Infrastructure Providers"
+        description="Registered LLM adapters, discovered model catalogs, and workspace-scoped routing connections."
+      />
 
       {providers.data.length === 0 ? (
-        <div className="col-span-full py-20 text-center bg-card border border-dashed border-border rounded-lg">
-          <HardDrive size={48} className="mx-auto text-muted-foreground opacity-20 mb-4" />
-          <p className="text-muted-foreground font-medium">No active providers detected.</p>
-          <p className="text-xs text-muted-foreground mt-2 max-w-sm mx-auto">
-            Set a provider API key in your environment (e.g.{' '}
-            <code className="bg-secondary px-1 rounded">GROQ_API_KEY</code>,{' '}
-            <code className="bg-secondary px-1 rounded">OPENAI_API_KEY</code>) and restart the server.
-          </p>
+        <div className="bg-card border border-dashed border-border rounded-md">
+          <EmptyState
+            icon={<HardDrive size={20} />}
+            title="No active providers detected"
+            description="Set a provider API key (e.g. GROQ_API_KEY, OPENAI_API_KEY) or LOCAL_LLM_URL and restart the server."
+          />
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
           {providers.data.map((p) => (
-            <div key={p.name} className="bg-card border border-border rounded-lg shadow-sm flex flex-col overflow-hidden">
-              <div className="p-4 border-b border-border bg-muted/30 flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="w-8 h-8 bg-primary/10 rounded-md flex items-center justify-center text-primary">
-                    <Globe size={18} />
-                  </div>
-                  <h3 className="font-bold text-lg capitalize">{p.name}</h3>
+            <div key={p.name} className="editorial-card flex flex-col overflow-hidden">
+              <span aria-hidden="true" className="h-[2px] w-full bg-gradient-to-r from-primary via-primary/60 to-gold" />
+              <div className="px-5 py-3.5 border-b border-border bg-secondary/50 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-7 h-7 rounded-sm bg-accent border border-primary/25 text-primary flex items-center justify-center">
+                    <Globe size={14} />
+                  </span>
+                  <h3 className="font-display text-lg font-medium capitalize text-foreground">{p.name}</h3>
                 </div>
-                <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-secondary border border-border text-[10px] font-bold text-muted-foreground">
-                  API KEY SET
-                </div>
+                <StatusBadge tone="success">Configured</StatusBadge>
               </div>
 
-              <div className="p-4 flex-1 space-y-4">
-                <div>
-                  <div className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-2 flex items-center gap-1.5">
-                    <Cpu size={12} /> Available Models ({p.models.length})
-                  </div>
-                  {p.catalogError && <p role="status" className="mb-2 text-xs text-amber-600">{p.catalogError}</p>}
-                  {p.models.length === 0 ? (
-                    <div className="flex items-center gap-2 text-xs text-amber-600 bg-amber-500/10 border border-amber-500/20 rounded p-2">
-                      <AlertCircle size={12} />
-                      No models are available.
-                    </div>
-                  ) : (
-                    <div className="flex flex-wrap gap-2">
-                      {p.models.map((m) => (
-                        <span
-                          key={m}
-                          className="px-2 py-1 bg-secondary text-secondary-foreground text-xs font-medium rounded border border-border"
-                        >
-                          {m}
-                        </span>
-                      ))}
-                    </div>
-                  )}
+              <div className="p-5 flex-1 space-y-3">
+                <div className="font-mono text-[10px] font-semibold text-muted-foreground uppercase tracking-[0.12em] flex items-center gap-1.5">
+                  <Cpu size={12} /> Models ({p.models.length})
                 </div>
+                {p.catalogError && (
+                  <p role="status" className="text-xs text-warning-text bg-warning-bg border border-warning-border rounded-sm px-2.5 py-1.5">
+                    {p.catalogError}
+                  </p>
+                )}
+                {p.models.length === 0 ? (
+                  <div className="flex items-center gap-2 text-xs text-warning-text bg-warning-bg border border-warning-border rounded-sm p-2.5">
+                    <AlertCircle size={13} />
+                    No models are available.
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {p.models.map((m) => (
+                      <span
+                        key={m}
+                        className="px-2 py-0.5 bg-secondary text-foreground text-[11px] font-mono rounded-sm border border-border"
+                      >
+                        {m}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           ))}
         </div>
       )}
 
-      <div className="space-y-3 pt-4 border-t border-border">
+      <div className="space-y-4 pt-4 border-t border-border">
         <div>
-          <h2 className="text-lg font-bold text-foreground flex items-center gap-2">
-            <Shield size={18} className="text-primary" /> Workspace Model Connections
+          <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">Routing Policy</div>
+          <h2 className="font-display text-xl font-medium text-foreground flex items-center gap-2 mt-0.5">
+            <Shield size={17} className="text-primary" /> Workspace Model Connections
           </h2>
-          <p className="text-sm text-muted-foreground">
-            Scoped provider accounts, privacy tiers, entitlement status, and allowed fallback chains.
-          </p>
         </div>
         {connections.length === 0 ? (
-          <div className="p-6 text-center bg-card border border-dashed border-border rounded-lg text-sm text-muted-foreground">
+          <div className="p-8 text-center bg-card border border-dashed border-border rounded-md text-xs text-muted-foreground">
             No workspace model connections configured yet.
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {connections.map((c) => (
-              <div key={c.id} className="bg-card border border-border rounded-lg p-4 space-y-2 text-xs">
+              <div key={c.id} className="bg-card border border-border rounded-md p-4 space-y-2.5 text-xs">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-sm text-foreground">{c.id}</span>
-                  <span className="px-2 py-0.5 rounded-full bg-secondary border border-border font-semibold uppercase text-[10px]">
-                    {c.entitlementStatus}
-                  </span>
+                  <span className="font-display text-base font-medium text-foreground">{c.id}</span>
+                  <StatusBadge status={c.entitlementStatus} />
                 </div>
-                <div className="flex flex-wrap gap-2 text-muted-foreground">
-                  <span>Provider: <strong className="text-foreground">{c.provider}</strong></span>
-                  <span>Account: <strong className="text-foreground">{c.accountType}</strong></span>
-                  <span>Privacy: <strong className="text-foreground">{c.privacy}</strong></span>
+                <div className="flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground font-mono text-[11px]">
+                  <span>{c.provider}</span>
+                  <span>·</span>
+                  <span>{c.accountType}</span>
+                  <span>·</span>
+                  <span>{c.privacy}</span>
                 </div>
                 {c.endpoint && <div className="font-mono text-[11px] truncate text-muted-foreground">{c.endpoint}</div>}
                 {c.entitlementMessage && <div className="text-muted-foreground">{c.entitlementMessage}</div>}
                 {c.allowedFallbacks && c.allowedFallbacks.length > 0 && (
-                  <div className="text-muted-foreground">Fallbacks: {c.allowedFallbacks.join(' → ')}</div>
+                  <div className="text-muted-foreground font-mono text-[11px]">
+                    Fallbacks: {c.allowedFallbacks.join(' → ')}
+                  </div>
                 )}
               </div>
             ))}

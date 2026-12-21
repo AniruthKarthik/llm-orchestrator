@@ -1,21 +1,36 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Save, AlertCircle, CheckCircle2, FileCode, Server, Key, Database } from 'lucide-react';
+import {
+  Save,
+  AlertCircle,
+  CheckCircle2,
+  FileCode,
+  Server,
+  Key,
+  Database,
+  Loader2,
+  Users,
+  Link2,
+  CalendarClock,
+  Webhook,
+  BookOpen,
+  PhoneCall,
+} from 'lucide-react';
 import { WorkspaceMembers } from '@/components/WorkspaceMembers';
 import { ConnectorConnections } from '@/components/ConnectorConnections';
 import { SchedulesPanel } from '@/components/SchedulesPanel';
 import { TriggersPanel } from '@/components/TriggersPanel';
 import { KnowledgePanel } from '@/components/KnowledgePanel';
 import { VoiceSessionsPanel } from '@/components/VoiceSessionsPanel';
+import { PageHeader, ErrorAlert } from '@/components/ui/primitives';
 import api from '@/api/client';
 import { cn } from '@/lib/utils';
-
-type Tab = 'infrastructure';
 
 export default function ConfigPage() {
   const [session, setSession] = useState<{
     role: string; workspaceId: string; memberId: string; membersEnabled: boolean; composeEditing: boolean;
   }>();
   const [error, setError] = useState('');
+
   useEffect(() => {
     const controller = new AbortController();
     api.get('/session', { signal: controller.signal })
@@ -23,20 +38,99 @@ export default function ConfigPage() {
       .catch((err) => { if (!controller.signal.aborted) setError(err.message); });
     return () => controller.abort();
   }, []);
-  if (error) return <p className="p-6" role="alert">{error}</p>;
-  if (!session) return <p className="p-6">Loading settings…</p>;
+
+  if (error) {
+    return (
+      <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto">
+        <ErrorAlert title="Unable to load settings" message={error} />
+      </div>
+    );
+  }
+  if (!session) {
+    return (
+      <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto flex items-center gap-2 text-xs font-mono uppercase tracking-widest text-muted-foreground">
+        <Loader2 size={15} className="animate-spin text-primary" /> Loading settings…
+      </div>
+    );
+  }
+
+  const sections = [
+    ...(session.membersEnabled && session.role === 'owner' ? [{ id: 'members', label: 'Members & RBAC', icon: <Users size={14} />, note: 'Keys, roles & SSO' }] : []),
+    { id: 'connectors', label: 'Connected Accounts', icon: <Link2 size={14} />, note: 'OAuth & consent' },
+    { id: 'schedules', label: 'Schedules', icon: <CalendarClock size={14} />, note: 'Cron & polling' },
+    { id: 'triggers', label: 'Event Triggers', icon: <Webhook size={14} />, note: 'Signed webhooks' },
+    { id: 'knowledge', label: 'Knowledge Corpus', icon: <BookOpen size={14} />, note: 'Scoped retrieval' },
+    { id: 'voice', label: 'Voice Sessions', icon: <PhoneCall size={14} />, note: 'Consent & handoff' },
+    ...(session.composeEditing ? [{ id: 'infrastructure', label: 'Infrastructure', icon: <Server size={14} />, note: 'Compose YAML' }] : []),
+  ];
+
   return (
-    <div className="p-6 space-y-5 max-w-5xl mx-auto">
-      <h1 className="text-xl font-semibold">Workspace settings</h1>
-      <p>{session.workspaceId} · {session.memberId} · {session.role}</p>
-      {session.membersEnabled && session.role === 'owner' && <WorkspaceMembers />}
-      {!session.membersEnabled && <p>Set API_KEY on the server to manage workspace access.</p>}
-      <ConnectorConnections canManage={session.role === 'owner' || session.role === 'operator'} />
-      <SchedulesPanel canManage={session.role === 'owner' || session.role === 'operator'} />
-      <TriggersPanel canManage={session.role === 'owner' || session.role === 'operator'} />
-      <KnowledgePanel canManage={session.role === 'owner' || session.role === 'builder'} />
-      <VoiceSessionsPanel canManage={session.role === 'owner' || session.role === 'operator'} />
-      {session.composeEditing && <InfrastructureSettings />}
+    <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto space-y-7 animate-rise">
+      <PageHeader
+        eyebrow={`WORKSPACE / ${session.workspaceId.toUpperCase()}`}
+        title="Workspace settings"
+        description={`Signed in as ${session.memberId} (${session.role}). Manage access, connected accounts, automation triggers, knowledge, and voice controls.`}
+      />
+
+      {/* True 2-column Editorial Document Layout (all panels remain mounted for instant access & tests) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+        <aside className="lg:col-span-3 lg:sticky lg:top-6 editorial-card-static overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-border bg-secondary/50 font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground flex items-center gap-2">
+            <span className="w-1.5 h-1.5 rounded-full bg-gold" aria-hidden="true" />
+            Sections
+          </div>
+          <nav aria-label="Settings sections" className="p-2 space-y-0.5">
+            {sections.map((s) => (
+              <a
+                key={s.id}
+                href={`#settings-${s.id}`}
+                className="flex items-start gap-2.5 px-2.5 py-2 rounded-sm border border-transparent hover:border-border hover:bg-secondary/60 transition-all group"
+              >
+                <span className="mt-0.5 w-6 h-6 rounded-sm bg-background border border-border flex items-center justify-center text-muted-foreground group-hover:text-primary group-hover:border-primary/30 group-hover:bg-accent shrink-0 transition-colors">
+                  {s.icon}
+                </span>
+                <span className="min-w-0">
+                  <span className="block text-[13px] font-medium text-foreground group-hover:text-primary transition-colors">{s.label}</span>
+                  <span className="block text-[11px] text-muted-foreground">{s.note}</span>
+                </span>
+              </a>
+            ))}
+          </nav>
+        </aside>
+
+        <div className="lg:col-span-9 space-y-8">
+          {session.membersEnabled && session.role === 'owner' && (
+            <div id="settings-members" className="scroll-mt-6">
+              <WorkspaceMembers />
+            </div>
+          )}
+          {!session.membersEnabled && (
+            <p className="rounded-md border border-border bg-secondary/50 px-4 py-3 text-xs text-muted-foreground">
+              Set <code className="font-mono">API_KEY</code> on the server to manage workspace access and members.
+            </p>
+          )}
+          <div id="settings-connectors" className="scroll-mt-6">
+            <ConnectorConnections canManage={session.role === 'owner' || session.role === 'operator'} />
+          </div>
+          <div id="settings-schedules" className="scroll-mt-6">
+            <SchedulesPanel canManage={session.role === 'owner' || session.role === 'operator'} />
+          </div>
+          <div id="settings-triggers" className="scroll-mt-6">
+            <TriggersPanel canManage={session.role === 'owner' || session.role === 'operator'} />
+          </div>
+          <div id="settings-knowledge" className="scroll-mt-6">
+            <KnowledgePanel canManage={session.role === 'owner' || session.role === 'builder'} />
+          </div>
+          <div id="settings-voice" className="scroll-mt-6">
+            <VoiceSessionsPanel canManage={session.role === 'owner' || session.role === 'operator'} />
+          </div>
+          {session.composeEditing && (
+            <div id="settings-infrastructure" className="scroll-mt-6">
+              <InfrastructureSettings />
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -46,14 +140,12 @@ function InfrastructureSettings() {
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const [activeTab] = useState<Tab>('infrastructure');
 
   const fetchCompose = useCallback(async () => {
     setIsLoading(true);
     setMessage(null);
     try {
       const response = await api.get('/config/compose');
-      // Backend returns plain text for this endpoint
       setComposeContent(typeof response.data === 'string' ? response.data : JSON.stringify(response.data, null, 2));
     } catch (error: unknown) {
       let msg = 'Failed to load docker-compose.yaml';
@@ -100,106 +192,68 @@ function InfrastructureSettings() {
   };
 
   return (
-    <div className="p-6 max-w-[1600px] mx-auto space-y-6">
+    <section className="editorial-card-static p-6 space-y-5">
       <div>
-        <h1 className="text-xl font-bold text-foreground">System Configuration</h1>
-        <p className="text-sm text-muted-foreground">
-          Manage engine configuration, infrastructure definition, and provider settings.
+        <h2 className="font-display text-xl font-medium text-foreground flex items-center gap-2">
+          <Server size={17} className="text-primary" /> System Configuration
+        </h2>
+        <p className="text-xs text-muted-foreground mt-0.5">
+          Edit local infrastructure definitions when Compose editing is explicitly enabled.
         </p>
       </div>
 
-      <div className="flex flex-col lg:flex-row gap-6">
-        <div className="w-full lg:w-64 shrink-0 space-y-1">
-          <button
-            className={cn(
-              'w-full flex items-center gap-2 px-3 py-2 text-sm font-medium rounded-md transition-colors',
-              activeTab === 'infrastructure'
-                ? 'bg-primary text-primary-foreground'
-                : 'text-muted-foreground hover:bg-secondary hover:text-foreground'
-            )}
-          >
-            <Server size={16} /> Infrastructure (Docker)
-          </button>
-          <div className="px-3 py-2 text-sm font-medium rounded-md text-muted-foreground opacity-50 cursor-not-allowed flex items-center gap-2">
-            <Key size={16} />
-            <div>
-              <div>Provider Credentials</div>
-              <div className="text-[10px] text-muted-foreground">Set via environment variables</div>
-            </div>
-          </div>
-          <div className="px-3 py-2 text-sm font-medium rounded-md text-muted-foreground opacity-50 cursor-not-allowed flex items-center gap-2">
-            <Database size={16} />
-            <div>
-              <div>Advanced Settings</div>
-              <div className="text-[10px] text-muted-foreground">Coming soon</div>
-            </div>
-          </div>
+      <div className="space-y-3">
+        <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
+          <span className="inline-flex items-center gap-1.5"><Key size={13} /> Credentials managed via env / vault</span>
+          <span className="inline-flex items-center gap-1.5"><Database size={13} /> Postgres recommended for production</span>
         </div>
 
-        <div className="flex-1">
-          {activeTab === 'infrastructure' && (
-            <div className="space-y-4">
-              <div className="bg-card border border-border rounded-lg shadow-sm overflow-hidden flex flex-col h-[700px]">
-                <div className="bg-secondary/50 px-4 py-2.5 border-b border-border flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <FileCode size={16} className="text-muted-foreground" />
-                    <span className="font-mono text-xs font-semibold text-foreground">docker-compose.yaml</span>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    {message && (
-                      <div
-                        className={cn(
-                          'flex items-center gap-1.5 text-xs font-medium',
-                          message.type === 'success' ? 'text-green-600' : 'text-red-600'
-                        )}
-                      >
-                        {message.type === 'success' ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
-                        {message.text}
-                      </div>
-                    )}
-                    <button
-                      onClick={saveCompose}
-                      disabled={isSaving || isLoading}
-                      className="flex items-center gap-1.5 bg-primary text-primary-foreground px-3 py-1.5 rounded text-xs font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
-                    >
-                      <Save size={14} />
-                      {isSaving ? 'Saving...' : 'Apply Changes'}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex-1 relative bg-[#0d1117]">
-                  {isLoading ? (
-                    <div className="absolute inset-0 flex items-center justify-center">
-                      <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-primary" />
-                    </div>
-                  ) : (
-                    <textarea
-                      value={composeContent}
-                      onChange={(e) => setComposeContent(e.target.value)}
-                      className="w-full h-full p-4 font-mono text-[13px] bg-transparent text-[#e6edf3] focus:outline-none resize-none leading-relaxed"
-                      spellCheck={false}
-                    />
-                  )}
-                </div>
-              </div>
-
-              <div className="bg-blue-500/10 border border-blue-500/20 rounded-lg p-3 flex gap-3">
-                <AlertCircle className="text-blue-600 shrink-0 mt-0.5" size={16} />
-                <div className="text-xs text-blue-900 dark:text-blue-300">
-                  <span className="font-semibold block mb-0.5">Infrastructure State Note</span>
-                  Editing this file updates it on disk. To apply network or volume changes, run{' '}
-                  <code className="bg-blue-500/20 px-1 py-0.5 rounded border border-blue-500/30">
-                    docker-compose up -d
-                  </code>{' '}
-                  manually after saving.
-                  Provider API keys must be set as environment variables — they are not managed through this UI.
-                </div>
-              </div>
+        <div className="bg-card border border-border rounded-md overflow-hidden flex flex-col h-[500px]">
+          <div className="bg-secondary/60 px-4 py-2.5 border-b border-border flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <FileCode size={14} className="text-muted-foreground" />
+              <span className="font-mono text-xs font-medium text-foreground">docker-compose.yaml</span>
             </div>
-          )}
+            <div className="flex items-center gap-3">
+              {message && (
+                <div
+                  className={cn(
+                    'flex items-center gap-1.5 text-xs font-medium',
+                    message.type === 'success' ? 'text-success-text' : 'text-danger-text'
+                  )}
+                >
+                  {message.type === 'success' ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
+                  {message.text}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => void saveCompose()}
+                disabled={isSaving || isLoading}
+                className="flex items-center gap-1.5 bg-primary text-primary-foreground px-3 py-1.5 rounded-md text-xs font-medium hover:bg-primary-hover transition-colors disabled:opacity-50"
+              >
+                <Save size={13} />
+                {isSaving ? 'Saving…' : 'Apply Changes'}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex-1 relative bg-console-bg">
+            {isLoading ? (
+              <div className="absolute inset-0 flex items-center justify-center">
+                <Loader2 size={20} className="animate-spin text-primary" />
+              </div>
+            ) : (
+              <textarea
+                value={composeContent}
+                onChange={(e) => setComposeContent(e.target.value)}
+                className="w-full h-full p-4 font-mono text-[13px] bg-transparent text-console-fg focus:outline-none resize-none leading-relaxed"
+                spellCheck={false}
+              />
+            )}
+          </div>
         </div>
       </div>
-    </div>
+    </section>
   );
 }
