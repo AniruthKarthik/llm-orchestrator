@@ -226,6 +226,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/channels/identities/{channel}/{externalUserID}", s.handleChannelIdentities)
 	mux.HandleFunc("POST /api/v1/channels/slack/events", s.handleSlackInboundEvents)
 	mux.HandleFunc("POST /api/v1/channels/discord/interactions", s.handleDiscordInteractions)
+	mux.HandleFunc("GET /api/v1/channels/whatsapp/webhook", s.handleWhatsAppWebhook)
+	mux.HandleFunc("POST /api/v1/channels/whatsapp/webhook", s.handleWhatsAppWebhook)
 	mux.HandleFunc("GET /api/v1/events", s.handleListEvents)
 	mux.HandleFunc("GET /api/v1/executions", s.handleListExecutions)
 	mux.HandleFunc("GET /api/v1/executions/{runID}", s.handleGetExecution)

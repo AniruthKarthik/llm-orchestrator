@@ -125,6 +125,10 @@ func NewExecutor(
 	registry.Register("slack.notify_approval", slackWorker{executor: exec, operation: "slack.notify_approval"})
 	registry.Register("discord.post", discordWorker{executor: exec, operation: "discord.post"})
 	registry.Register("discord.notify_approval", discordWorker{executor: exec, operation: "discord.notify_approval"})
+	registry.Register("whatsapp.send_text", whatsAppWorker{executor: exec, operation: "whatsapp.send_text"})
+	registry.Register("whatsapp.send_template", whatsAppWorker{executor: exec, operation: "whatsapp.send_template"})
+	registry.Register("imap.poll", mailWorker{executor: exec, operation: "imap.poll"})
+	registry.Register("smtp.send", mailWorker{executor: exec, operation: "smtp.send"})
 	return exec
 }
 
@@ -789,6 +793,14 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	}
 	if task.Name == "discord.post" || task.Name == "discord.notify_approval" {
 		w := discordWorker{executor: e, operation: task.Name}
+		return w.Execute, nil
+	}
+	if task.Name == "whatsapp.send_text" || task.Name == "whatsapp.send_template" {
+		w := whatsAppWorker{executor: e, operation: task.Name}
+		return w.Execute, nil
+	}
+	if task.Name == "imap.poll" || task.Name == "smtp.send" {
+		w := mailWorker{executor: e, operation: task.Name}
 		return w.Execute, nil
 	}
 	registry := e.agentRegistry

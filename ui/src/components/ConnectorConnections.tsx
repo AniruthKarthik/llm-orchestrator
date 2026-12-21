@@ -198,6 +198,7 @@ export function ConnectorConnections({ canManage }: { canManage: boolean }) {
             <option value="slack">Slack</option>
             <option value="discord">Discord</option>
             <option value="whatsapp">WhatsApp Business</option>
+            <option value="imap_smtp">IMAP / SMTP</option>
             <option value="generic_oauth">Generic OAuth</option>
           </select>
           <select name="grantType" defaultValue="team" className={field}>

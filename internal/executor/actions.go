@@ -463,6 +463,89 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "whatsapp.send_text" || task.Name == "whatsapp.send_template") {
+		desc.Governed = true
+		wp, err := parseWhatsAppParams(task.Input, task.Name)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "message"
+			desc.Operation = task.Name
+			desc.Scope = "workspace:" + ws + ":whatsapp:send"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			desc.Destination = "whatsapp:" + wp.PhoneNumberID + "/" + wp.To
+		}
+		bodyPreview := observer.RedactString(wp.Body)
+		if len(bodyPreview) > maxPreviewString {
+			bodyPreview = bodyPreview[:maxPreviewString] + "…"
+		}
+		previewData = map[string]any{
+			"connectorId":      wp.ConnectorID,
+			"phoneNumberId":    wp.PhoneNumberID,
+			"to":               wp.To,
+			"replyToMessageId": wp.ReplyToMessageID,
+			"templateName":     wp.TemplateName,
+			"languageCode":     wp.LanguageCode,
+			"bodyPreview":      bodyPreview,
+		}
+		digestPayload = map[string]any{
+			"connectorId":      wp.ConnectorID,
+			"phoneNumberId":    wp.PhoneNumberID,
+			"to":               wp.To,
+			"replyToMessageId": wp.ReplyToMessageID,
+			"body":             wp.Body,
+			"templateName":     wp.TemplateName,
+			"languageCode":     wp.LanguageCode,
+			"bodyParams":       wp.BodyParams,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
+	} else if task.AgentID == "" && task.Provider == "" && task.Name == "smtp.send" {
+		desc.Governed = true
+		sp, err := parseSMTPParams(task.Input)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "message"
+			desc.Operation = "smtp.send"
+			desc.Scope = "workspace:" + ws + ":smtp:send"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			desc.Destination = "smtp:" + strings.Join(sp.To, ",")
+		}
+		bodyPreview := observer.RedactString(sp.Body)
+		if len(bodyPreview) > maxPreviewString {
+			bodyPreview = bodyPreview[:maxPreviewString] + "…"
+		}
+		previewData = map[string]any{
+			"connectorId": sp.ConnectorID,
+			"from":        sp.From,
+			"to":          sp.To,
+			"cc":          sp.CC,
+			"bcc":         sp.BCC,
+			"subject":     sp.Subject,
+			"bodyPreview": bodyPreview,
+		}
+		digestPayload = map[string]any{
+			"connectorId": sp.ConnectorID,
+			"smtpHost":    sp.Host,
+			"smtpPort":    sp.Port,
+			"from":        sp.From,
+			"to":          sp.To,
+			"cc":          sp.CC,
+			"bcc":         sp.BCC,
+			"subject":     sp.Subject,
+			"body":        sp.Body,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
 		if task.AgentID != "" && execCtx != nil {
