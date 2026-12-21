@@ -854,6 +854,92 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.Name == "audio.transcribe" {
+		desc.Governed = true
+		ap, err := parseAudioTranscribeParams(task.Input, task.Options)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "file"
+			desc.Operation = "audio.transcribe"
+			desc.Scope = "workspace:" + ws + ":media:transcribe"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			if ap.Provider != "" {
+				desc.Destination = "provider:" + ap.Provider + "/" + ap.Model
+			} else {
+				desc.Destination = "provider:routed"
+			}
+		}
+		previewData = map[string]any{
+			"provider":      ap.Provider,
+			"model":         ap.Model,
+			"file":          ap.File,
+			"fileFromTask":  ap.FileFromTask,
+			"language":      ap.Language,
+			"name":          ap.Name,
+			"retentionDays": ap.RetentionDays,
+			"prompt":        observer.RedactString(ap.Prompt),
+		}
+		digestPayload = map[string]any{
+			"provider":      ap.Provider,
+			"model":         ap.Model,
+			"file":          ap.File,
+			"fileFromTask":  ap.FileFromTask,
+			"language":      ap.Language,
+			"name":          ap.Name,
+			"retentionDays": ap.RetentionDays,
+			"prompt":        ap.Prompt,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
+	} else if task.Name == "audio.synthesize" {
+		desc.Governed = true
+		sp, err := parseAudioSynthesizeParams(task.Input, task.Options)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "file"
+			desc.Operation = "audio.synthesize"
+			desc.Scope = "workspace:" + ws + ":media:synthesize"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			if sp.Provider != "" {
+				desc.Destination = "provider:" + sp.Provider + "/" + sp.Model
+			} else {
+				desc.Destination = "provider:routed"
+			}
+		}
+		previewData = map[string]any{
+			"provider":      sp.Provider,
+			"model":         sp.Model,
+			"voice":         sp.Voice,
+			"format":        sp.Format,
+			"speed":         sp.Speed,
+			"name":          sp.Name,
+			"textFromTask":  sp.TextFromTask,
+			"retentionDays": sp.RetentionDays,
+			"text":          observer.RedactString(sp.Text),
+		}
+		digestPayload = map[string]any{
+			"provider":      sp.Provider,
+			"model":         sp.Model,
+			"voice":         sp.Voice,
+			"format":        sp.Format,
+			"speed":         sp.Speed,
+			"name":          sp.Name,
+			"textFromTask":  sp.TextFromTask,
+			"retentionDays": sp.RetentionDays,
+			"text":          sp.Text,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Name == "image.generate" {
 		desc.Governed = true
 		ip, err := parseImageGenerateParams(task.Input, task.Options)

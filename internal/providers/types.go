@@ -39,11 +39,70 @@ type TokenUsage struct {
 	TotalTokens      int
 }
 
+const MaxAudioBytes = 8 << 20
+
 type Capabilities struct {
-	SupportsTools           bool
-	SupportsStreaming       bool
-	SupportsVision          bool
-	SupportsImageGeneration bool
+	SupportsTools              bool
+	SupportsStreaming          bool
+	SupportsVision             bool
+	SupportsImageGeneration    bool
+	SupportsAudioTranscription bool
+	SupportsSpeechSynthesis    bool
+}
+
+type TranscriptSegment struct {
+	StartSec float64 `json:"startSec"`
+	EndSec   float64 `json:"endSec"`
+	Text     string  `json:"text"`
+	Speaker  string  `json:"speaker,omitempty"`
+}
+
+type AudioTranscribeRequest struct {
+	Model    string
+	FileName string
+	MIMEType string
+	Data     []byte
+	Language string
+	Prompt   string
+	Metadata map[string]any
+}
+
+type AudioTranscribeResponse struct {
+	Model       string
+	Text        string
+	Language    string
+	DurationSec float64
+	Segments    []TranscriptSegment
+	Usage       TokenUsage
+}
+
+// AudioTranscriber is an optional interface implemented by providers that support
+// speech-to-text transcription with timing metadata.
+type AudioTranscriber interface {
+	TranscribeAudio(ctx context.Context, req AudioTranscribeRequest) (*AudioTranscribeResponse, error)
+}
+
+type SpeechSynthesizeRequest struct {
+	Model    string
+	Input    string
+	Voice    string
+	Format   string
+	Speed    float64
+	Metadata map[string]any
+}
+
+type SpeechSynthesizeResponse struct {
+	Model       string
+	MIMEType    string
+	Data        []byte
+	DurationSec float64
+	Usage       TokenUsage
+}
+
+// SpeechSynthesizer is an optional interface implemented by providers that support
+// text-to-speech synthesis returning real audio bytes.
+type SpeechSynthesizer interface {
+	SynthesizeSpeech(ctx context.Context, req SpeechSynthesizeRequest) (*SpeechSynthesizeResponse, error)
 }
 
 type ImageGenerateRequest struct {

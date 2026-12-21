@@ -369,10 +369,12 @@ func (p *ModelPool) ResolveProvider(ctx context.Context, conn store.ModelConnect
 		}
 	}
 	caps := providers.Capabilities{
-		SupportsTools:           conn.Capabilities.Tools,
-		SupportsVision:          conn.Capabilities.Vision,
-		SupportsStreaming:       conn.Capabilities.Streaming,
-		SupportsImageGeneration: conn.Capabilities.ImageGeneration,
+		SupportsTools:              conn.Capabilities.Tools,
+		SupportsVision:             conn.Capabilities.Vision,
+		SupportsStreaming:          conn.Capabilities.Streaming,
+		SupportsImageGeneration:    conn.Capabilities.ImageGeneration,
+		SupportsAudioTranscription: conn.Capabilities.AudioTranscription,
+		SupportsSpeechSynthesis:    conn.Capabilities.SpeechSynthesis,
 	}
 	if conn.Provider == "local" || conn.Endpoint != "" {
 		localOnly := conn.Provider == "local" || conn.Privacy == store.PrivacyLocalOnly

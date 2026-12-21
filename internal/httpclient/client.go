@@ -72,6 +72,33 @@ func (c *Client) Post(
 	return resp, nil
 }
 
+func (c *Client) PostRaw(
+	ctx context.Context,
+	endpoint string,
+	headers map[string]string,
+	contentType string,
+	body []byte,
+) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(
+		ctx, http.MethodPost,
+		c.baseURL+endpoint,
+		bytes.NewReader(body),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if c.apiKey != "" && req.Header.Get("Authorization") == "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	for key, val := range headers {
+		req.Header.Set(key, val)
+	}
+	return c.httpClient.Do(req)
+}
+
 func (c *Client) Get(
 	ctx context.Context,
 	endpoint string,

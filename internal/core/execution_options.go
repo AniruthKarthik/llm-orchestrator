@@ -65,7 +65,7 @@ func (p *ModelRoutingPolicy) Validate() error {
 	}
 	for _, capName := range p.RequiredCapabilities {
 		switch strings.ToLower(strings.TrimSpace(capName)) {
-		case "tools", "vision", "streaming", "json", "local", "image_generation":
+		case "tools", "vision", "streaming", "json", "local", "image_generation", "audio_transcription", "speech_synthesis":
 		default:
 			return fmt.Errorf("unknown required capability %q", capName)
 		}

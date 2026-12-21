@@ -15,6 +15,7 @@ type ModelRate struct {
 	InputUSDPerMillion  float64    `json:"inputUsdPerMillion"`
 	OutputUSDPerMillion float64    `json:"outputUsdPerMillion"`
 	Image               *ImageRate `json:"image,omitempty"`
+	Audio               *ImageRate `json:"audio,omitempty"`
 	ImageOnly           bool       `json:"-"`
 }
 
@@ -52,6 +53,7 @@ func ParseModelPricing(raw string) (map[string]ModelRate, error) {
 		Input  *float64   `json:"inputUsdPerMillion"`
 		Output *float64   `json:"outputUsdPerMillion"`
 		Image  *ImageRate `json:"image"`
+		Audio  *ImageRate `json:"audio"`
 	}
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -73,16 +75,23 @@ func ParseModelPricing(raw string) (map[string]ModelRate, error) {
 				(image.MaxTokens != nil && (*image.MaxTokens < 0 || *image.MaxTokens > 1_000_000_000)) {
 				return nil, fmt.Errorf("invalid image pricing or token bound for %q", id)
 			}
-			if price.Input == nil && price.Output == nil {
-				rates[id] = ModelRate{Image: image, ImageOnly: true}
-				continue
+		}
+		if audio := price.Audio; audio != nil {
+			if (audio.USDMicrosPerRequest == nil && audio.MaxTokens == nil) ||
+				(audio.USDMicrosPerRequest != nil && (*audio.USDMicrosPerRequest < 0 || *audio.USDMicrosPerRequest > 1_000_000_000)) ||
+				(audio.MaxTokens != nil && (*audio.MaxTokens < 0 || *audio.MaxTokens > 1_000_000_000)) {
+				return nil, fmt.Errorf("invalid audio pricing or token bound for %q", id)
 			}
+		}
+		if (price.Image != nil || price.Audio != nil) && price.Input == nil && price.Output == nil {
+			rates[id] = ModelRate{Image: price.Image, Audio: price.Audio, ImageOnly: true}
+			continue
 		}
 		if price.Input == nil || price.Output == nil ||
 			*price.Input < 0 || *price.Output < 0 || *price.Input > 1_000_000 || *price.Output > 1_000_000 {
 			return nil, fmt.Errorf("invalid or incomplete price for %q", id)
 		}
-		rates[id] = ModelRate{InputUSDPerMillion: *price.Input, OutputUSDPerMillion: *price.Output, Image: price.Image}
+		rates[id] = ModelRate{InputUSDPerMillion: *price.Input, OutputUSDPerMillion: *price.Output, Image: price.Image, Audio: price.Audio}
 	}
 	return rates, nil
 }
@@ -117,7 +126,7 @@ func ModelUsage(run store.RunDetail, entries []store.EventRecord, rates map[stri
 		}
 		var cost float64
 		var priced bool
-		if entry.Payload["operation"] == "image.generate" {
+		if entry.Payload["operation"] == "image.generate" || entry.Payload["operation"] == "audio.transcribe" || entry.Payload["operation"] == "audio.synthesize" {
 			cost, priced = metricNumber(entry.Payload, "estimated_usd_micros")
 			cost /= 1_000_000
 		} else if rate, known := rates[key.provider+"/"+key.model]; known && !rate.ImageOnly && inputKnown && outputKnown {

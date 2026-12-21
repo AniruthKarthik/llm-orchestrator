@@ -53,7 +53,9 @@ export function WorkspaceFiles() {
     </label>}
     {error && <p role="alert" className="text-red-600">{error}</p>}
     {files.map(file => {
-      const isImage = ['image/png', 'image/jpeg', 'image/webp'].includes((file.mediaType || '').toLowerCase());
+      const mt = (file.mediaType || '').toLowerCase();
+      const isImage = ['image/png', 'image/jpeg', 'image/webp'].includes(mt);
+      const isAudio = ['audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/flac', 'audio/mp4', 'audio/webm'].includes(mt);
       const baseHref = `/api/v1/files/${encodeURIComponent(file.handle.id)}/versions/${file.handle.version}`;
       return (
         <div key={file.handle.id} className="border-t border-border pt-2 flex flex-wrap items-center gap-3 text-sm">
@@ -63,6 +65,9 @@ export function WorkspaceFiles() {
               alt={file.name}
               className="h-12 w-12 rounded border border-border object-cover bg-muted"
             />
+          )}
+          {isAudio && (
+            <audio controls preload="none" src={`${baseHref}?preview=1`} className="h-8 max-w-xs" aria-label={`Play ${file.name}`} />
           )}
           <a className="underline break-all" href={baseHref}>{file.name}</a>
           <span className="text-muted-foreground">{file.size.toLocaleString()} bytes · revision {file.handle.version} · {file.createdBy}</span>

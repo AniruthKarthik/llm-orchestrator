@@ -145,6 +145,8 @@ func NewExecutor(
 	registry.Register("automation.invoke", automationWorker{executor: exec})
 	registry.Register("sandbox.run", sandboxWorker{executor: exec})
 	registry.Register("image.generate", imageGenerateWorker{executor: exec})
+	registry.Register("audio.transcribe", audioTranscribeWorker{executor: exec})
+	registry.Register("audio.synthesize", audioSynthesizeWorker{executor: exec})
 	return exec
 }
 

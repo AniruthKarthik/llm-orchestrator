@@ -27,10 +27,12 @@ func NewOpenAIProvider(apiKey string) *OpenAIProvider {
 	return &OpenAIProvider{
 		name: "openai",
 		caps: providers.Capabilities{
-			SupportsTools:           true,
-			SupportsStreaming:       false,
-			SupportsVision:          true,
-			SupportsImageGeneration: true,
+			SupportsTools:              true,
+			SupportsStreaming:          false,
+			SupportsVision:             true,
+			SupportsImageGeneration:    true,
+			SupportsAudioTranscription: true,
+			SupportsSpeechSynthesis:    true,
 		},
 		client:      httpclient.NewClient(apiKey, endpoint, 30*time.Second),
 		imageClient: httpclient.NewClient(apiKey, endpoint, imageRequestTimeout),

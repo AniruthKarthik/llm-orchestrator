@@ -37,12 +37,14 @@ var (
 )
 
 type ModelCapabilities struct {
-	Tools           bool `json:"tools,omitempty"`
-	Vision          bool `json:"vision,omitempty"`
-	Streaming       bool `json:"streaming,omitempty"`
-	JSON            bool `json:"json,omitempty"`
-	Local           bool `json:"local,omitempty"`
-	ImageGeneration bool `json:"imageGeneration,omitempty"`
+	Tools              bool `json:"tools,omitempty"`
+	Vision             bool `json:"vision,omitempty"`
+	Streaming          bool `json:"streaming,omitempty"`
+	JSON               bool `json:"json,omitempty"`
+	Local              bool `json:"local,omitempty"`
+	ImageGeneration    bool `json:"imageGeneration,omitempty"`
+	AudioTranscription bool `json:"audioTranscription,omitempty"`
+	SpeechSynthesis    bool `json:"speechSynthesis,omitempty"`
 }
 
 func (c ModelCapabilities) Has(name string) bool {
@@ -59,6 +61,10 @@ func (c ModelCapabilities) Has(name string) bool {
 		return c.Local
 	case "image_generation":
 		return c.ImageGeneration
+	case "audio_transcription":
+		return c.AudioTranscription
+	case "speech_synthesis":
+		return c.SpeechSynthesis
 	default:
 		return false
 	}

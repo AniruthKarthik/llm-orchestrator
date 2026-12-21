@@ -164,8 +164,24 @@ func WrapRedacted(p providers.Provider, secret string) providers.Provider {
 		return p
 	}
 	wrapped := &scopedProvider{Provider: p, secret: secret}
-	if generator, ok := p.(providers.ImageGenerator); ok && p.Capabilities().SupportsImageGeneration {
-		return &scopedImageProvider{scopedProvider: wrapped, generator: generator}
+	imgGen, hasImg := p.(providers.ImageGenerator)
+	hasImg = hasImg && p.Capabilities().SupportsImageGeneration
+	transcriber, hasSTT := p.(providers.AudioTranscriber)
+	hasSTT = hasSTT && p.Capabilities().SupportsAudioTranscription
+	synthesizer, hasTTS := p.(providers.SpeechSynthesizer)
+	hasTTS = hasTTS && p.Capabilities().SupportsSpeechSynthesis
+	if hasImg || hasSTT || hasTTS {
+		mp := &scopedMediaProvider{scopedProvider: wrapped}
+		if hasImg {
+			mp.generator = imgGen
+		}
+		if hasSTT {
+			mp.transcriber = transcriber
+		}
+		if hasTTS {
+			mp.synthesizer = synthesizer
+		}
+		return mp
 	}
 	return wrapped
 }
@@ -263,22 +279,64 @@ func (p *scopedProvider) Generate(ctx context.Context, req providers.GenerateReq
 	return result, nil
 }
 
-type scopedImageProvider struct {
+type scopedMediaProvider struct {
 	*scopedProvider
-	generator providers.ImageGenerator
+	generator   providers.ImageGenerator
+	transcriber providers.AudioTranscriber
+	synthesizer providers.SpeechSynthesizer
 }
 
-func (p *scopedImageProvider) GenerateImage(ctx context.Context, req providers.ImageGenerateRequest) (*providers.ImageGenerateResponse, error) {
+func (p *scopedMediaProvider) GenerateImage(ctx context.Context, req providers.ImageGenerateRequest) (*providers.ImageGenerateResponse, error) {
+	if p.generator == nil {
+		return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: errors.New("provider does not support image generation")}
+	}
 	result, err := p.generator.GenerateImage(ctx, req)
 	if err != nil {
 		var usageOnly *providers.ImageGenerateResponse
-		if result != nil && result.Usage.TotalTokens > 0 || (result != nil && (result.Usage.PromptTokens > 0 || result.Usage.CompletionTokens > 0)) {
+		if result != nil && (result.Usage.TotalTokens > 0 || result.Usage.PromptTokens > 0 || result.Usage.CompletionTokens > 0) {
 			usageOnly = &providers.ImageGenerateResponse{Usage: result.Usage}
 		}
 		return usageOnly, &redactedError{err, p.secret}
 	}
 	if result != nil && (bytes.Contains(result.Data, []byte(p.secret)) || strings.Contains(result.Model, p.secret) || strings.Contains(result.MIMEType, p.secret)) {
 		return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("provider returned sensitive image data")}
+	}
+	return result, nil
+}
+
+func (p *scopedMediaProvider) TranscribeAudio(ctx context.Context, req providers.AudioTranscribeRequest) (*providers.AudioTranscribeResponse, error) {
+	if p.transcriber == nil {
+		return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: errors.New("provider does not support audio transcription")}
+	}
+	result, err := p.transcriber.TranscribeAudio(ctx, req)
+	if err != nil {
+		var usageOnly *providers.AudioTranscribeResponse
+		if result != nil && (result.Usage.TotalTokens > 0 || result.Usage.PromptTokens > 0 || result.Usage.CompletionTokens > 0) {
+			usageOnly = &providers.AudioTranscribeResponse{Usage: result.Usage}
+		}
+		return usageOnly, &redactedError{err, p.secret}
+	}
+	data, mErr := json.Marshal(result)
+	if mErr != nil || strings.Contains(string(data), p.secret) {
+		return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("provider returned sensitive or invalid transcription data")}
+	}
+	return result, nil
+}
+
+func (p *scopedMediaProvider) SynthesizeSpeech(ctx context.Context, req providers.SpeechSynthesizeRequest) (*providers.SpeechSynthesizeResponse, error) {
+	if p.synthesizer == nil {
+		return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: errors.New("provider does not support speech synthesis")}
+	}
+	result, err := p.synthesizer.SynthesizeSpeech(ctx, req)
+	if err != nil {
+		var usageOnly *providers.SpeechSynthesizeResponse
+		if result != nil && (result.Usage.TotalTokens > 0 || result.Usage.PromptTokens > 0 || result.Usage.CompletionTokens > 0) {
+			usageOnly = &providers.SpeechSynthesizeResponse{Usage: result.Usage}
+		}
+		return usageOnly, &redactedError{err, p.secret}
+	}
+	if result != nil && (bytes.Contains(result.Data, []byte(p.secret)) || strings.Contains(result.Model, p.secret) || strings.Contains(result.MIMEType, p.secret)) {
+		return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("provider returned sensitive audio data")}
 	}
 	return result, nil
 }

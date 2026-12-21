@@ -5,7 +5,7 @@ import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { downloadArtifact } from '@/lib/downloadArtifact';
 import type { Artifact } from '@/types';
 
-function extractImageFile(data: unknown): { id: string; version: number; name?: string; mediaType?: string; width?: number; height?: number } | null {
+function extractMediaFile(data: unknown, allowed: string[]): { id: string; version: number; name?: string; mediaType?: string; width?: number; height?: number; durationSec?: number } | null {
   let parsed = data;
   if (typeof parsed === 'string') {
     try { parsed = JSON.parse(parsed); } catch { return null; }
@@ -17,7 +17,7 @@ function extractImageFile(data: unknown): { id: string; version: number; name?: 
   if (!file || typeof file !== 'object' || Array.isArray(file)) return null;
   const fh = file as Record<string, unknown>;
   if (typeof fh.id !== 'string' || typeof fh.version !== 'number' || fh.version < 1) return null;
-  if (!['image/png', 'image/jpeg', 'image/webp'].includes(mediaType.toLowerCase())) return null;
+  if (!allowed.includes(mediaType.toLowerCase())) return null;
   return {
     id: fh.id,
     version: fh.version,
@@ -25,12 +25,14 @@ function extractImageFile(data: unknown): { id: string; version: number; name?: 
     mediaType,
     width: typeof obj.width === 'number' ? obj.width : undefined,
     height: typeof obj.height === 'number' ? obj.height : undefined,
+    durationSec: typeof obj.durationSec === 'number' ? obj.durationSec : undefined,
   };
 }
 
 function ArtifactPreviewModal({ artifact, onClose }: { artifact: Artifact; onClose: () => void }) {
   const [copied, setCopied] = useState(false);
-  const imageFile = extractImageFile(artifact.data);
+  const imageFile = extractMediaFile(artifact.data, ['image/png', 'image/jpeg', 'image/webp']);
+  const audioFile = extractMediaFile(artifact.data, ['audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/flac', 'audio/mp4', 'audio/webm']);
 
   // Intelligently extract actual text response if data is an object or stringified JSON
   let displayContent = artifact.data;
@@ -118,7 +120,27 @@ function ArtifactPreviewModal({ artifact, onClose }: { artifact: Artifact; onClo
         </div>
         <div className="flex-1 overflow-auto bg-muted/5 p-6">
           <div className="max-w-3xl mx-auto">
-            {imageFile ? (
+            {audioFile ? (
+              <div className="space-y-3 text-center">
+                <audio
+                  controls
+                  preload="none"
+                  src={`/api/v1/files/${encodeURIComponent(audioFile.id)}/versions/${audioFile.version}?preview=1`}
+                  className="w-full max-w-lg mx-auto"
+                  aria-label={`Play ${audioFile.name || artifact.name}`}
+                />
+                <div className="text-xs text-muted-foreground flex flex-wrap justify-center gap-3">
+                  <span>{audioFile.mediaType}</span>
+                  {audioFile.durationSec !== undefined && audioFile.durationSec > 0 && <span>{audioFile.durationSec.toFixed(1)}s</span>}
+                  <a
+                    className="underline text-primary"
+                    href={`/api/v1/files/${encodeURIComponent(audioFile.id)}/versions/${audioFile.version}`}
+                  >
+                    Download original audio
+                  </a>
+                </div>
+              </div>
+            ) : imageFile ? (
               <div className="space-y-3 text-center">
                 <img
                   src={`/api/v1/files/${encodeURIComponent(imageFile.id)}/versions/${imageFile.version}?preview=1`}
