@@ -23,6 +23,7 @@ flowchart LR
 ## Boundaries
 
 - A workflow is the current editable definition. Each admitted run snapshots the definition and its agents, owns its task states and attempts, and records outputs by run identity. Scheduler and projection guards protect active work. [Data model](data-model.md)
+- A workflow run snapshots each agent's resolved skill version. Provider credentials are resolved from the task override, the selected agent's configured scope, or the selected model connection according to the execution path. Snapshots store credential references.
 - A validated DAG yields sorted stages. Gates check successful prerequisites and branch semantics. Bounded workers perform attempts, subject to a global concurrency limit. Approvals and retry delays release attempt permits. [Executor](modules/executor.md)
 - Storage receives caller contexts and owns record snapshots. PostgreSQL commits run transitions and audit rows together. The in-memory implementation applies equivalent transitions under its lock. [Storage](modules/storage.md)
 - Typed file handles select an immutable workspace revision. Each revision has its own expiry and integrity digest. A shorter expiry on the head version does not shorten older revisions. Revoking the file ID blocks every revision.

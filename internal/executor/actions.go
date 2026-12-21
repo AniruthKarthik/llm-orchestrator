@@ -894,10 +894,12 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
+		credential := agentCredential(task, nil)
 		if task.AgentID != "" && execCtx != nil {
 			if selected, ok := execCtx.configuredAgents[task.AgentID]; ok && selected.registry != nil {
 				if ag, found := selected.registry.Get(task.AgentID); found {
 					provider, model = ag.Provider, ag.Model
+					credential = agentCredential(task, ag)
 				}
 			}
 		}
@@ -909,16 +911,18 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			} else {
 				desc.Destination = "provider:routed"
 			}
-			if task.Options != nil && task.Options.Credential != "" {
-				desc.Scope = "workspace:" + ws + ":credential:" + task.Options.Credential
+			if credential != "" {
+				desc.Scope = "workspace:" + ws + ":credential:" + credential
 			} else if provider != "" {
 				desc.Scope = "workspace:" + ws + ":provider:" + provider + ":generate"
 			}
 		}
 		digestPayload["provider"] = provider
 		digestPayload["model"] = model
+		if task.Options != nil || credential != "" {
+			digestPayload["credential"] = credential
+		}
 		if task.Options != nil {
-			digestPayload["credential"] = task.Options.Credential
 			if task.Options.Context != nil {
 				digestPayload["context"] = task.Options.Context
 			}
@@ -938,8 +942,8 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 		}
 		previewData["provider"] = provider
 		previewData["model"] = model
-		if task.Options != nil && task.Options.Credential != "" {
-			previewData["credentialId"] = task.Options.Credential
+		if credential != "" {
+			previewData["credentialId"] = credential
 		}
 		if task.Options != nil && len(task.Options.Images) > 0 {
 			previewData["imageCount"] = len(task.Options.Images)

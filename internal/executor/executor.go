@@ -798,6 +798,17 @@ type agentCallBudgetKey struct{}
 
 type agentCallBudget struct{ remaining int }
 
+func agentCredential(task *core.Task, agent *agents.Agent) string {
+	if task.Options != nil && (task.Options.Credential != "" || task.Options.ModelPolicy != nil) {
+		return task.Options.Credential
+	}
+	if agent == nil || task.AgentID == "" {
+		return ""
+	}
+	scope, _ := agent.Config["credentialScope"].(string)
+	return scope
+}
+
 func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *ExecutionContext, artifacts *core.ArtifactView, router Router) (TaskHandler, error) {
 	if task.Name == "decision.classify" || (task.Options != nil && task.Options.Decision != nil && task.Name != "decision.evaluate") {
 		w := decisionWorker{executor: e}
@@ -927,14 +938,6 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 		return nil, fmt.Errorf("no worker or agent for task %s", task.ID)
 	}
 	invoker := governedToolInvoker{executor: e, execCtx: execCtx}
-	agentExecutor := agents.NewAgentExecutor(registry, nil, e.eventBus).
-		WithArtifactView(artifacts).
-		WithEventSink(e.publishEvent).
-		WithProviderResolver(e.providerResolver).
-		WithManagedProviders(e.managedProviders).
-		WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy}).
-		WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy).
-		WithToolInvoker(invoker)
 	if len(ids) == 1 && execCtx != nil && (execCtx.runInput != nil || len(execCtx.pinnedSkills) > 0) {
 		if baseAgent, found := registry.Get(ids[0]); found {
 			cloned := *baseAgent
@@ -966,26 +969,18 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 			cloned.SystemPrompt = extra.String()
 			localReg := agents.NewAgentRegistry()
 			if err := localReg.Register(&cloned); err == nil {
-				agentExecutor = agents.NewAgentExecutor(localReg, nil, e.eventBus).
-					WithArtifactView(artifacts).
-					WithEventSink(e.publishEvent).
-					WithProviderResolver(e.providerResolver).
-					WithManagedProviders(e.managedProviders).
-					WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy}).
-					WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy).
-					WithToolInvoker(invoker)
-			}
-			if scope, ok := cloned.Config["credentialScope"].(string); ok && scope != "" && (task.Options == nil || task.Options.Credential == "") {
-				if task.Options == nil {
-					task.Options = &core.ExecutionOptions{Credential: scope}
-				} else {
-					opts := task.Options.Clone()
-					opts.Credential = scope
-					task.Options = opts
-				}
+				registry = localReg
 			}
 		}
 	}
+	agentExecutor := agents.NewAgentExecutor(registry, nil, e.eventBus).
+		WithArtifactView(artifacts).
+		WithEventSink(e.publishEvent).
+		WithProviderResolver(e.providerResolver).
+		WithManagedProviders(e.managedProviders).
+		WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy}).
+		WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy).
+		WithToolInvoker(invoker)
 	return func(ctx context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
 		var hErr error
 		task, hErr = hydrateTaskImageHandles(ctx, e.store, task)
@@ -1010,7 +1005,18 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 				return nil, err
 			}
 			budget.remaining--
-			output, err := agentExecutor.Execute(ctx, id, task)
+			attempt := task
+			if task.Options == nil || task.Options.Credential == "" {
+				selected, _ := registry.Get(id)
+				if scope := agentCredential(task, selected); scope != "" {
+					attempt = task.Snapshot()
+					if attempt.Options == nil {
+						attempt.Options = &core.ExecutionOptions{}
+					}
+					attempt.Options.Credential = scope
+				}
+			}
+			output, err := agentExecutor.Execute(ctx, id, attempt)
 			if err == nil {
 				return output, nil
 			}

@@ -181,7 +181,9 @@ func (e *Executor) snapshotDefinition(ctx context.Context, wf *core.Workflow) (s
 		def.Agents = append(def.Agents, agent)
 	}
 	pinnedSkills := make(map[string]store.SkillVersion)
-	for _, agent := range def.Agents {
+	resolvedSkills := make(map[core.SkillRef]store.SkillVersion)
+	for i := range def.Agents {
+		agent := &def.Agents[i]
 		if refsRaw, ok := agent.Config["skillRefs"]; ok && refsRaw != nil {
 			raw, err := json.Marshal(refsRaw)
 			if err != nil {
@@ -191,14 +193,21 @@ func (e *Executor) snapshotDefinition(ctx context.Context, wf *core.Workflow) (s
 			if json.Unmarshal(raw, &refs) != nil {
 				continue
 			}
-			for _, ref := range refs {
-				sv, err := e.store.GetSkillVersion(ctx, ref.ID, ref.Version)
-				if err != nil {
-					return def, fmt.Errorf("pin skill %s: %w", ref.ID, err)
+			for j, ref := range refs {
+				sv, found := resolvedSkills[ref]
+				if !found {
+					sv, err = e.store.GetSkillVersion(ctx, ref.ID, ref.Version)
+					if err != nil {
+						return def, fmt.Errorf("pin skill %s: %w", ref.ID, err)
+					}
+					resolvedSkills[ref] = sv
 				}
+				refs[j].Version = sv.Version
 				key := fmt.Sprintf("%s@%d", sv.ID, sv.Version)
 				pinnedSkills[key] = sv
 			}
+			agent.Config = core.DeepCopyMap(agent.Config)
+			agent.Config["skillRefs"] = refs
 		}
 	}
 	for _, sv := range pinnedSkills {
