@@ -173,10 +173,14 @@ func agentVersionToRecord(v AgentVersion) AgentRecord {
 		"credentialScope": v.Spec.CredentialScope,
 		"skillRefs":       v.Spec.SkillRefs,
 	}
+	var tools []string
+	if len(v.Spec.Capabilities) > 0 {
+		tools = append([]string(nil), v.Spec.Capabilities...)
+	}
 	return AgentRecord{
 		ID: v.Spec.ID, Name: v.Spec.Name, Description: v.Spec.Description,
 		Role: v.Spec.Role, SystemPrompt: v.Spec.SystemPrompt,
-		Model: v.Spec.Model, Provider: v.Spec.Provider, Config: cfg,
+		Model: v.Spec.Model, Provider: v.Spec.Provider, Tools: tools, Config: cfg,
 	}
 }
 

@@ -106,7 +106,10 @@ func makeDefinition(id string, req CreateWorkflowRequest) (store.Definition, err
 		if tr.MaxRetries > 0 {
 			task.WithRetryPolicy(core.RetryPolicy{MaxRetries: tr.MaxRetries, Strategy: core.RetryStrategyImmediate})
 		}
-		if task.Provider != "" && task.Model != "" {
+		explicitAgentID := strings.TrimSpace(tr.AgentID)
+		if explicitAgentID != "" && !strings.HasPrefix(explicitAgentID, "generated-") {
+			task.WithAgentID(explicitAgentID)
+		} else if task.Provider != "" && task.Model != "" {
 			agent := &agents.Agent{
 				ID:   fmt.Sprintf("generated-%x", sha256.Sum256([]byte(id+"\x00"+task.ID))),
 				Name: task.Name, Provider: task.Provider, Model: task.Model,
@@ -114,8 +117,8 @@ func makeDefinition(id string, req CreateWorkflowRequest) (store.Definition, err
 			}
 			task.WithAgentID(agent.ID)
 			def.Agents = append(def.Agents, store.AgentToRecord(agent))
-		} else if strings.TrimSpace(tr.AgentID) != "" {
-			task.WithAgentID(strings.TrimSpace(tr.AgentID))
+		} else if explicitAgentID != "" {
+			task.WithAgentID(explicitAgentID)
 		}
 		if err := workflow.AddTask(task); err != nil {
 			return def, fmt.Errorf("task %s: %w", task.ID, err)
@@ -460,33 +463,53 @@ type executionPlanResponse struct {
 	Edges      []executionPlanEdge  `json:"edges"`
 }
 
-func (s *Server) handleGetWorkflowPlan(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	record, err := s.store.GetWorkflow(r.Context(), id)
-	if err != nil {
-		s.writeStoreError(w, err)
+func (s *Server) handleValidateWorkflow(w http.ResponseWriter, r *http.Request) {
+	var req CreateWorkflowRequest
+	if !decodeRequest(w, r, &req) {
 		return
 	}
-
-	tasks, err := s.store.GetWorkflowTasks(r.Context(), id)
+	def, err := makeDefinition(req.ID, req)
 	if err != nil {
-		s.writeStoreError(w, err)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"valid": false, "error": err.Error()})
 		return
 	}
-
-	workflow := store.RecordToWorkflow(record, tasks)
+	workflow := store.RecordToWorkflow(def.Workflow, def.Tasks)
+	if err := validateExecutableWorkflow(workflow); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"valid": false, "error": err.Error()})
+		return
+	}
+	for _, task := range def.Tasks {
+		if task.AgentID != "" && !strings.HasPrefix(task.AgentID, "generated-") {
+			if _, err := s.store.GetAgent(r.Context(), task.AgentID); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"valid": false,
+					"error": fmt.Sprintf("task %s references unknown agent %q", task.ID, task.AgentID),
+				})
+				return
+			}
+		}
+	}
 	plan, err := dag.NewTopologicalPlanner().BuildExecutionPlan(workflow)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid workflow DAG: "+err.Error())
+		writeJSON(w, http.StatusBadRequest, map[string]any{"valid": false, "error": "invalid workflow DAG: " + err.Error()})
 		return
 	}
-
-	nodes := make([]executionPlanNode, 0, len(tasks))
-	edges := make([]executionPlanEdge, 0)
-	sort.Slice(tasks, func(i, j int) bool {
-		return tasks[i].ID < tasks[j].ID
+	nodes, edges := buildPlanGraph(def.Tasks)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"valid":      true,
+		"workflowId": def.Workflow.ID,
+		"stages":     plan.Stages,
+		"nodes":      nodes,
+		"edges":      edges,
 	})
-	for _, task := range tasks {
+}
+
+func buildPlanGraph(tasks []store.TaskRecord) ([]executionPlanNode, []executionPlanEdge) {
+	sorted := append([]store.TaskRecord(nil), tasks...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	nodes := make([]executionPlanNode, 0, len(sorted))
+	edges := make([]executionPlanEdge, 0)
+	for _, task := range sorted {
 		maxRetries := 0
 		if task.RetryPolicy != nil {
 			maxRetries = task.RetryPolicy.MaxRetries
@@ -509,9 +532,32 @@ func (s *Server) handleGetWorkflowPlan(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-	sort.Slice(edges, func(i, j int) bool {
-		return edges[i].ID < edges[j].ID
-	})
+	sort.Slice(edges, func(i, j int) bool { return edges[i].ID < edges[j].ID })
+	return nodes, edges
+}
+
+func (s *Server) handleGetWorkflowPlan(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	record, err := s.store.GetWorkflow(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	tasks, err := s.store.GetWorkflowTasks(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+
+	workflow := store.RecordToWorkflow(record, tasks)
+	plan, err := dag.NewTopologicalPlanner().BuildExecutionPlan(workflow)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid workflow DAG: "+err.Error())
+		return
+	}
+
+	nodes, edges := buildPlanGraph(tasks)
 
 	writeJSON(w, http.StatusOK, executionPlanResponse{
 		WorkflowID: id,

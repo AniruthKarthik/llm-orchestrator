@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "test:browser": "node smoke/workflow.mjs",
+    "test:browser:u01": "node smoke/u01-operator.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

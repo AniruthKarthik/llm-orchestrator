@@ -64,6 +64,7 @@ export default function ExecutionsPage() {
   const [effectReasons, setEffectReasons] = useState<Record<string, string>>({});
   const [resolving, setResolving] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<string | null>(null);
+  const [sessionRole, setSessionRole] = useState<string>('');
   const [filter, setFilter] = useState('');
   const [historyEvents, setHistoryEvents] = useState<WsEvent[]>([]);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -71,6 +72,11 @@ export default function ExecutionsPage() {
 
   useEffect(() => {
     void fetchProviders();
+    const controller = new AbortController();
+    api.get<{ role: string }>('/session', { signal: controller.signal })
+      .then(({ data }) => setSessionRole(data.role))
+      .catch(() => {});
+    return () => controller.abort();
   }, [fetchProviders]);
 
   useEffect(() => {
@@ -240,6 +246,11 @@ export default function ExecutionsPage() {
           <h2 className="flex items-center gap-2 text-sm font-semibold">
             <ShieldCheck size={16} /> Pending approvals
           </h2>
+          {sessionRole && !['owner', 'approver'].includes(sessionRole) && (
+            <p role="note" className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-300">
+              Your role ({sessionRole}) is read-only for approvals. Approving or rejecting requires the approver or owner role.
+            </p>
+          )}
           {visibleApprovals.map((approval) => (
             <div key={approval.id} className="rounded border border-border p-3 space-y-2 text-xs">
               <div className="flex flex-wrap items-start justify-between gap-3">

@@ -1,7 +1,8 @@
 import { WorkspaceFiles } from '@/components/WorkspaceFiles';
 import { useEffect, useState } from 'react';
-import { Database, FileText, Code, Clock, Search, X, Loader2, Copy, Check } from 'lucide-react';
+import { Database, FileText, Code, Clock, Search, X, Loader2, Copy, Check, Download } from 'lucide-react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
+import { downloadArtifact } from '@/lib/downloadArtifact';
 import type { Artifact } from '@/types';
 
 function ArtifactPreviewModal({ artifact, onClose }: { artifact: Artifact; onClose: () => void }) {
@@ -66,6 +67,14 @@ function ArtifactPreviewModal({ artifact, onClose }: { artifact: Artifact; onClo
             </p>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              onClick={() => downloadArtifact(artifact)}
+              className="p-1.5 rounded hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center gap-1.5 text-xs transition-colors"
+              title="Download output"
+            >
+              <Download size={14} />
+              <span>Download</span>
+            </button>
             <button
               onClick={handleCopy}
               className="p-1.5 rounded hover:bg-secondary text-muted-foreground hover:text-foreground flex items-center gap-1.5 text-xs transition-colors"
@@ -246,12 +255,22 @@ export default function ArtifactsPage() {
                           </div>
                         </div>
                       </div>
-                      <button
-                        onClick={() => setPreview(art)}
-                        className="px-3 py-1.5 bg-primary text-primary-foreground text-xs font-bold rounded-md transition-opacity hover:opacity-90"
-                      >
-                        Preview
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          onClick={() => downloadArtifact(art)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-border text-xs font-medium rounded-md hover:bg-secondary transition-colors"
+                          aria-label={`Download ${art.name}`}
+                        >
+                          <Download size={13} />
+                          Download
+                        </button>
+                        <button
+                          onClick={() => setPreview(art)}
+                          className="px-3 py-1.5 bg-primary text-primary-foreground text-xs font-bold rounded-md transition-opacity hover:opacity-90"
+                        >
+                          Preview
+                        </button>
+                      </div>
                     </div>
                   ))
                 )}

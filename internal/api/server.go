@@ -156,6 +156,7 @@ func (s *Server) Routes() http.Handler {
 	// Workflows
 	mux.HandleFunc("GET /api/v1/workflows", s.handleListWorkflows)
 	mux.HandleFunc("POST /api/v1/workflows", s.handleCreateWorkflow)
+	mux.HandleFunc("POST /api/v1/workflows/validate", s.handleValidateWorkflow)
 	mux.HandleFunc("GET /api/v1/workflows/{id}", s.handleGetWorkflow)
 	mux.HandleFunc("GET /api/v1/workflows/{id}/plan", s.handleGetWorkflowPlan)
 	mux.HandleFunc("GET /api/v1/workflows/{id}/events", s.handleListWorkflowEvents)
@@ -249,6 +250,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/v1/triggers/{id}", s.handleEventTriggerByID)
 	mux.HandleFunc("DELETE /api/v1/triggers/{id}", s.handleEventTriggerByID)
 	mux.HandleFunc("POST /api/v1/triggers/{id}/renew", s.handleEventTriggerRenew)
+	mux.HandleFunc("POST /api/v1/triggers/{id}/test", s.handleEventTriggerTest)
 	mux.HandleFunc("GET /api/v1/triggers/{id}/deliveries", s.handleEventTriggerDeliveries)
 	mux.HandleFunc("POST /api/v1/triggers/{id}/events", s.handleEventTriggerIngress)
 	mux.HandleFunc("GET /api/v1/knowledge/documents", s.handleKnowledgeDocuments)

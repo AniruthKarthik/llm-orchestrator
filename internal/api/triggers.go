@@ -162,6 +162,125 @@ func (s *Server) handleEventTriggerDeliveries(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, list)
 }
 
+type triggerTestCheck struct {
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail"`
+}
+
+func (s *Server) handleEventTriggerTest(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ctx := r.Context()
+	id := r.PathValue("id")
+	trig, err := s.store.GetEventTrigger(ctx, id)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	var body struct {
+		EventType string         `json:"eventType"`
+		Payload   map[string]any `json:"payload"`
+	}
+	if r.Body != nil {
+		raw, rErr := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+		if rErr != nil {
+			writeError(w, http.StatusBadRequest, "unable to read test payload")
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &body); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid test request body")
+				return
+			}
+		}
+	}
+
+	now := time.Now().UTC()
+	checks := make([]triggerTestCheck, 0, 5)
+	allOK := true
+	addCheck := func(name string, ok bool, detail string) {
+		checks = append(checks, triggerTestCheck{Name: name, OK: ok, Detail: detail})
+		if !ok {
+			allOK = false
+		}
+	}
+
+	if trig.Enabled {
+		addCheck("enabled", true, "Trigger is active and accepting events.")
+	} else {
+		addCheck("enabled", false, "Trigger is paused; inbound events will be rejected.")
+	}
+
+	wfRec, wfErr := s.store.GetWorkflow(ctx, trig.WorkflowID)
+	if wfErr != nil {
+		addCheck("workflow", false, "Target workflow \""+trig.WorkflowID+"\" does not exist.")
+	} else {
+		tasks, tErr := s.store.GetWorkflowTasks(ctx, trig.WorkflowID)
+		if tErr != nil {
+			addCheck("workflow", false, "Unable to inspect workflow tasks.")
+		} else {
+			wf := store.RecordToWorkflow(wfRec, tasks)
+			if vErr := validateExecutableWorkflow(wf); vErr != nil {
+				addCheck("workflow", false, "Target workflow is not executable: "+vErr.Error())
+			} else {
+				addCheck("workflow", true, "Target workflow \""+wfRec.Name+"\" is valid and executable.")
+			}
+		}
+	}
+
+	if s.vault == nil {
+		addCheck("signing_secret", false, "Vault is disabled; enable VAULT_KEY to verify signed inbound events.")
+	} else if _, err := s.vault.ResolveConnectorClientSecret(ctx, trig.SecretRef, "trigger:"+trig.ID, trig.Source); err != nil {
+		addCheck("signing_secret", false, "Signing secret \""+trig.SecretRef+"\" is missing, expired, or scoped incorrectly (expected scope connector:trigger:"+trig.ID+").")
+	} else {
+		addCheck("signing_secret", true, "Signing secret \""+trig.SecretRef+"\" is configured and valid.")
+	}
+
+	if trig.SubscriptionExpiresAt != nil && !now.Before(*trig.SubscriptionExpiresAt) {
+		addCheck("subscription", false, "Subscription expired at "+trig.SubscriptionExpiresAt.UTC().Format(time.RFC3339)+"; click Renew to restore.")
+	} else if trig.SubscriptionExpiresAt != nil {
+		addCheck("subscription", true, "Subscription active until "+trig.SubscriptionExpiresAt.UTC().Format(time.RFC3339)+".")
+	} else {
+		addCheck("subscription", true, "No subscription expiry set.")
+	}
+
+	sampleType := strings.TrimSpace(body.EventType)
+	if sampleType == "" {
+		if trig.EventType != "" && trig.EventType != "*" {
+			sampleType = trig.EventType
+		} else {
+			sampleType = "test.event"
+		}
+	}
+	if trig.EventType == "" || trig.EventType == "*" || sampleType == trig.EventType {
+		addCheck("event_filter", true, "Sample event \""+sampleType+"\" matches filter \""+orDefault(trig.EventType, "*")+"\".")
+	} else {
+		addCheck("event_filter", false, "Sample event \""+sampleType+"\" does not match filter \""+trig.EventType+"\".")
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         allOK,
+		"dryRun":     true,
+		"triggerId":  trig.ID,
+		"workflowId": trig.WorkflowID,
+		"checks":     checks,
+		"previewEvent": map[string]any{
+			"source":     trig.Source,
+			"triggerId":  trig.ID,
+			"eventType":  sampleType,
+			"receivedAt": now.Format(time.RFC3339),
+			"payload":    redactMemoryMap(body.Payload),
+		},
+	})
+}
+
+func orDefault(v, fallback string) string {
+	if strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	return v
+}
+
 func (s *Server) recordRejectedTriggerDelivery(r *http.Request, trig store.EventTrigger, deliveryID, eventType, reason string) {
 	if deliveryID == "" {
 		deliveryID = "rej-" + core.NewID()

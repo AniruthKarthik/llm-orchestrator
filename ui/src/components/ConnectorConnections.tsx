@@ -119,6 +119,12 @@ export function ConnectorConnections({ canManage }: { canManage: boolean }) {
         </p>
       </div>
 
+      {!canManage && (
+        <p role="note" className="rounded border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+          Read-only view: connecting, refreshing, or revoking accounts requires the operator or owner role.
+        </p>
+      )}
+
       {message && (
         <div role="alert" className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300 flex items-center gap-2">
           <AlertTriangle size={14} /> {message}
@@ -131,8 +137,9 @@ export function ConnectorConnections({ canManage }: { canManage: boolean }) {
         <div className="space-y-3">
           {items.map((c) => {
             const healthy = c.computedStatus === 'CONNECTED';
+            const needsRecovery = c.computedStatus === 'EXPIRED' || c.computedStatus === 'REVOKED';
             return (
-              <div key={c.id} className="rounded-md border border-border p-4 space-y-2 text-xs">
+              <div key={c.id} className={`rounded-md border p-4 space-y-2 text-xs ${needsRecovery ? 'border-red-500/40 bg-red-500/5' : 'border-border'}`}>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <span className="font-semibold text-sm text-foreground">{c.id}</span>
@@ -142,7 +149,7 @@ export function ConnectorConnections({ canManage }: { canManage: boolean }) {
                     <span className="rounded-full border border-border bg-secondary px-2 py-0.5 text-[10px] font-medium">
                       {c.grantType === 'team' ? 'Team grant' : `Delegated (${c.ownerMemberId ?? 'user'})`}
                     </span>
-                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${healthy ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'}`}>
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${healthy ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : needsRecovery ? 'bg-red-500/15 text-red-700 dark:text-red-300' : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'}`}>
                       {c.computedStatus}
                     </span>
                   </div>
@@ -167,6 +174,14 @@ export function ConnectorConnections({ canManage }: { canManage: boolean }) {
                     </div>
                   )}
                 </div>
+                {needsRecovery && (
+                  <div role="alert" className="rounded border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-red-700 dark:text-red-300 flex items-center gap-1.5">
+                    <AlertTriangle size={12} />
+                    {c.computedStatus === 'EXPIRED'
+                      ? 'Grant expired. Click Refresh (if available) or Reconnect to restore access.'
+                      : 'Grant revoked or credential missing. Click Reconnect to authorize a new token.'}
+                  </div>
+                )}
                 {c.accountLabel && <div className="text-muted-foreground">Account: <span className="text-foreground">{c.accountLabel}</span></div>}
                 <div className="text-muted-foreground">
                   Requested scopes: <span className="font-mono text-foreground">{c.requestedScopes.join(', ')}</span>

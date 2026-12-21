@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { Download } from 'lucide-react';
 import api from '@/api/client';
+import { downloadArtifact } from '@/lib/downloadArtifact';
 import type { Artifact, Task, Workflow } from '@/types';
 import type { WsEvent } from '@/hooks/useWebSocket';
 
@@ -294,7 +296,17 @@ function RunDetails({ runId }: { runId: string }) {
             ))}
             {run.artifacts.filter((artifact) => artifact.taskId === task.id).map((artifact) => (
               <details key={artifact.id} className="mt-1">
-                <summary className="cursor-pointer text-primary">{artifact.name}</summary>
+                <summary className="cursor-pointer text-primary inline-flex items-center gap-2">
+                  <span>{artifact.name}</span>
+                  <button
+                    type="button"
+                    onClick={(e) => { e.preventDefault(); downloadArtifact(artifact); }}
+                    className="inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 text-[11px] text-foreground hover:bg-secondary"
+                    aria-label={`Download ${artifact.name}`}
+                  >
+                    <Download size={11} /> Download
+                  </button>
+                </summary>
                 <pre className="overflow-auto rounded bg-muted p-2">{JSON.stringify(artifact.data, null, 2)}</pre>
               </details>
             ))}

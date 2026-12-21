@@ -142,6 +142,8 @@ func NewExecutor(
 	registry.Register("social.capabilities", socialWorker{executor: exec, operation: "social.capabilities"})
 	registry.Register("social.read", socialWorker{executor: exec, operation: "social.read"})
 	registry.Register("social.publish", socialWorker{executor: exec, operation: "social.publish"})
+	registry.Register("automation.invoke", automationWorker{executor: exec})
+	registry.Register("sandbox.run", sandboxWorker{executor: exec})
 	return exec
 }
 
@@ -838,6 +840,14 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	}
 	if task.Name == "social.capabilities" || task.Name == "social.read" || task.Name == "social.publish" {
 		w := socialWorker{executor: e, operation: task.Name}
+		return w.Execute, nil
+	}
+	if task.Name == "automation.invoke" {
+		w := automationWorker{executor: e}
+		return w.Execute, nil
+	}
+	if task.Name == "sandbox.run" {
+		w := sandboxWorker{executor: e}
 		return w.Execute, nil
 	}
 	registry := e.agentRegistry

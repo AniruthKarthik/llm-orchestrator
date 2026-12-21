@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, Link } from 'react-router-dom';
 import {
   ReactFlow,
   Background,
@@ -20,8 +20,9 @@ import {
 import '@xyflow/react/dist/style.css';
 
 import TaskNode from '@/components/builder/TaskNode';
-import { Save, Play, Plus, ArrowLeft, Settings2, Loader2, AlertCircle, Terminal, GitBranch } from 'lucide-react';
+import { Save, Play, Plus, ArrowLeft, Settings2, Loader2, AlertCircle, Terminal, GitBranch, CheckCircle2, ShieldCheck } from 'lucide-react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
+import { toast } from '@/store/useToastStore';
 import api from '@/api/client';
 import { cn } from '@/lib/utils';
 import { useWsContext } from '@/context/WsContext';
@@ -97,6 +98,7 @@ function workflowPayload(
       description: (data.description as string) ?? '',
       input: (data.config as Record<string, unknown>) ?? {},
       dependencies: dependencies.get(id) ?? [],
+      agentId: typeof data.agentId === 'string' && data.agentId && !data.agentId.startsWith('generated-') ? data.agentId : undefined,
       provider: (data.provider as string) ?? '',
       model: (data.model as string) ?? '',
       systemPrompt: (data.systemPrompt as string) ?? '',
@@ -115,6 +117,7 @@ function newTaskData() {
     label: 'New Task',
     status: 'PENDING',
     config: {},
+    agentId: '',
     provider: '',
     model: '',
     systemPrompt: '',
@@ -136,7 +139,7 @@ export default function WorkflowBuilderPage() {
 function WorkflowBuilderPageInner() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { providers, fetchProviders, executeWorkflow } = useWorkflowStore();
+  const { providers, fetchProviders, agents, fetchAgents } = useWorkflowStore();
   const { addListener } = useWsContext();
 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
@@ -144,6 +147,9 @@ function WorkflowBuilderPageInner() {
   const [selectedNode, setSelectedNode] = useState<Node | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isExecuting, setIsExecuting] = useState(false);
+  const [isValidating, setIsValidating] = useState(false);
+  const [validationBanner, setValidationBanner] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [lastRunId, setLastRunId] = useState<string | null>(null);
   const [workflowName, setWorkflowName] = useState('Untitled Workflow');
   const [workflowDesc, setWorkflowDesc] = useState('');
   const [activeTab, setActiveTab] = useState<'config' | 'prompt' | 'result' | 'advanced'>('config');
@@ -434,6 +440,7 @@ function WorkflowBuilderPageInner() {
           description: task.description,
           status: task.status || 'PENDING',
           config: task.input ?? {},
+          agentId: task.agentId && !task.agentId.startsWith('generated-') ? task.agentId : '',
           provider: task.provider || '',
           model: task.model || '',
           systemPrompt: ((task.input as Record<string, unknown>)?.system_prompt as string) || '',
@@ -483,13 +490,14 @@ function WorkflowBuilderPageInner() {
 
   useEffect(() => {
     fetchProviders();
+    fetchAgents();
     if (savedWorkflowId) void loadWorkflow(savedWorkflowId);
     return () => {
       workflowRequest.current?.abort();
       planRequest.current?.abort();
       resultRequest.current?.abort();
     };
-  }, [savedWorkflowId, fetchProviders, loadWorkflow]);
+  }, [savedWorkflowId, fetchProviders, fetchAgents, loadWorkflow]);
 
   const onNodeClick = async (_: React.MouseEvent, node: Node) => {
     resultRequest.current?.abort();
@@ -564,6 +572,28 @@ function WorkflowBuilderPageInner() {
     }
   };
 
+  const handleValidate = async () => {
+    if (workflowName.trim() === '') {
+      setValidationBanner({ ok: false, msg: 'Workflow name is required.' });
+      return;
+    }
+    setIsValidating(true);
+    setValidationBanner(null);
+    setPlanError(null);
+    try {
+      const payload = buildPayload();
+      const { data } = await api.post<ExecutionPlan & { valid: boolean }>('/workflows/validate', payload);
+      setExecutionPlan(data);
+      setValidationBanner({ ok: true, msg: `Graph valid · ${data.stages.length} stage${data.stages.length === 1 ? '' : 's'}, ${data.nodes.length} task${data.nodes.length === 1 ? '' : 's'}` });
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'Workflow graph validation failed.';
+      setValidationBanner({ ok: false, msg });
+      setPlanError(msg);
+    } finally {
+      setIsValidating(false);
+    }
+  };
+
   const handleExecute = async () => {
     if (!savedWorkflowId || id === 'new') {
       setSaveError('Save the workflow first before executing.');
@@ -580,14 +610,20 @@ function WorkflowBuilderPageInner() {
     }
     setIsExecuting(true);
     setSaveError(null);
+    setLastRunId(null);
     setExecLogs([]);
     setShowExecPanel(true);
-    
-    const ok = await executeWorkflow(savedWorkflowId);
-    await loadExecutionPlan(savedWorkflowId);
-    if (!ok) {
-      setSaveError('The server could not start this workflow.');
+
+    try {
+      const { data } = await api.post<{ runId?: string }>(`/workflows/${encodeURIComponent(savedWorkflowId)}/execute`, {});
+      if (data?.runId) setLastRunId(data.runId);
+      toast.success('Workflow execution started.');
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : 'The server could not start this workflow.';
+      setSaveError(msg);
+      toast.error(`Execution failed: ${msg}`);
     }
+    await loadExecutionPlan(savedWorkflowId);
     setIsExecuting(false);
   };
 
@@ -617,11 +653,42 @@ function WorkflowBuilderPageInner() {
 
         <div className="flex items-center gap-2">
           {saveError && (
-            <div className="flex items-center gap-1.5 text-xs text-red-600 bg-red-50 border border-red-200 rounded px-2 py-1 max-w-[260px]">
+            <div role="alert" className="flex items-center gap-1.5 text-xs text-red-600 bg-red-50 border border-red-200 rounded px-2 py-1 max-w-[260px]">
               <AlertCircle size={12} className="shrink-0" />
               <span className="truncate">{saveError}</span>
             </div>
           )}
+          {validationBanner && (
+            <div
+              role="status"
+              className={cn(
+                'flex items-center gap-1.5 text-xs rounded px-2 py-1 border max-w-[280px]',
+                validationBanner.ok
+                  ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                  : 'text-red-600 bg-red-50 border-red-200'
+              )}
+            >
+              {validationBanner.ok ? <CheckCircle2 size={12} className="shrink-0" /> : <AlertCircle size={12} className="shrink-0" />}
+              <span className="truncate">{validationBanner.msg}</span>
+            </div>
+          )}
+          {lastRunId && (
+            <Link
+              to={`/executions?run=${encodeURIComponent(lastRunId)}`}
+              className="text-xs font-medium text-primary hover:underline px-2 py-1"
+            >
+              Open Run &amp; Approvals →
+            </Link>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleValidate()}
+            disabled={isValidating || isExecuting}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border text-xs font-medium hover:bg-secondary transition-colors disabled:opacity-50"
+          >
+            {isValidating ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />}
+            Validate
+          </button>
           <button
             onClick={saveWorkflow}
             disabled={isSaving || isExecuting}
@@ -856,13 +923,46 @@ function WorkflowBuilderPageInner() {
                   </div>
 
                   <div className="space-y-1.5 pt-2 border-t border-border">
-                    <label className="text-xs font-semibold text-foreground">Provider</label>
+                    <label className="text-xs font-semibold text-foreground" htmlFor="task-agent-select">Agent (optional)</label>
                     <select
+                      id="task-agent-select"
+                      value={(selectedNode.data.agentId as string) || ''}
+                      onChange={(e) => {
+                        const chosenId = e.target.value;
+                        const found = agents.data.find((a) => a.id === chosenId);
+                        if (found) {
+                          updateNodeData(selectedNode.id, {
+                            agentId: found.id,
+                            provider: found.provider || (selectedNode.data.provider as string) || '',
+                            model: found.model || (selectedNode.data.model as string) || '',
+                            systemPrompt: found.systemPrompt || (selectedNode.data.systemPrompt as string) || '',
+                          });
+                        } else {
+                          updateNodeData(selectedNode.id, { agentId: '' });
+                        }
+                      }}
+                      className="w-full bg-background border border-border rounded-md px-2.5 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-primary"
+                    >
+                      <option value="">None (use custom provider/model)</option>
+                      {agents.data
+                        .filter((a) => !a.id.startsWith('generated-'))
+                        .map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name || a.id}{a.provider ? ` · ${a.provider}/${a.model}` : ''}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-semibold text-foreground" htmlFor="task-provider-select">Provider</label>
+                    <select
+                      id="task-provider-select"
                       value={(selectedNode.data.provider as string) || ''}
                       onChange={(e) => updateNodeData(selectedNode.id, { provider: e.target.value, model: '' })}
                       className="w-full bg-background border border-border rounded-md px-2.5 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-primary"
                     >
-                      <option value="" disabled>Select Provider</option>
+                      <option value="">Select Provider</option>
                       {providers.data.map((p) => (
                         <option key={p.name} value={p.name}>{p.name}</option>
                       ))}
@@ -871,8 +971,9 @@ function WorkflowBuilderPageInner() {
 
                   {!!selectedNode.data.provider && (
                     <div className="space-y-1.5">
-                      <label className="text-xs font-semibold text-foreground">Model</label>
+                      <label className="text-xs font-semibold text-foreground" htmlFor="task-model-select">Model</label>
                       <select
+                        id="task-model-select"
                         value={(selectedNode.data.model as string) || ''}
                         onChange={(e) => updateNodeData(selectedNode.id, { model: e.target.value })}
                         className="w-full bg-background border border-border rounded-md px-2.5 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-primary"
@@ -892,14 +993,32 @@ function WorkflowBuilderPageInner() {
               {activeTab === 'prompt' && (
                 <div className="space-y-4">
                   <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-foreground">System Prompt</label>
+                    <label className="text-xs font-semibold text-foreground" htmlFor="task-prompt-input">Task Prompt</label>
                     <p className="text-[10px] text-muted-foreground">
-                      Instructions sent as the system message to the LLM before task execution.
+                      What should this task produce? No JSON needed.
                     </p>
                     <textarea
+                      id="task-prompt-input"
+                      value={String(((selectedNode.data.config as Record<string, unknown> | undefined)?.prompt) ?? '')}
+                      onChange={(e) =>
+                        updateNodeData(selectedNode.id, {
+                          config: { ...((selectedNode.data.config as Record<string, unknown>) ?? {}), prompt: e.target.value },
+                        })
+                      }
+                      className="w-full bg-background text-xs border border-border rounded-md px-2.5 py-2 focus:outline-none focus:ring-1 focus:ring-primary h-32 resize-y"
+                      placeholder="Summarize the latest sales metrics and highlight risks…"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-semibold text-foreground" htmlFor="task-system-prompt">System Prompt</label>
+                    <p className="text-[10px] text-muted-foreground">
+                      Optional instructions sent as the system message before task execution.
+                    </p>
+                    <textarea
+                      id="task-system-prompt"
                       value={(selectedNode.data.systemPrompt as string) || ''}
                       onChange={(e) => updateNodeData(selectedNode.id, { systemPrompt: e.target.value })}
-                      className="w-full bg-secondary/30 font-mono text-xs border border-border rounded-md px-2.5 py-2 focus:outline-none focus:ring-1 focus:ring-primary h-48 resize-y"
+                      className="w-full bg-secondary/30 font-mono text-xs border border-border rounded-md px-2.5 py-2 focus:outline-none focus:ring-1 focus:ring-primary h-36 resize-y"
                       placeholder="You are an expert orchestration agent tasked with..."
                     />
                   </div>
@@ -966,19 +1085,55 @@ function WorkflowBuilderPageInner() {
                     />
                   </label>
 
-                  <label className="block space-y-1.5">
-                    <span className="text-xs font-semibold">Execution options (JSON)</span>
-                    <textarea
-                      className="w-full rounded border border-border bg-background px-2.5 py-2 font-mono text-xs"
-                      rows={6}
-                      spellCheck={false}
-                      placeholder='{"join":"any"}'
-                      value={(selectedNode.data.optionsText as string | undefined) ??
-                        (selectedNode.data.options ? JSON.stringify(selectedNode.data.options, null, 2) : '')}
-                      onChange={(event) => updateNodeData(selectedNode.id, { optionsText: event.target.value })}
-                    />
-                    <span className="block text-[10px] text-muted-foreground">Set branch conditions, iteration, context limits, or inline images.</span>
-                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1">
+                      <span className="text-xs font-semibold block">Failure Policy</span>
+                      <select
+                        value={(selectedNode.data.failurePolicy as string) || ''}
+                        onChange={(e) => updateNodeData(selectedNode.id, { failurePolicy: e.target.value || undefined })}
+                        className="w-full bg-background border border-border rounded-md px-2 py-1.5 text-xs"
+                      >
+                        <option value="">Workflow default</option>
+                        <option value="FAIL_FAST">Fail fast</option>
+                        <option value="CONTINUE_ON_FAILURE">Continue on failure</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs font-semibold block">Join Mode</span>
+                      <select
+                        value={String(((selectedNode.data.options as Record<string, unknown> | undefined)?.join) ?? 'all')}
+                        onChange={(e) => {
+                          const current = { ...((selectedNode.data.options as Record<string, unknown>) ?? {}) };
+                          if (e.target.value === 'all') delete current.join;
+                          else current.join = e.target.value;
+                          const next = Object.keys(current).length > 0 ? current : undefined;
+                          updateNodeData(selectedNode.id, { options: next, optionsText: undefined });
+                        }}
+                        className="w-full bg-background border border-border rounded-md px-2 py-1.5 text-xs"
+                      >
+                        <option value="all">Wait for all</option>
+                        <option value="any">Run on first</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <details className="rounded border border-border bg-muted/20 p-2">
+                    <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
+                      Raw execution options (optional)
+                    </summary>
+                    <label className="block space-y-1.5 mt-2">
+                      <textarea
+                        className="w-full rounded border border-border bg-background px-2.5 py-2 font-mono text-xs"
+                        rows={5}
+                        spellCheck={false}
+                        placeholder='{"join":"any"}'
+                        value={(selectedNode.data.optionsText as string | undefined) ??
+                          (selectedNode.data.options ? JSON.stringify(selectedNode.data.options, null, 2) : '')}
+                        onChange={(event) => updateNodeData(selectedNode.id, { optionsText: event.target.value })}
+                      />
+                      <span className="block text-[10px] text-muted-foreground">Optional overrides for branch conditions, iteration, context limits, or inline images.</span>
+                    </label>
+                  </details>
 
                   <div className="pt-8">
                     <button

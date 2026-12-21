@@ -767,6 +767,69 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.AgentID == "" && task.Provider == "" && task.Name == "automation.invoke" {
+		desc.Governed = true
+		ap, err := parseAutomationParams(task.Input)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "publish"
+			desc.Operation = "automation.invoke"
+			desc.Scope = "workspace:" + ws + ":automation:" + ap.Provider
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			desc.Destination = "automation:" + ap.Provider
+		}
+		cleanPayload, _ := redactMemoryValue(ap.Payload).(map[string]any)
+		previewData = map[string]any{
+			"provider":      ap.Provider,
+			"webhookUrl":    ap.WebhookURL,
+			"correlationId": ap.CorrelationID,
+			"payload":       cleanPayload,
+		}
+		digestPayload = map[string]any{
+			"provider":      ap.Provider,
+			"webhookUrl":    ap.WebhookURL,
+			"correlationId": ap.CorrelationID,
+			"payload":       ap.Payload,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
+	} else if task.AgentID == "" && task.Provider == "" && task.Name == "sandbox.run" {
+		desc.Governed = true
+		sp, err := parseSandboxParams(task.Input)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "record"
+			desc.Operation = "sandbox.run"
+			desc.Scope = "workspace:" + ws + ":sandbox:" + sp.Kind
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			if sp.WorkerID != "" {
+				desc.Destination = "sandbox:worker/" + sp.WorkerID
+			} else {
+				desc.Destination = "sandbox:" + sp.Kind
+			}
+		}
+		previewData = map[string]any{
+			"kind":                sp.Kind,
+			"workerId":            sp.WorkerID,
+			"fixtureUrl":          sp.FixtureURL,
+			"method":              sp.Method,
+			"action":              sp.Action,
+			"allowedHosts":        sp.AllowedHosts,
+			"allowHighRiskWrites": sp.AllowHighRiskWrites,
+		}
+		digestPayload = previewData
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
 		if task.AgentID != "" && execCtx != nil {
