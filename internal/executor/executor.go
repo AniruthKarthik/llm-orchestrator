@@ -123,6 +123,8 @@ func NewExecutor(
 	registry.Register("calendar.cancel", calendarWorker{executor: exec, operation: "calendar.cancel"})
 	registry.Register("slack.post", slackWorker{executor: exec, operation: "slack.post"})
 	registry.Register("slack.notify_approval", slackWorker{executor: exec, operation: "slack.notify_approval"})
+	registry.Register("discord.post", discordWorker{executor: exec, operation: "discord.post"})
+	registry.Register("discord.notify_approval", discordWorker{executor: exec, operation: "discord.notify_approval"})
 	return exec
 }
 
@@ -783,6 +785,10 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	}
 	if task.Name == "slack.post" || task.Name == "slack.notify_approval" {
 		w := slackWorker{executor: e, operation: task.Name}
+		return w.Execute, nil
+	}
+	if task.Name == "discord.post" || task.Name == "discord.notify_approval" {
+		w := discordWorker{executor: e, operation: task.Name}
 		return w.Execute, nil
 	}
 	registry := e.agentRegistry

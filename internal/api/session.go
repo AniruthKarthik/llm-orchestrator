@@ -39,6 +39,11 @@ func (s *Server) authMiddleware(routes *http.ServeMux, next http.Handler) http.H
 				next.ServeHTTP(w, r)
 				return
 			}
+		case "/api/v1/channels/discord/interactions":
+			if r.Method == http.MethodPost {
+				next.ServeHTTP(w, r)
+				return
+			}
 		case "/api/v1/health", "/api/v1/ready", "/api/v1/session":
 			next.ServeHTTP(w, r)
 			return

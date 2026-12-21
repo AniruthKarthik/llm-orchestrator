@@ -421,6 +421,48 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "discord.post" || task.Name == "discord.notify_approval") {
+		desc.Governed = true
+		dp, err := parseDiscordParams(task.Input, task.Name)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "message"
+			desc.Operation = task.Name
+			desc.Scope = "workspace:" + ws + ":discord:write"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			if dp.GuildID != "" {
+				desc.Destination = "discord:" + dp.GuildID + "/" + dp.ChannelID
+			} else {
+				desc.Destination = "discord:" + dp.ChannelID
+			}
+		}
+		contentPreview := observer.RedactString(dp.Content)
+		if len(contentPreview) > maxPreviewString {
+			contentPreview = contentPreview[:maxPreviewString] + "…"
+		}
+		previewData = map[string]any{
+			"connectorId":      dp.ConnectorID,
+			"guildId":          dp.GuildID,
+			"channelId":        dp.ChannelID,
+			"replyToMessageId": dp.ReplyToMessageID,
+			"approvalId":       dp.ApprovalID,
+			"contentPreview":   contentPreview,
+		}
+		digestPayload = map[string]any{
+			"connectorId":      dp.ConnectorID,
+			"guildId":          dp.GuildID,
+			"channelId":        dp.ChannelID,
+			"replyToMessageId": dp.ReplyToMessageID,
+			"content":          dp.Content,
+			"approvalId":       dp.ApprovalID,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
 		if task.AgentID != "" && execCtx != nil {
