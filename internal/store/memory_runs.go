@@ -138,6 +138,9 @@ func (m *MemoryStore) StartRun(ctx context.Context, workflow WorkflowRecord, tas
 	if r == nil || r.record.WorkflowID != workflow.ID || r.record.Status != RunQueued {
 		return ErrConflict
 	}
+	if err := m.checkRunQuotaLocked(); err != nil {
+		return err
+	}
 	r.record.Status, r.record.StartedAt = RunRunning, workflow.StartedAt
 	m.appendEventLocked(EventToRecord(RunTransition(workflow, RunRunning, "")))
 	if r.record.Projected {

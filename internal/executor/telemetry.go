@@ -64,9 +64,9 @@ func (h executorBudgetHook) Reserve(ctx context.Context, provider, model string,
 		return "", nil
 	}
 	inTokens, outTokens := estimateRequestTokens(req)
-	rates := h.executor.ModelPricing()
+	rate, priced := h.executor.ModelPricing()[provider+"/"+model]
 	var reservedMicros int64
-	if rate, ok := rates[provider+"/"+model]; ok {
+	if priced {
 		reservedMicros = computeMicros(inTokens, outTokens, rate)
 	}
 	res := store.UsageReservation{
@@ -76,6 +76,7 @@ func (h executorBudgetHook) Reserve(ctx context.Context, provider, model string,
 		TaskID:            task.ID,
 		ReservedTokens:    inTokens + outTokens,
 		ReservedUSDMicros: reservedMicros,
+		Priced:            priced,
 	}
 	saved, err := h.executor.store.ReserveUsage(ctx, res)
 	if err != nil {

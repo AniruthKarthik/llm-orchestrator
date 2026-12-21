@@ -176,15 +176,22 @@ func (s *PostgresStore) StartRun(ctx context.Context, workflow WorkflowRecord, t
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return s.writeTx(ctx, func(tx pgx.Tx) error {
+	return s.writeBudgetTx(ctx, func(tx pgx.Tx) error {
+		policy, err := lockBudgetPolicy(ctx, tx)
+		if err != nil {
+			return err
+		}
 		var projected bool
-		err := tx.QueryRow(ctx, `UPDATE execution_runs SET status=$3, started_at=$4
+		err = tx.QueryRow(ctx, `UPDATE execution_runs SET status=$3, started_at=$4
 			WHERE id=$1 AND workflow_id=$2 AND status='QUEUED' RETURNING projected`,
 			workflow.RunID, workflow.ID, RunRunning, workflow.StartedAt).Scan(&projected)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrConflict
 		}
 		if err != nil {
+			return err
+		}
+		if err := checkPostgresRunQuota(ctx, tx, policy.MaxConcurrentRuns, workflow.RunID); err != nil {
 			return err
 		}
 		if err := saveEvent(ctx, tx, EventToRecord(RunTransition(workflow, RunRunning, ""))); err != nil {

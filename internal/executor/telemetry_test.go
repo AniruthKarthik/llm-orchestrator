@@ -37,6 +37,35 @@ func (p *throttledFakeProvider) ListModels(context.Context) ([]string, error) {
 	return []string{"m1"}, nil
 }
 
+func TestSpendCapRejectsUnpricedModelBeforeProviderCall(t *testing.T) {
+	provider := &throttledFakeProvider{calls: 3}
+	providers.Register(provider)
+	defer providers.Clear()
+
+	ctx := t.Context()
+	db := store.NewMemoryStore()
+	e := newLifecycleExecutor(db, nil)
+	if _, err := db.SetBudget(ctx, store.BudgetPolicy{MaxSpendUSDMicros: 10}); err != nil {
+		t.Fatal(err)
+	}
+	workflow := func(id string) *core.Workflow {
+		task := core.NewTask("model", id, "Call model", "", map[string]any{"prompt": "hello"}, nil)
+		task.Provider, task.Model = provider.Name(), "m1"
+		return testWorkflow(t, id, task)
+	}
+	if err := e.Execute(ctx, workflow("unpriced-spend")); !errors.Is(err, store.ErrBudgetExhausted) || provider.calls != 3 {
+		t.Fatalf("unpriced model reached provider: calls=%d error=%v", provider.calls-3, err)
+	}
+	e.SetModelPricing(map[string]observer.ModelRate{provider.Name() + "/m1": {}})
+	if err := e.Execute(ctx, workflow("zero-price")); err != nil || provider.calls != 4 {
+		t.Fatalf("explicit zero-price model did not run: calls=%d error=%v", provider.calls-3, err)
+	}
+	summary, err := db.GetBudgetSummary(ctx, time.Now().UTC())
+	if err != nil || summary.UsedUSDMicros != 0 || summary.UnpricedCalls != 0 || summary.UsedTokens != 15 {
+		t.Fatalf("zero-price model did not settle as priced: %+v (%v)", summary, err)
+	}
+}
+
 func TestRateSpikeStuckRunSpansAndBudgetExhaustion(t *testing.T) {
 	provider := &throttledFakeProvider{}
 	providers.Register(provider)

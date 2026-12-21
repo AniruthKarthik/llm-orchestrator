@@ -236,7 +236,7 @@ func (e *Executor) StartGoal(ctx context.Context, req GoalRequest) (GoalPlan, er
 	}, []store.TaskRecord{parentTask}, nil); err != nil {
 		return GoalPlan{}, err
 	}
-	if err := e.store.StartRun(ctx, parentWf, []store.TaskRecord{parentTask}); err != nil {
+	if err := e.claimRun(ctx, parentWf, []store.TaskRecord{parentTask}, actor); err != nil {
 		return GoalPlan{}, err
 	}
 
@@ -391,7 +391,7 @@ func (e *Executor) runGoal(
 						ID: childRunID, WorkflowID: wfID, ParentID: parentRunID, Status: store.RunQueued, CreatedAt: now, Definition: childDef,
 					}, []store.TaskRecord{childTaskRec}, nil); cErr != nil {
 						err = cErr
-					} else if sErr := e.store.StartRun(ctx, childWfRec, []store.TaskRecord{childTaskRec}); sErr != nil {
+					} else if sErr := e.claimRun(ctx, childWfRec, []store.TaskRecord{childTaskRec}, actor); sErr != nil {
 						err = sErr
 					} else {
 						childExecCtx := NewExecutionContext(wfID, core.NewArtifactRegistry(), e.memoryRegistry, e.toolRegistry, e.toolPolicy)

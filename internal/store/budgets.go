@@ -137,6 +137,10 @@ func (m *MemoryStore) CheckRunQuota(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return m.checkRunQuotaLocked()
+}
+
+func (m *MemoryStore) checkRunQuotaLocked() error {
 	if m.budget.MaxConcurrentRuns <= 0 {
 		return nil
 	}
@@ -167,6 +171,9 @@ func (m *MemoryStore) ReserveUsage(ctx context.Context, req UsageReservation) (U
 	}
 	if existing, ok := m.reservations[req.ID]; ok {
 		return existing, nil
+	}
+	if m.budget.MaxSpendUSDMicros > 0 && !req.Priced {
+		return UsageReservation{}, fmt.Errorf("%w: a workspace spend limit requires configured model pricing", ErrBudgetExhausted)
 	}
 	summary := m.budgetSummaryLocked(now)
 	if m.budget.MaxTokensPerDay > 0 && summary.UsedTokens+summary.ReservedTokens+req.ReservedTokens > m.budget.MaxTokensPerDay {
@@ -267,6 +274,19 @@ func readBudgetPolicy(ctx context.Context, q interface {
 	return p, err
 }
 
+func lockBudgetPolicy(ctx context.Context, tx pgx.Tx) (BudgetPolicy, error) {
+	// Admission and usage reservation must also serialize with the first policy write.
+	if _, err := tx.Exec(ctx, "INSERT INTO workspace_budget (id) VALUES (1) ON CONFLICT (id) DO NOTHING"); err != nil {
+		return BudgetPolicy{}, err
+	}
+	return readBudgetPolicy(ctx, tx, true)
+}
+
+func (s *PostgresStore) writeBudgetTx(ctx context.Context, fn func(pgx.Tx) error) error {
+	// Statements after the row lock must see claims committed by the previous holder.
+	return s.writeTxWithOptions(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, fn)
+}
+
 func (s *PostgresStore) GetBudgetSummary(ctx context.Context, now time.Time) (summary BudgetSummary, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -299,22 +319,26 @@ func (s *PostgresStore) CheckRunQuota(ctx context.Context) (storeErr error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return s.writeTx(ctx, func(tx pgx.Tx) error {
-		policy, err := readBudgetPolicy(ctx, tx, true)
+		policy, err := readBudgetPolicy(ctx, tx, false)
 		if err != nil {
 			return err
 		}
-		if policy.MaxConcurrentRuns <= 0 {
-			return nil
-		}
-		var active int
-		if err := tx.QueryRow(ctx, "SELECT count(*) FROM execution_runs WHERE status='RUNNING'").Scan(&active); err != nil {
-			return err
-		}
-		if active >= policy.MaxConcurrentRuns {
-			return fmt.Errorf("%w: concurrent run limit %d reached", ErrBudgetExhausted, policy.MaxConcurrentRuns)
-		}
-		return nil
+		return checkPostgresRunQuota(ctx, tx, policy.MaxConcurrentRuns, "")
 	})
+}
+
+func checkPostgresRunQuota(ctx context.Context, tx pgx.Tx, limit int, claimingRunID string) error {
+	if limit <= 0 {
+		return nil
+	}
+	var active int
+	if err := tx.QueryRow(ctx, "SELECT count(*) FROM execution_runs WHERE status='RUNNING' AND id<>$1", claimingRunID).Scan(&active); err != nil {
+		return err
+	}
+	if active >= limit {
+		return fmt.Errorf("%w: concurrent run limit %d reached", ErrBudgetExhausted, limit)
+	}
+	return nil
 }
 
 func (s *PostgresStore) ReserveUsage(ctx context.Context, req UsageReservation) (out UsageReservation, storeErr error) {
@@ -324,12 +348,8 @@ func (s *PostgresStore) ReserveUsage(ctx context.Context, req UsageReservation) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	err := s.writeTx(ctx, func(tx pgx.Tx) error {
-		// Ensure singleton row exists so concurrent transactions serialize on FOR UPDATE.
-		if _, err := tx.Exec(ctx, "INSERT INTO workspace_budget (id) VALUES (1) ON CONFLICT (id) DO NOTHING"); err != nil {
-			return err
-		}
-		policy, err := readBudgetPolicy(ctx, tx, true)
+	err := s.writeBudgetTx(ctx, func(tx pgx.Tx) error {
+		policy, err := lockBudgetPolicy(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -353,6 +373,9 @@ func (s *PostgresStore) ReserveUsage(ctx context.Context, req UsageReservation) 
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+		if policy.MaxSpendUSDMicros > 0 && !req.Priced {
+			return fmt.Errorf("%w: a workspace spend limit requires configured model pricing", ErrBudgetExhausted)
+		}
 		var usedTokens, reservedTokens, usedMicros, reservedMicros int64
 		if err := tx.QueryRow(ctx, `SELECT
 				COALESCE(sum(actual_tokens) FILTER (WHERE status='SETTLED'), 0),
@@ -373,9 +396,9 @@ func (s *PostgresStore) ReserveUsage(ctx context.Context, req UsageReservation) 
 		req.CreatedAt = now
 		req.UpdatedAt = now
 		if _, err := tx.Exec(ctx, `INSERT INTO usage_reservations
-			(id, run_id, workflow_id, task_id, day, reserved_tokens, reserved_usd_micros, status, created_at, updated_at)
-			VALUES ($1,$2,$3,$4,$5::date,$6,$7,'RESERVED',$8,$8)`,
-			req.ID, req.RunID, req.WorkflowID, req.TaskID, req.Day, req.ReservedTokens, req.ReservedUSDMicros, now); err != nil {
+			(id, run_id, workflow_id, task_id, day, reserved_tokens, reserved_usd_micros, priced, status, created_at, updated_at)
+			VALUES ($1,$2,$3,$4,$5::date,$6,$7,$8,'RESERVED',$9,$9)`,
+			req.ID, req.RunID, req.WorkflowID, req.TaskID, req.Day, req.ReservedTokens, req.ReservedUSDMicros, req.Priced, now); err != nil {
 			return err
 		}
 		out = req
@@ -422,4 +445,3 @@ func (s *PostgresStore) ReleaseUsage(ctx context.Context, id string) (storeErr e
 		return err
 	})
 }
-

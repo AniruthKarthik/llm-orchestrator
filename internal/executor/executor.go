@@ -380,12 +380,16 @@ func (e *Executor) execute(ctx context.Context, workflow *core.Workflow, run sto
 	// Materialize an accepted run even if shutdown canceled it before its goroutine started.
 	prepareCtx, prepareCancel := persistenceContext(ctx)
 	defer prepareCancel()
-	if err := e.store.CheckRunQuota(prepareCtx); err != nil {
-		e.recordBudgetAlert(prepareCtx, workflow.ID, workflow.RunID, "", execCtx.requestedBy, "", "", 0, err.Error())
-		_ = workflow.Start()
-		return e.finishWorkflow(ctx, workflow, err, false)
-	}
-	if err := e.store.StartRun(prepareCtx, store.WorkflowToRecord(workflow), records); err != nil {
+	if err := e.claimRun(prepareCtx, store.WorkflowToRecord(workflow), records, execCtx.requestedBy); err != nil {
+		if errors.Is(err, store.ErrBudgetExhausted) {
+			for _, task := range workflow.GetTasks() {
+				if !task.IsFinished() {
+					_ = task.EndUnsuccessfully(core.TaskCanceled, err)
+				}
+			}
+			_ = workflow.Fail()
+			return err
+		}
 		return fmt.Errorf("prepare execution: %w", err)
 	}
 	prepareCancel()
@@ -441,6 +445,26 @@ func (e *Executor) execute(ctx context.Context, workflow *core.Workflow, run sto
 	}
 	runErr = errors.Join(runErr, ctx.Err())
 	return e.finishWorkflow(ctx, workflow, runErr, caller.Err() != nil)
+}
+
+func (e *Executor) claimRun(ctx context.Context, workflow store.WorkflowRecord, tasks []store.TaskRecord, actor string) error {
+	err := e.store.StartRun(ctx, workflow, tasks)
+	if !errors.Is(err, store.ErrBudgetExhausted) {
+		return err
+	}
+	persist, cancel := persistenceContext(ctx)
+	now := time.Now().UTC()
+	workflow.Status, workflow.StartedAt, workflow.FinishedAt = store.RunFailed, nil, &now
+	finishErr := e.store.FinishRun(persist, workflow, store.RunFailed, err.Error())
+	cancel()
+	if finishErr != nil {
+		return errors.Join(err, fmt.Errorf("finish quota-rejected run: %w", finishErr))
+	}
+	e.broadcastEvent(store.RunTransition(workflow, store.RunFailed, err.Error()))
+	auditCtx, stopAudit := persistenceContext(ctx)
+	defer stopAudit()
+	e.recordBudgetAlert(auditCtx, workflow.ID, workflow.RunID, "", actor, "", "", 0, err.Error())
+	return err
 }
 
 func (e *Executor) runStage(ctx context.Context, cancel context.CancelFunc, execCtx *ExecutionContext, workflow *core.Workflow, stage dag.ExecutionStage) (error, error) {
