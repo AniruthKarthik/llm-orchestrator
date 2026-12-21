@@ -257,6 +257,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/knowledge/documents/{id}", s.handleKnowledgeDocumentByID)
 	mux.HandleFunc("POST /api/v1/knowledge/documents/{id}/status", s.handleKnowledgeDocumentStatus)
 	mux.HandleFunc("POST /api/v1/knowledge/search", s.handleKnowledgeSearch)
+	mux.HandleFunc("GET /api/v1/social/capabilities", s.handleSocialCapabilities)
 	mux.HandleFunc("GET /api/v1/events", s.handleListEvents)
 	mux.HandleFunc("GET /api/v1/executions", s.handleListExecutions)
 	mux.HandleFunc("GET /api/v1/executions/{runID}", s.handleGetExecution)

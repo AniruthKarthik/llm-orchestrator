@@ -694,6 +694,79 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.AgentID == "" && task.Provider == "" && task.Name == "crm.upsert" {
+		desc.Governed = true
+		cp, err := parseCRMParams(task.Input, "crm.upsert")
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "record"
+			desc.Operation = "crm.upsert"
+			desc.Scope = "workspace:" + ws + ":crm:write"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			key := cp.Email
+			if cp.ContactID != "" {
+				key = cp.ContactID
+			}
+			desc.Destination = "crm:contact/" + key
+		}
+		cleanFields, _ := redactMemoryValue(cp.Fields).(map[string]any)
+		previewData = map[string]any{
+			"connectorId":  cp.ConnectorID,
+			"contactId":    cp.ContactID,
+			"email":        cp.Email,
+			"expectedEtag": cp.ExpectedETag,
+			"fields":       cleanFields,
+		}
+		digestPayload = map[string]any{
+			"connectorId":  cp.ConnectorID,
+			"contactId":    cp.ContactID,
+			"email":        cp.Email,
+			"expectedEtag": cp.ExpectedETag,
+			"fields":       cp.Fields,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
+	} else if task.AgentID == "" && task.Provider == "" && task.Name == "social.publish" {
+		desc.Governed = true
+		sp, err := parseSocialParams(task.Input, true)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "message"
+			desc.Operation = "social.publish"
+			desc.Scope = "workspace:" + ws + ":social:" + sp.Platform + ":write"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			desc.Destination = "social:" + sp.Platform + "/" + sp.Surface
+		}
+		txtPrev := observer.RedactString(sp.Text)
+		if len(txtPrev) > maxPreviewString {
+			txtPrev = txtPrev[:maxPreviewString] + "…"
+		}
+		previewData = map[string]any{
+			"connectorId": sp.ConnectorID,
+			"platform":    sp.Platform,
+			"surface":     sp.Surface,
+			"replyToId":   sp.ReplyToID,
+			"textPreview": txtPrev,
+		}
+		digestPayload = map[string]any{
+			"connectorId": sp.ConnectorID,
+			"platform":    sp.Platform,
+			"surface":     sp.Surface,
+			"replyToId":   sp.ReplyToID,
+			"text":        sp.Text,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
 		if task.AgentID != "" && execCtx != nil {

@@ -43,6 +43,7 @@ func allowed(role, route string) bool {
 		"GET /api/v1/schedules", "GET /api/v1/schedules/{id}", "GET /api/v1/schedules/{id}/deliveries",
 		"GET /api/v1/triggers", "GET /api/v1/triggers/{id}", "GET /api/v1/triggers/{id}/deliveries",
 		"GET /api/v1/knowledge/documents", "GET /api/v1/knowledge/documents/{id}", "POST /api/v1/knowledge/search",
+		"GET /api/v1/social/capabilities",
 		"GET /api/v1/metrics/export", "GET /api/v1/alerts", "GET /api/v1/budget",
 		"GET /api/v1/catalog/skills", "GET /api/v1/catalog/skills/{id}/versions", "GET /api/v1/catalog/skills/{id}/versions/{version}",
 		"GET /api/v1/catalog/agents", "GET /api/v1/catalog/agents/{id}/versions", "GET /api/v1/catalog/agents/{id}/versions/{version}",

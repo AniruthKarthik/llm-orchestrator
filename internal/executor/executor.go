@@ -136,6 +136,12 @@ func NewExecutor(
 	registry.Register("knowledge.search", knowledgeWorker{executor: exec, operation: "knowledge.search"})
 	registry.Register("knowledge.status", knowledgeWorker{executor: exec, operation: "knowledge.status"})
 	registry.Register("research.collect", researchWorker{executor: exec})
+	registry.Register("crm.lookup", crmWorker{executor: exec, operation: "crm.lookup"})
+	registry.Register("crm.upsert", crmWorker{executor: exec, operation: "crm.upsert"})
+	registry.Register("report.combine", reportWorker{executor: exec})
+	registry.Register("social.capabilities", socialWorker{executor: exec, operation: "social.capabilities"})
+	registry.Register("social.read", socialWorker{executor: exec, operation: "social.read"})
+	registry.Register("social.publish", socialWorker{executor: exec, operation: "social.publish"})
 	return exec
 }
 
@@ -820,6 +826,18 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	}
 	if task.Name == "research.collect" {
 		w := researchWorker{executor: e}
+		return w.Execute, nil
+	}
+	if task.Name == "crm.lookup" || task.Name == "crm.upsert" {
+		w := crmWorker{executor: e, operation: task.Name}
+		return w.Execute, nil
+	}
+	if task.Name == "report.combine" {
+		w := reportWorker{executor: e}
+		return w.Execute, nil
+	}
+	if task.Name == "social.capabilities" || task.Name == "social.read" || task.Name == "social.publish" {
+		w := socialWorker{executor: e, operation: task.Name}
 		return w.Execute, nil
 	}
 	registry := e.agentRegistry
