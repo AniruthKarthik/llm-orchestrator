@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -435,7 +436,13 @@ func (e *Executor) executeRoutedAgent(
 	task *core.Task,
 	invoker governedToolInvoker,
 ) (map[string]any, error) {
-	decision, err := e.modelPool.Route(ctx, task.Options.ModelPolicy)
+	policy := task.Options.ModelPolicy
+	if len(task.Options.Images) > 0 && !slices.Contains(policy.RequiredCapabilities, "vision") {
+		copy := *policy
+		copy.RequiredCapabilities = append(slices.Clone(policy.RequiredCapabilities), "vision")
+		policy = &copy
+	}
+	decision, err := e.modelPool.Route(ctx, policy)
 	if err != nil {
 		return nil, err
 	}

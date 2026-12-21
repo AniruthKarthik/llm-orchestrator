@@ -10,6 +10,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -213,7 +214,17 @@ func (w imageGenerateWorker) Execute(ctx context.Context, execCtx *ExecutionCont
 		w.executor.mu.RLock()
 		resolver := w.executor.modelSecretResolver
 		w.executor.mu.RUnlock()
-		prov, err = w.executor.modelPool.ResolveProvider(ctx, conn, task.AgentID, resolver)
+		agentID := task.AgentID
+		if agentID == "" {
+			agentID = task.ID
+		}
+		if modelName != "" && len(conn.Models) > 0 && !slices.Contains(conn.Models, modelName) {
+			return nil, fmt.Errorf("%w: image model is outside the connection model list", ErrNotApplied)
+		}
+		if !w.executor.modelPool.Acquire(conn) {
+			return nil, fmt.Errorf("%w: image connection rate limit reached", ErrNotApplied)
+		}
+		prov, err = w.executor.modelPool.ResolveProvider(ctx, conn, agentID, resolver)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrNotApplied, err)
 		}
@@ -262,11 +273,11 @@ func (w imageGenerateWorker) Execute(ctx context.Context, execCtx *ExecutionCont
 		return nil, fmt.Errorf("image generation failed: %s", observer.RedactString(err.Error()))
 	}
 	if resp == nil || len(resp.Data) == 0 {
-		return nil, fmt.Errorf("%w: image generator returned empty output", ErrNotApplied)
+		return nil, fmt.Errorf("%w: image generator returned empty output", ErrOutcomeUncertain)
 	}
 	mimeType, width, height, err := validateRasterImageBytes(resp.Data, resp.MIMEType)
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid generated image: %v", ErrNotApplied, err)
+		return nil, fmt.Errorf("%w: invalid generated image: %v", ErrOutcomeUncertain, err)
 	}
 	actor := "system"
 	if execCtx != nil && execCtx.requestedBy != "" {
@@ -279,10 +290,12 @@ func (w imageGenerateWorker) Execute(ctx context.Context, execCtx *ExecutionCont
 		MediaType: mimeType,
 		Data:      resp.Data,
 		CreatedBy: actor,
+		RunID:     task.RunID,
+		TaskID:    task.ID,
 		ExpiresAt: time.Now().UTC().Add(30 * 24 * time.Hour),
 	}, 0)
 	if err != nil {
-		return nil, fmt.Errorf("%w: store generated image: %v", ErrNotApplied, err)
+		return nil, fmt.Errorf("%w: store generated image: %v", ErrOutcomeUncertain, err)
 	}
 	return map[string]any{
 		"file":      rec.Handle,

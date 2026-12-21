@@ -23,9 +23,10 @@ func NewOpenAIProvider(apiKey string) *OpenAIProvider {
 	return &OpenAIProvider{
 		name: "openai",
 		caps: providers.Capabilities{
-			SupportsTools:     true,
-			SupportsStreaming: false,
-			SupportsVision:    true,
+			SupportsTools:           true,
+			SupportsStreaming:       false,
+			SupportsVision:          true,
+			SupportsImageGeneration: true,
 		},
 		client: httpclient.NewClient(
 			apiKey,
@@ -111,4 +112,3 @@ func (p *OpenAIProvider) ListModels(ctx context.Context) ([]string, error) {
 	}
 	return models, nil
 }
-

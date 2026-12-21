@@ -1,6 +1,7 @@
 package secrets
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -162,7 +163,11 @@ func WrapRedacted(p providers.Provider, secret string) providers.Provider {
 	if secret == "" || p == nil {
 		return p
 	}
-	return &scopedProvider{Provider: p, secret: secret}
+	wrapped := &scopedProvider{Provider: p, secret: secret}
+	if generator, ok := p.(providers.ImageGenerator); ok && p.Capabilities().SupportsImageGeneration {
+		return &scopedImageProvider{scopedProvider: wrapped, generator: generator}
+	}
+	return wrapped
 }
 
 func (v *Vault) resolve(ctx context.Context, id string, scope Scope) (string, error) {
@@ -191,7 +196,7 @@ func (v *Vault) Provider(ctx context.Context, id, agentID, provider string) (pro
 	if err != nil {
 		return nil, err
 	}
-	return &scopedProvider{Provider: p, secret: secret}, nil
+	return WrapRedacted(p, secret), nil
 }
 
 func Adapter(provider, key string) (providers.Provider, error) {
@@ -254,6 +259,22 @@ func (p *scopedProvider) Generate(ctx context.Context, req providers.GenerateReq
 	data, err := json.Marshal(result)
 	if err != nil || strings.Contains(string(data), p.secret) {
 		return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("provider returned sensitive or invalid data")}
+	}
+	return result, nil
+}
+
+type scopedImageProvider struct {
+	*scopedProvider
+	generator providers.ImageGenerator
+}
+
+func (p *scopedImageProvider) GenerateImage(ctx context.Context, req providers.ImageGenerateRequest) (*providers.ImageGenerateResponse, error) {
+	result, err := p.generator.GenerateImage(ctx, req)
+	if err != nil {
+		return nil, &redactedError{err, p.secret}
+	}
+	if result != nil && (bytes.Contains(result.Data, []byte(p.secret)) || strings.Contains(result.Model, p.secret) || strings.Contains(result.MIMEType, p.secret)) {
+		return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("provider returned sensitive image data")}
 	}
 	return result, nil
 }
