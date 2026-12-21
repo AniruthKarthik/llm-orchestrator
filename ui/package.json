@@ -9,6 +9,7 @@
     "lint": "eslint .",
     "test:browser": "node smoke/workflow.mjs",
     "test:browser:u01": "node smoke/u01-operator.mjs",
+    "test:browser:u03": "node smoke/u03-app.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

@@ -25,6 +25,8 @@ type Store interface {
 	ScheduleStore
 	EventTriggerStore
 	KnowledgeStore
+	TemplateStore
+	AppStore
 	MemberStore
 	CredentialStore
 	ReadMetrics(context.Context) (Metrics, error)

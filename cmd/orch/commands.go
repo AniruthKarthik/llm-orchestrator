@@ -53,6 +53,8 @@ func runCommand(args []string, out, stderr io.Writer) (bool, error) {
 		return false, nil
 	}
 	switch args[0] {
+	case "template":
+		return true, runTemplateCommand(args[1:], out, stderr)
 	case "lint":
 		flags := flag.NewFlagSet("lint", flag.ContinueOnError)
 		flags.SetOutput(stderr)

@@ -50,6 +50,10 @@ func (s *Server) authMiddleware(routes *http.ServeMux, next http.Handler) http.H
 				return
 			}
 		case "/api/v1/health", "/api/v1/ready", "/api/v1/session":
+			if r.URL.Path == "/api/v1/session" && s.isAppCredential(r) {
+				writeError(w, http.StatusForbidden, "app credential cannot access operator session")
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -60,8 +64,16 @@ func (s *Server) authMiddleware(routes *http.ServeMux, next http.Handler) http.H
 				return
 			}
 		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/apps/") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if s.apiKey == "" || !strings.HasPrefix(r.URL.Path, "/api/") {
 			next.ServeHTTP(w, r)
+			return
+		}
+		if s.isAppCredential(r) {
+			writeError(w, http.StatusForbidden, "app credential cannot access operator APIs")
 			return
 		}
 		if scoped, ok := s.triggerRequest(r); ok {

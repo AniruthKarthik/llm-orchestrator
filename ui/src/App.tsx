@@ -8,6 +8,8 @@ import { Toaster } from '@/components/ui/Toaster';
 const DashboardPage = lazy(() => import('@/pages/DashboardPage'));
 const WorkflowsPage = lazy(() => import('@/pages/WorkflowsPage'));
 const WorkflowBuilderPage = lazy(() => import('@/pages/WorkflowBuilderPage'));
+const TemplatesPage = lazy(() => import('@/pages/TemplatesPage'));
+const PublishedAppPage = lazy(() => import('@/pages/PublishedAppPage'));
 const ExecutionsPage = lazy(() => import('@/pages/ExecutionsPage'));
 const ConfigPage = lazy(() => import('@/pages/ConfigPage'));
 const ProvidersPage = lazy(() => import('@/pages/ProvidersPage'));
@@ -19,28 +21,44 @@ function App() {
   return (
     <Router>
       <ErrorBoundary fallbackTitle="Application Error">
-        <SessionGate>
-          <DashboardLayout>
-            <ErrorBoundary fallbackTitle="Page Error">
-              <Suspense fallback={<p role="status" className="p-6 text-sm">Loading page…</p>}>
-                <Routes>
-                  <Route path="/" element={<DashboardPage />} />
-                  <Route path="/workflows" element={<WorkflowsPage />} />
-                  <Route path="/workflows/new" element={<WorkflowBuilderPage />} />
-                  <Route path="/workflows/:id" element={<WorkflowBuilderPage />} />
-                  <Route path="/executions" element={<ExecutionsPage />} />
-                  <Route path="/queues" element={<QueuesPage />} />
-                  <Route path="/agents" element={<AgentsPage />} />
-                  <Route path="/providers" element={<ProvidersPage />} />
-                  <Route path="/artifacts" element={<ArtifactsPage />} />
-                  <Route path="/config" element={<ConfigPage />} />
-                </Routes>
+        <Routes>
+          <Route
+            path="/apps/:slug"
+            element={
+              <Suspense fallback={<p role="status" className="p-6 text-sm">Loading app…</p>}>
+                <PublishedAppPage />
               </Suspense>
-            </ErrorBoundary>
-          </DashboardLayout>
-          {/* Global toast notification portal */}
-          <Toaster />
-        </SessionGate>
+            }
+          />
+          <Route
+            path="/*"
+            element={
+              <SessionGate>
+                <DashboardLayout>
+                  <ErrorBoundary fallbackTitle="Page Error">
+                    <Suspense fallback={<p role="status" className="p-6 text-sm">Loading page…</p>}>
+                      <Routes>
+                        <Route path="/" element={<DashboardPage />} />
+                        <Route path="/workflows" element={<WorkflowsPage />} />
+                        <Route path="/workflows/new" element={<WorkflowBuilderPage />} />
+                        <Route path="/workflows/:id" element={<WorkflowBuilderPage />} />
+                        <Route path="/templates" element={<TemplatesPage />} />
+                        <Route path="/executions" element={<ExecutionsPage />} />
+                        <Route path="/queues" element={<QueuesPage />} />
+                        <Route path="/agents" element={<AgentsPage />} />
+                        <Route path="/providers" element={<ProvidersPage />} />
+                        <Route path="/artifacts" element={<ArtifactsPage />} />
+                        <Route path="/config" element={<ConfigPage />} />
+                      </Routes>
+                    </Suspense>
+                  </ErrorBoundary>
+                </DashboardLayout>
+                {/* Global toast notification portal */}
+                <Toaster />
+              </SessionGate>
+            }
+          />
+        </Routes>
       </ErrorBoundary>
     </Router>
   );

@@ -35,6 +35,12 @@ type MemoryStore struct {
 	triggerDeliveries  map[string]TriggerDelivery
 	knowledgeDocs      map[string]KnowledgeDocument
 	knowledgeChunks    map[string][]KnowledgeChunk
+	templateVersions   map[string][]TemplateVersion
+	templateHeads      map[string]TemplateHead
+	templateInstances  map[string]TemplateInstance
+	publishedApps      map[string]PublishedApp
+	appReleases        map[string][]AppRelease
+	appRuns            map[string]AppRun
 	credentials        map[string][]byte
 	members       map[string]Member
 	workspace     string
@@ -82,6 +88,12 @@ func NewMemoryStore() *MemoryStore {
 		triggerDeliveries:  make(map[string]TriggerDelivery),
 		knowledgeDocs:      make(map[string]KnowledgeDocument),
 		knowledgeChunks:    make(map[string][]KnowledgeChunk),
+		templateVersions:   make(map[string][]TemplateVersion),
+		templateHeads:      make(map[string]TemplateHead),
+		templateInstances:  make(map[string]TemplateInstance),
+		publishedApps:      make(map[string]PublishedApp),
+		appReleases:        make(map[string][]AppRelease),
+		appRuns:            make(map[string]AppRun),
 		credentials:        make(map[string][]byte),
 		members:     make(map[string]Member),
 		workspace:   DefaultWorkspace,

@@ -3,6 +3,7 @@ import { Link, useLocation } from 'react-router-dom';
 import {
   LayoutDashboard,
   GitBranch,
+  Package,
   Settings,
   Activity,
   Terminal,
@@ -144,6 +145,7 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
   const primaryItems = [
     { icon: <LayoutDashboard size={16} />, label: 'Dashboard', to: '/' },
     { icon: <GitBranch size={16} />, label: 'Workflows', to: '/workflows' },
+    { icon: <Package size={16} />, label: 'Templates', to: '/templates' },
     { icon: <Activity size={16} />, label: 'Executions', to: '/executions' },
   ];
 

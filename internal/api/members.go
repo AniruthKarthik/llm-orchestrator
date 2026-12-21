@@ -47,14 +47,23 @@ func allowed(role, route string) bool {
 		"GET /api/v1/metrics/export", "GET /api/v1/alerts", "GET /api/v1/budget",
 		"GET /api/v1/catalog/skills", "GET /api/v1/catalog/skills/{id}/versions", "GET /api/v1/catalog/skills/{id}/versions/{version}",
 		"GET /api/v1/catalog/agents", "GET /api/v1/catalog/agents/{id}/versions", "GET /api/v1/catalog/agents/{id}/versions/{version}",
+		"GET /api/v1/templates", "GET /api/v1/templates/{id}/versions", "GET /api/v1/templates/{id}/versions/{version}",
+		"GET /api/v1/template-instances",
+		"GET /api/v1/published-apps", "GET /api/v1/published-apps/{slug}",
 		"GET /api/v1/tools", "GET /api/v1/tools/{name}",
 		mcpRoute, "GET /api/v1/a2a/agent", "GET /api/v1/a2a/tasks/{runID}", "GET /api/v1/goals/{runID}":
 		return validRole(role)
 	case "POST /api/v1/workflows/validate":
 		return role == "builder" || role == "operator"
+	case "GET /api/v1/templates/{id}/versions/{version}/export", "POST /api/v1/templates/{id}/instantiate",
+		"POST /api/v1/template-instances/{id}/upgrade", "POST /api/v1/template-instances/{id}/pin":
+		return role == "builder" || role == "operator"
 	case "POST /api/v1/files", "PUT /api/v1/files/{id}", "DELETE /api/v1/files/{id}", "POST /api/v1/workflows", "PUT /api/v1/workflows/{id}", "DELETE /api/v1/workflows/{id}",
 		"POST /api/v1/catalog/skills", "POST /api/v1/catalog/skills/{id}/versions/{version}/publish",
 		"POST /api/v1/catalog/agents", "POST /api/v1/catalog/agents/{id}/versions/{version}/publish",
+		"POST /api/v1/templates", "POST /api/v1/templates/package", "POST /api/v1/templates/import",
+		"POST /api/v1/templates/{id}/versions/{version}/publish", "POST /api/v1/templates/{id}/rollback",
+		"POST /api/v1/published-apps", "POST /api/v1/published-apps/{slug}/rollback",
 		"PUT /api/v1/tools/{name}", "DELETE /api/v1/tools/{name}",
 		"POST /api/v1/memories", "PUT /api/v1/memories/{id}", "DELETE /api/v1/memories/{id}",
 		"POST /api/v1/knowledge/documents", "DELETE /api/v1/knowledge/documents/{id}", "POST /api/v1/knowledge/documents/{id}/status":
@@ -68,7 +77,8 @@ func allowed(role, route string) bool {
 		"POST /api/v1/memories/prune",
 		"POST /api/v1/schedules", "PUT /api/v1/schedules/{id}", "DELETE /api/v1/schedules/{id}",
 		"POST /api/v1/schedules/{id}/pause", "POST /api/v1/schedules/{id}/resume", "POST /api/v1/schedules/{id}/trigger",
-		"POST /api/v1/triggers", "PUT /api/v1/triggers/{id}", "DELETE /api/v1/triggers/{id}", "POST /api/v1/triggers/{id}/renew", "POST /api/v1/triggers/{id}/test":
+		"POST /api/v1/triggers", "PUT /api/v1/triggers/{id}", "DELETE /api/v1/triggers/{id}", "POST /api/v1/triggers/{id}/renew", "POST /api/v1/triggers/{id}/test",
+		"POST /api/v1/published-apps/{slug}/revoke":
 		return role == "operator"
 	case "POST /api/v1/workflows/{id}/tasks/{taskID}/approve", "POST /api/v1/workflows/{id}/tasks/{taskID}/reject", "POST /api/v1/effects/{key}/resolve":
 		return role == "approver"

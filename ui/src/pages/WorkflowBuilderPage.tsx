@@ -20,7 +20,7 @@ import {
 import '@xyflow/react/dist/style.css';
 
 import TaskNode from '@/components/builder/TaskNode';
-import { Save, Play, Plus, ArrowLeft, Settings2, Loader2, AlertCircle, Terminal, GitBranch, CheckCircle2, ShieldCheck } from 'lucide-react';
+import { Save, Play, Plus, ArrowLeft, Settings2, Loader2, AlertCircle, Terminal, GitBranch, CheckCircle2, ShieldCheck, Package } from 'lucide-react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { toast } from '@/store/useToastStore';
 import api from '@/api/client';
@@ -150,6 +150,13 @@ function WorkflowBuilderPageInner() {
   const [isValidating, setIsValidating] = useState(false);
   const [validationBanner, setValidationBanner] = useState<{ ok: boolean; msg: string } | null>(null);
   const [lastRunId, setLastRunId] = useState<string | null>(null);
+  const [showPackageModal, setShowPackageModal] = useState(false);
+  const [pkgId, setPkgId] = useState('');
+  const [pkgName, setPkgName] = useState('');
+  const [pkgDesc, setPkgDesc] = useState('');
+  const [pkgPublish, setPkgPublish] = useState(true);
+  const [pkgBusy, setPkgBusy] = useState(false);
+  const [pkgError, setPkgError] = useState('');
   const [workflowName, setWorkflowName] = useState('Untitled Workflow');
   const [workflowDesc, setWorkflowDesc] = useState('');
   const [activeTab, setActiveTab] = useState<'config' | 'prompt' | 'result' | 'advanced'>('config');
@@ -689,6 +696,22 @@ function WorkflowBuilderPageInner() {
             {isValidating ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />}
             Validate
           </button>
+          {savedWorkflowId && id !== 'new' && (
+            <button
+              type="button"
+              onClick={() => {
+                setPkgId(`${savedWorkflowId}-tpl`);
+                setPkgName(workflowName);
+                setPkgDesc(workflowDesc);
+                setPkgError('');
+                setShowPackageModal(true);
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border text-xs font-medium hover:bg-secondary transition-colors"
+            >
+              <Package size={14} />
+              Package as Template
+            </button>
+          )}
           <button
             onClick={saveWorkflow}
             disabled={isSaving || isExecuting}
@@ -718,6 +741,65 @@ function WorkflowBuilderPageInner() {
           <button onClick={() => id && loadWorkflow(id)} className="ml-auto font-medium hover:underline">
             Retry
           </button>
+        </div>
+      )}
+
+      {showPackageModal && savedWorkflowId && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={() => setShowPackageModal(false)}>
+          <form
+            className="bg-card border border-border rounded-lg shadow-xl w-full max-w-md p-5 space-y-4 text-sm"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setPkgBusy(true);
+              setPkgError('');
+              try {
+                const { data } = await api.post<{ id: string; version: number }>('/templates/package', {
+                  id: pkgId.trim(),
+                  name: pkgName.trim(),
+                  description: pkgDesc.trim(),
+                  workflowId: savedWorkflowId,
+                  publish: pkgPublish,
+                });
+                toast.success(`Packaged template ${data.id} v${data.version}${pkgPublish ? ' (published)' : ''}.`);
+                setShowPackageModal(false);
+              } catch (err) {
+                setPkgError(err instanceof Error ? err.message : 'Packaging failed');
+              } finally {
+                setPkgBusy(false);
+              }
+            }}
+          >
+            <h3 className="font-semibold text-base flex items-center gap-2">
+              <Package size={16} className="text-primary" /> Package as Template
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              Creates a reusable, credential-free template version with this workflow and its referenced agents and skills.
+            </p>
+            {pkgError && <p role="alert" className="text-xs text-red-600">{pkgError}</p>}
+            <label className="block space-y-1 text-xs">
+              <span className="font-semibold">Template ID</span>
+              <input required value={pkgId} onChange={(e) => setPkgId(e.target.value)} className="w-full rounded border border-border bg-background px-2.5 py-1.5" />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="font-semibold">Name</span>
+              <input required value={pkgName} onChange={(e) => setPkgName(e.target.value)} className="w-full rounded border border-border bg-background px-2.5 py-1.5" />
+            </label>
+            <label className="block space-y-1 text-xs">
+              <span className="font-semibold">Description</span>
+              <textarea rows={2} value={pkgDesc} onChange={(e) => setPkgDesc(e.target.value)} className="w-full rounded border border-border bg-background px-2.5 py-1.5" />
+            </label>
+            <label className="inline-flex items-center gap-2 text-xs">
+              <input type="checkbox" checked={pkgPublish} onChange={(e) => setPkgPublish(e.target.checked)} className="accent-primary" />
+              Publish immediately
+            </label>
+            <div className="flex justify-end gap-2 pt-2 border-t border-border">
+              <button type="button" onClick={() => setShowPackageModal(false)} className="rounded border border-border px-3 py-1.5 text-xs">Cancel</button>
+              <button type="submit" disabled={pkgBusy} className="rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground">
+                {pkgBusy ? 'Packaging…' : 'Create template'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
