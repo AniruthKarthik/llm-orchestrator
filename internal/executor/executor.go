@@ -135,6 +135,7 @@ func NewExecutor(
 	registry.Register("knowledge.index", knowledgeWorker{executor: exec, operation: "knowledge.index"})
 	registry.Register("knowledge.search", knowledgeWorker{executor: exec, operation: "knowledge.search"})
 	registry.Register("knowledge.status", knowledgeWorker{executor: exec, operation: "knowledge.status"})
+	registry.Register("research.collect", researchWorker{executor: exec})
 	return exec
 }
 
@@ -815,6 +816,10 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	}
 	if task.Name == "knowledge.index" || task.Name == "knowledge.search" || task.Name == "knowledge.status" {
 		w := knowledgeWorker{executor: e, operation: task.Name}
+		return w.Execute, nil
+	}
+	if task.Name == "research.collect" {
+		w := researchWorker{executor: e}
 		return w.Execute, nil
 	}
 	registry := e.agentRegistry

@@ -657,6 +657,43 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.AgentID == "" && task.Provider == "" && task.Name == "research.collect" {
+		desc.Governed = true
+		rp, err := parseResearchParams(task.Input)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "record"
+			desc.Operation = "research.collect"
+			desc.Scope = "workspace:" + ws + ":research:collect"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			if len(rp.AllowedHosts) > 0 {
+				desc.Destination = "research:" + strings.Join(rp.AllowedHosts, ",")
+			} else {
+				desc.Destination = "research:inline"
+			}
+		}
+		previewData = map[string]any{
+			"allowedHosts":  rp.AllowedHosts,
+			"sourceCount":   len(rp.Sources),
+			"inlineCount":   len(rp.InlineRecords),
+			"dataUse":       rp.DataUse,
+			"storeInMemory": rp.StoreInMemory,
+			"exportFormat":  rp.ExportFormat,
+		}
+		digestPayload = map[string]any{
+			"allowedHosts":  rp.AllowedHosts,
+			"sources":       rp.Sources,
+			"dataUse":       rp.DataUse,
+			"storeInMemory": rp.StoreInMemory,
+			"exportFormat":  rp.ExportFormat,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
 		if task.AgentID != "" && execCtx != nil {
