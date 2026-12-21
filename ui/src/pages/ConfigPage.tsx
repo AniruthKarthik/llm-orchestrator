@@ -3,6 +3,7 @@ import { Save, AlertCircle, CheckCircle2, FileCode, Server, Key, Database } from
 import { WorkspaceMembers } from '@/components/WorkspaceMembers';
 import { ConnectorConnections } from '@/components/ConnectorConnections';
 import { SchedulesPanel } from '@/components/SchedulesPanel';
+import { TriggersPanel } from '@/components/TriggersPanel';
 import api from '@/api/client';
 import { cn } from '@/lib/utils';
 
@@ -30,6 +31,7 @@ export default function ConfigPage() {
       {!session.membersEnabled && <p>Set API_KEY on the server to manage workspace access.</p>}
       <ConnectorConnections canManage={session.role === 'owner' || session.role === 'operator'} />
       <SchedulesPanel canManage={session.role === 'owner' || session.role === 'operator'} />
+      <TriggersPanel canManage={session.role === 'owner' || session.role === 'operator'} />
       {session.composeEditing && <InfrastructureSettings />}
     </div>
   );

@@ -53,6 +53,13 @@ func (s *Server) authMiddleware(routes *http.ServeMux, next http.Handler) http.H
 			next.ServeHTTP(w, r)
 			return
 		}
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/triggers/") && strings.HasSuffix(r.URL.Path, "/events") {
+			parts := strings.Split(r.URL.Path, "/")
+			if len(parts) == 6 && parts[4] != "" {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
 		if s.apiKey == "" || !strings.HasPrefix(r.URL.Path, "/api/") {
 			next.ServeHTTP(w, r)
 			return

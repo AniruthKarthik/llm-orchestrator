@@ -31,6 +31,8 @@ type MemoryStore struct {
 	domainMemories     map[string]core.MemoryRecord
 	schedules          map[string]ScheduleRecord
 	scheduleDeliveries map[string]ScheduleDelivery
+	eventTriggers      map[string]EventTrigger
+	triggerDeliveries  map[string]TriggerDelivery
 	credentials        map[string][]byte
 	members       map[string]Member
 	workspace     string
@@ -74,6 +76,8 @@ func NewMemoryStore() *MemoryStore {
 		domainMemories:     make(map[string]core.MemoryRecord),
 		schedules:          make(map[string]ScheduleRecord),
 		scheduleDeliveries: make(map[string]ScheduleDelivery),
+		eventTriggers:      make(map[string]EventTrigger),
+		triggerDeliveries:  make(map[string]TriggerDelivery),
 		credentials:        make(map[string][]byte),
 		members:     make(map[string]Member),
 		workspace:   DefaultWorkspace,

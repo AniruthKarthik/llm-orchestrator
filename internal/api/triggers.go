@@ -1,0 +1,368 @@
+package api
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
+)
+
+func verifyGenericOrchSignature(secret, timestamp, sig string, body []byte, now time.Time, maxSkew time.Duration) bool {
+	if secret == "" || timestamp == "" || !strings.HasPrefix(sig, "sha256=") {
+		return false
+	}
+	ts, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil {
+		return false
+	}
+	diff := now.Sub(time.Unix(ts, 0))
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > maxSkew {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(timestamp + "."))
+	mac.Write(body)
+	want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	return subtle.ConstantTimeCompare([]byte(want), []byte(sig)) == 1
+}
+
+func verifyTriggerOrigin(trig store.EventTrigger, secret string, r *http.Request, body []byte, now time.Time) bool {
+	maxSkew := time.Duration(trig.MaxSkewSeconds) * time.Second
+	if maxSkew <= 0 {
+		maxSkew = 5 * time.Minute
+	}
+	switch trig.Source {
+	case "slack":
+		return verifySlackSignature(secret, r.Header.Get("X-Slack-Request-Timestamp"), r.Header.Get("X-Slack-Signature"), body, now)
+	case "discord":
+		return verifyDiscordSignature(secret, r.Header.Get("X-Signature-Timestamp"), r.Header.Get("X-Signature-Ed25519"), body, now)
+	case "whatsapp":
+		return verifyWhatsAppSignature(secret, r.Header.Get("X-Hub-Signature-256"), body)
+	case "drive", "calendar":
+		got := r.Header.Get("X-Goog-Channel-Token")
+		return secret != "" && got != "" && subtle.ConstantTimeCompare([]byte(secret), []byte(got)) == 1
+	default: // webhook, api, gmail, imap
+		return verifyGenericOrchSignature(secret, r.Header.Get("X-Orch-Timestamp"), r.Header.Get("X-Orch-Signature"), body, now, maxSkew)
+	}
+}
+
+func (s *Server) handleEventTriggers(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ctx := r.Context()
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		list, err := s.store.ListEventTriggers(ctx, r.URL.Query().Get("source"))
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	case http.MethodPost:
+		var trig store.EventTrigger
+		if !decodeRequest(w, r, &trig) {
+			return
+		}
+		if _, err := s.store.GetWorkflow(ctx, trig.WorkflowID); err != nil {
+			writeError(w, http.StatusBadRequest, "workflowId does not exist")
+			return
+		}
+		trig.CreatedBy = executor.ActorFrom(ctx)
+		saved, err := s.store.PutEventTrigger(ctx, trig)
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, saved)
+	}
+}
+
+func (s *Server) handleEventTriggerByID(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ctx := r.Context()
+	id := r.PathValue("id")
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		t, err := s.store.GetEventTrigger(ctx, id)
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, t)
+	case http.MethodPut:
+		var trig store.EventTrigger
+		if !decodeRequest(w, r, &trig) {
+			return
+		}
+		trig.ID = id
+		if _, err := s.store.GetWorkflow(ctx, trig.WorkflowID); err != nil {
+			writeError(w, http.StatusBadRequest, "workflowId does not exist")
+			return
+		}
+		saved, err := s.store.PutEventTrigger(ctx, trig)
+		if err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, saved)
+	case http.MethodDelete:
+		if err := s.store.DeleteEventTrigger(ctx, id); err != nil {
+			s.writeStoreError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (s *Server) handleEventTriggerRenew(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	id := r.PathValue("id")
+	var body struct {
+		Cursor                string     `json:"cursor"`
+		SubscriptionID        string     `json:"subscriptionId"`
+		SubscriptionExpiresAt *time.Time `json:"subscriptionExpiresAt"`
+	}
+	if !decodeRequest(w, r, &body) {
+		return
+	}
+	if err := s.store.UpdateTriggerCursorAndSubscription(r.Context(), id, strings.TrimSpace(body.Cursor), strings.TrimSpace(body.SubscriptionID), body.SubscriptionExpiresAt); err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	updated, err := s.store.GetEventTrigger(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	expiringSoon := updated.SubscriptionExpiresAt != nil && time.Until(*updated.SubscriptionExpiresAt) < 24*time.Hour
+	writeJSON(w, http.StatusOK, map[string]any{"trigger": updated, "expiringSoon": expiringSoon})
+}
+
+func (s *Server) handleEventTriggerDeliveries(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	list, err := s.store.ListTriggerDeliveries(r.Context(), r.PathValue("id"), r.URL.Query().Get("status"), limit)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) recordRejectedTriggerDelivery(r *http.Request, trig store.EventTrigger, deliveryID, eventType, reason string) {
+	if deliveryID == "" {
+		deliveryID = "rej-" + core.NewID()
+	}
+	_, _ = s.store.RecordTriggerDelivery(r.Context(), store.TriggerDelivery{
+		ID:         "td-" + core.NewID(),
+		TriggerID:  trig.ID,
+		Source:     trig.Source,
+		DeliveryID: deliveryID,
+		EventType:  eventType,
+		Status:     store.TriggerStatusRejected,
+		Error:      observer.RedactString(reason),
+	})
+}
+
+func (s *Server) handleEventTriggerIngress(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ctx := r.Context()
+	id := r.PathValue("id")
+	trig, err := s.store.GetEventTrigger(ctx, id)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if !trig.Enabled {
+		writeError(w, http.StatusForbidden, "event trigger is paused")
+		return
+	}
+	if s.vault == nil {
+		writeError(w, http.StatusServiceUnavailable, "vault must be enabled for signed event triggers")
+		return
+	}
+	secret, err := s.vault.ResolveConnectorClientSecret(ctx, trig.SecretRef, "trigger:"+trig.ID, trig.Source)
+	if err != nil {
+		s.recordRejectedTriggerDelivery(r, trig, "", "", "trigger signing secret not configured")
+		writeError(w, http.StatusServiceUnavailable, "trigger signing secret not configured")
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+	if err != nil {
+		s.recordRejectedTriggerDelivery(r, trig, "", "", "unable to read event body")
+		writeError(w, http.StatusBadRequest, "unable to read event payload")
+		return
+	}
+	now := time.Now().UTC()
+	if !verifyTriggerOrigin(trig, secret, r, raw, now) {
+		s.recordRejectedTriggerDelivery(r, trig, "", "", "invalid origin signature or expired timestamp")
+		writeError(w, http.StatusUnauthorized, "invalid origin signature or expired timestamp")
+		return
+	}
+
+	var env map[string]any
+	if err := json.Unmarshal(raw, &env); err != nil {
+		if len(strings.TrimSpace(string(raw))) == 0 && (trig.Source == "drive" || trig.Source == "calendar") {
+			env = map[string]any{}
+		} else {
+			s.recordRejectedTriggerDelivery(r, trig, "", "", "invalid JSON payload")
+			writeError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+	}
+
+	deliveryID := strings.TrimSpace(r.Header.Get("X-Orch-Delivery-ID"))
+	if deliveryID == "" {
+		deliveryID = strings.TrimSpace(r.Header.Get("X-Goog-Message-Number"))
+	}
+	if deliveryID == "" {
+		for _, k := range []string{"deliveryId", "event_id", "id"} {
+			if v, ok := env[k].(string); ok && strings.TrimSpace(v) != "" {
+				deliveryID = strings.TrimSpace(v)
+				break
+			}
+		}
+	}
+	if deliveryID == "" {
+		s.recordRejectedTriggerDelivery(r, trig, "", "", "missing stable deliveryId")
+		writeError(w, http.StatusBadRequest, "stable deliveryId is required")
+		return
+	}
+
+	eventType := strings.TrimSpace(r.Header.Get("X-Goog-Resource-State"))
+	if eventType == "" {
+		if v, ok := env["eventType"].(string); ok {
+			eventType = strings.TrimSpace(v)
+		} else if v, ok := env["type"].(string); ok {
+			eventType = strings.TrimSpace(v)
+		}
+	}
+	if trig.EventType != "" && trig.EventType != "*" && eventType != trig.EventType {
+		writeJSON(w, http.StatusAccepted, map[string]any{"status": "ignored", "reason": "eventType filtered", "eventType": eventType})
+		return
+	}
+
+	delRec := store.TriggerDelivery{
+		ID:         "td-" + core.NewID(),
+		TriggerID:  trig.ID,
+		Source:     trig.Source,
+		DeliveryID: deliveryID,
+		EventType:  eventType,
+		Status:     store.TriggerStatusDispatched,
+	}
+	fresh, err := s.store.RecordTriggerDelivery(ctx, delRec)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
+	if !fresh {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "duplicate", "deliveryId": deliveryID})
+		return
+	}
+
+	// Update cursor or subscription expiration if carried by the verified event.
+	nextCursor, _ := env["cursor"].(string)
+	subID, _ := env["subscriptionId"].(string)
+	var subExp *time.Time
+	if hdrExp := strings.TrimSpace(r.Header.Get("X-Goog-Channel-Expiration")); hdrExp != "" {
+		if parsed, pErr := time.Parse(time.RFC1123, hdrExp); pErr == nil {
+			u := parsed.UTC()
+			subExp = &u
+		}
+	}
+	if rawExp, ok := env["subscriptionExpiresAt"].(string); ok && strings.TrimSpace(rawExp) != "" {
+		if parsed, pErr := time.Parse(time.RFC3339, strings.TrimSpace(rawExp)); pErr == nil {
+			u := parsed.UTC()
+			subExp = &u
+		}
+	}
+	if nextCursor != "" || subID != "" || subExp != nil {
+		_ = s.store.UpdateTriggerCursorAndSubscription(ctx, trig.ID, strings.TrimSpace(nextCursor), strings.TrimSpace(subID), subExp)
+	}
+
+	wfRec, err := s.store.GetWorkflow(ctx, trig.WorkflowID)
+	if err != nil {
+		_ = s.store.UpdateTriggerDelivery(ctx, delRec.ID, "", store.TriggerStatusFailed, "workflow not found")
+		s.writeStoreError(w, err)
+		return
+	}
+	tasks, err := s.store.GetWorkflowTasks(ctx, trig.WorkflowID)
+	if err != nil {
+		_ = s.store.UpdateTriggerDelivery(ctx, delRec.ID, "", store.TriggerStatusFailed, err.Error())
+		s.writeStoreError(w, err)
+		return
+	}
+	runID := "trg-" + core.NewID()
+	wf := store.RecordToWorkflow(wfRec, tasks)
+	wf.RunID = runID
+	wf.Status = core.WorkflowPending
+	wf.StartedAt = nil
+	wf.FinishedAt = nil
+
+	normalized := map[string]any{
+		"source":     trig.Source,
+		"triggerId":  trig.ID,
+		"deliveryId": deliveryID,
+		"eventType":  eventType,
+		"cursor":     strings.TrimSpace(nextCursor),
+		"receivedAt": now.Format(time.RFC3339),
+		"payload":    redactMemoryMap(env),
+	}
+	for _, t := range wf.Tasks {
+		t.RunID = runID
+		t.Status = core.TaskPending
+		t.Attempt = 0
+		t.Error = ""
+		t.SkipReason = ""
+		t.Output = nil
+		t.StartedAt = nil
+		t.FinishedAt = nil
+		if t.Input == nil {
+			t.Input = map[string]any{}
+		}
+		if len(t.Dependencies) == 0 {
+			t.Input["event"] = normalized
+		}
+	}
+
+	res, err := s.executor.Reserve(ctx, wf.ID)
+	if err != nil {
+		_ = s.store.UpdateTriggerDelivery(ctx, delRec.ID, "", store.TriggerStatusFailed, observer.RedactString(err.Error()))
+		s.writeStoreError(w, err)
+		return
+	}
+	if _, err := res.PrepareRun(ctx, runID, wf); err != nil {
+		res.Release()
+		_ = s.store.UpdateTriggerDelivery(ctx, delRec.ID, "", store.TriggerStatusFailed, observer.RedactString(err.Error()))
+		s.writeStoreError(w, err)
+		return
+	}
+	_ = s.store.UpdateTriggerDelivery(ctx, delRec.ID, runID, store.TriggerStatusDispatched, "")
+	go func() {
+		defer res.Release()
+		if execErr := res.Execute(wf); execErr != nil {
+			_ = s.store.UpdateTriggerDelivery(s.Context(), delRec.ID, runID, store.TriggerStatusFailed, observer.RedactString(execErr.Error()))
+		}
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":     "dispatched",
+		"triggerId":  trig.ID,
+		"deliveryId": deliveryID,
+		"runId":      runID,
+		"workflowId": wf.ID,
+	})
+}
+
