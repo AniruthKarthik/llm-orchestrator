@@ -17,6 +17,7 @@ const (
 	ToolFailed             EventType = "TOOL_FAILED"
 	HandoffRecorded        EventType = "HANDOFF_RECORDED"
 	DecisionRecorded       EventType = "DECISION_RECORDED"
+	VoiceSessionUpdated    EventType = "VOICE_SESSION_UPDATED"
 	TaskSkipped            EventType = "TASK_SKIPPED"
 	TaskCanceled           EventType = "TASK_CANCELED"
 	TaskRetried            EventType = "TASK_RETRIED"

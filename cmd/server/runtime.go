@@ -101,6 +101,10 @@ func openRuntime(cfg *config.Config, spec config.Workspace, shared bool) (_ *wor
 		stopReconciliation()
 		return nil, err
 	}
+	if _, err := s.PruneVoiceSessions(reconcileCtx, time.Now()); err != nil {
+		stopReconciliation()
+		return nil, err
+	}
 	interrupted, err := s.InterruptRuns(reconcileCtx)
 	stopReconciliation()
 	if err != nil {
@@ -147,6 +151,7 @@ func openRuntime(cfg *config.Config, spec config.Workspace, shared bool) (_ *wor
 		events.ToolFailed,
 		events.HandoffRecorded,
 		events.DecisionRecorded,
+		events.VoiceSessionUpdated,
 		events.TaskRetried,
 		events.TaskCompleted,
 		events.TaskFailed,

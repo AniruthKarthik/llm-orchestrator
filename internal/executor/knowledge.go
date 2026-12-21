@@ -19,6 +19,32 @@ func buildKnowledgeChunks(input map[string]any, ws string, readFile func(core.Fi
 	if locPrefix == "" {
 		locPrefix = "section"
 	}
+	if rawChunks, ok := input["chunks"].([]any); ok && len(rawChunks) > 0 {
+		var chunks []store.KnowledgeChunk
+		for _, item := range rawChunks {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			txt, _ := m["text"].(string)
+			txt = observer.RedactString(strings.TrimSpace(txt))
+			if txt == "" {
+				continue
+			}
+			loc, _ := m["location"].(string)
+			if strings.TrimSpace(loc) == "" {
+				loc = fmt.Sprintf("%s:%d", locPrefix, len(chunks)+1)
+			}
+			chunks = append(chunks, store.KnowledgeChunk{
+				ChunkIndex: len(chunks),
+				Location:   strings.TrimSpace(loc),
+				Text:       txt,
+			})
+		}
+		if len(chunks) > 0 {
+			return chunks, nil
+		}
+	}
 	if rawText, ok := input["text"].(string); ok && strings.TrimSpace(rawText) != "" {
 		return store.ChunkKnowledgeText(observer.RedactString(rawText), locPrefix, 900), nil
 	}
@@ -102,6 +128,17 @@ func (w knowledgeWorker) Execute(ctx context.Context, execCtx *ExecutionContext,
 		if len(chunks) == 0 {
 			return nil, fmt.Errorf("%w: no indexable content extracted", ErrNotApplied)
 		}
+		parentDocID, _ := task.Input["parentDocumentId"].(string)
+		allowedMembers, allowedRoles, connectorID, pErr := narrowKnowledgePolicy(
+			ctx, w.executor.store, parentDocID,
+			parseStringSliceInput(task.Input["allowedMembers"]),
+			parseStringSliceInput(task.Input["allowedRoles"]),
+			connectorID,
+		)
+		if pErr != nil {
+			w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "knowledge", w.operation, "", observer.RedactString(pErr.Error()))
+			return nil, pErr
+		}
 		doc, err := w.executor.store.PutKnowledgeDocument(ctx, store.KnowledgeDocument{
 			SourceType:     sourceType,
 			SourceID:       sourceID,
@@ -109,8 +146,8 @@ func (w knowledgeWorker) Execute(ctx context.Context, execCtx *ExecutionContext,
 			Revision:       revision,
 			SourceURL:      sourceURL,
 			ConnectorID:    connectorID,
-			AllowedMembers: parseStringSliceInput(task.Input["allowedMembers"]),
-			AllowedRoles:   parseStringSliceInput(task.Input["allowedRoles"]),
+			AllowedMembers: allowedMembers,
+			AllowedRoles:   allowedRoles,
 			Status:         store.KnowledgeStatusActive,
 		}, chunks)
 		if err != nil {

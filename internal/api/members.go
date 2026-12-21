@@ -44,6 +44,7 @@ func allowed(role, route string) bool {
 		"GET /api/v1/triggers", "GET /api/v1/triggers/{id}", "GET /api/v1/triggers/{id}/deliveries",
 		"GET /api/v1/knowledge/documents", "GET /api/v1/knowledge/documents/{id}", "POST /api/v1/knowledge/search",
 		"GET /api/v1/social/capabilities",
+		"GET /api/v1/voice/sessions", "GET /api/v1/voice/sessions/{callID}",
 		"GET /api/v1/metrics/export", "GET /api/v1/alerts", "GET /api/v1/budget",
 		"GET /api/v1/catalog/skills", "GET /api/v1/catalog/skills/{id}/versions", "GET /api/v1/catalog/skills/{id}/versions/{version}",
 		"GET /api/v1/catalog/agents", "GET /api/v1/catalog/agents/{id}/versions", "GET /api/v1/catalog/agents/{id}/versions/{version}",
@@ -78,7 +79,8 @@ func allowed(role, route string) bool {
 		"POST /api/v1/schedules", "PUT /api/v1/schedules/{id}", "DELETE /api/v1/schedules/{id}",
 		"POST /api/v1/schedules/{id}/pause", "POST /api/v1/schedules/{id}/resume", "POST /api/v1/schedules/{id}/trigger",
 		"POST /api/v1/triggers", "PUT /api/v1/triggers/{id}", "DELETE /api/v1/triggers/{id}", "POST /api/v1/triggers/{id}/renew", "POST /api/v1/triggers/{id}/test",
-		"POST /api/v1/published-apps/{slug}/revoke":
+		"POST /api/v1/published-apps/{slug}/revoke",
+		"POST /api/v1/voice/sessions/{callID}/cancel", "POST /api/v1/voice/sessions/{callID}/handoff", "POST /api/v1/voice/sessions/prune":
 		return role == "operator"
 	case "POST /api/v1/workflows/{id}/tasks/{taskID}/approve", "POST /api/v1/workflows/{id}/tasks/{taskID}/reject", "POST /api/v1/effects/{key}/resolve":
 		return role == "approver"

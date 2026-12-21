@@ -5,6 +5,7 @@ import { ConnectorConnections } from '@/components/ConnectorConnections';
 import { SchedulesPanel } from '@/components/SchedulesPanel';
 import { TriggersPanel } from '@/components/TriggersPanel';
 import { KnowledgePanel } from '@/components/KnowledgePanel';
+import { VoiceSessionsPanel } from '@/components/VoiceSessionsPanel';
 import api from '@/api/client';
 import { cn } from '@/lib/utils';
 
@@ -34,6 +35,7 @@ export default function ConfigPage() {
       <SchedulesPanel canManage={session.role === 'owner' || session.role === 'operator'} />
       <TriggersPanel canManage={session.role === 'owner' || session.role === 'operator'} />
       <KnowledgePanel canManage={session.role === 'owner' || session.role === 'builder'} />
+      <VoiceSessionsPanel canManage={session.role === 'owner' || session.role === 'operator'} />
       {session.composeEditing && <InfrastructureSettings />}
     </div>
   );

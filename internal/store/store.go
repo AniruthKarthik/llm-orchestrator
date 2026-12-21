@@ -21,6 +21,7 @@ type Store interface {
 	ModelConnectionStore
 	ConnectorStore
 	ChannelStore
+	VoiceStore
 	DomainMemoryStore
 	ScheduleStore
 	EventTriggerStore

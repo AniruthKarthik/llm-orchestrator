@@ -18,6 +18,7 @@ func TestAudioFilePreviewDispositionAndHeaders(t *testing.T) {
 
 	mp3 := []byte("ID3\x03\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x64\x00\x00\x00\x00")
 	wav := []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data\x00\x00\x00\x00")
+	mp4 := []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom")
 	html := []byte("<html><body>nope</body></html>")
 
 	mp3Rec, err := srv.store.PutFile(ctx, store.FileRecord{
@@ -30,6 +31,13 @@ func TestAudioFilePreviewDispositionAndHeaders(t *testing.T) {
 	wavRec, err := srv.store.PutFile(ctx, store.FileRecord{
 		Handle: core.FileHandle{ID: "aud-wav", WorkspaceID: srv.store.WorkspaceID()},
 		Name:   "reply.wav", MediaType: "audio/wav", Data: wav, CreatedBy: "owner", ExpiresAt: time.Now().Add(time.Hour),
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mp4Rec, err := srv.store.PutFile(ctx, store.FileRecord{
+		Handle: core.FileHandle{ID: "vid-mp4", WorkspaceID: srv.store.WorkspaceID()},
+		Name:   "clip.mp4", MediaType: "video/mp4", Data: mp4, CreatedBy: "owner", ExpiresAt: time.Now().Add(time.Hour),
 	}, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +57,7 @@ func TestAudioFilePreviewDispositionAndHeaders(t *testing.T) {
 	}{
 		{"/api/v1/files/" + mp3Rec.Handle.ID + "/versions/1?preview=1", "inline", "audio/mpeg"},
 		{"/api/v1/files/" + wavRec.Handle.ID + "/versions/1?preview=1", "inline", "audio/wav"},
+		{"/api/v1/files/" + mp4Rec.Handle.ID + "/versions/1?preview=1", "inline", "video/mp4"},
 		{"/api/v1/files/" + mp3Rec.Handle.ID + "/versions/1", "attachment", "audio/mpeg"},
 		{"/api/v1/files/" + htmlRec.Handle.ID + "/versions/1?preview=1", "attachment", "text/html"},
 	} {

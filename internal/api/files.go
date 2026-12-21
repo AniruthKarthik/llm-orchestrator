@@ -95,7 +95,8 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("preview") == "1" {
 			switch f.MediaType {
 			case "image/png", "image/jpeg", "image/webp",
-				"audio/mpeg", "audio/wav", "audio/ogg", "audio/flac", "audio/mp4", "audio/webm":
+				"audio/mpeg", "audio/wav", "audio/ogg", "audio/flac", "audio/mp4", "audio/webm",
+				"video/mp4", "video/webm":
 				disposition = "inline"
 			}
 		}

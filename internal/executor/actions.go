@@ -854,6 +854,33 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.Name == "document.extract" || task.Name == "document.convert" || task.Name == "document.ocr" || task.Name == "video.process" {
+		desc.Governed = true
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "file"
+			desc.Operation = task.Name
+			desc.Scope = "workspace:" + ws + ":media:process"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			desc.Destination = "workspace:" + ws + "/files/" + task.Name
+		}
+		previewData = sanitizeMap(task.Input, 0)
+		digestPayload = map[string]any{
+			"operation":        task.Name,
+			"file":             task.Input["file"],
+			"fileFromTask":     task.Input["fileFromTask"],
+			"targetFormat":     task.Input["targetFormat"],
+			"ocrFallback":      task.Input["ocrFallback"],
+			"language":         task.Input["language"],
+			"maxFrames":        task.Input["maxFrames"],
+			"transcribe":       task.Input["transcribe"],
+			"indexToKnowledge": task.Input["indexToKnowledge"],
+			"parentDocumentId": task.Input["parentDocumentId"],
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Name == "audio.transcribe" {
 		desc.Governed = true
 		ap, err := parseAudioTranscribeParams(task.Input, task.Options)

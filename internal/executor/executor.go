@@ -147,6 +147,10 @@ func NewExecutor(
 	registry.Register("image.generate", imageGenerateWorker{executor: exec})
 	registry.Register("audio.transcribe", audioTranscribeWorker{executor: exec})
 	registry.Register("audio.synthesize", audioSynthesizeWorker{executor: exec})
+	registry.Register("document.extract", documentExtractWorker{executor: exec})
+	registry.Register("document.convert", documentConvertWorker{executor: exec})
+	registry.Register("document.ocr", documentOCRWorker{executor: exec})
+	registry.Register("video.process", videoProcessWorker{executor: exec})
 	return exec
 }
 

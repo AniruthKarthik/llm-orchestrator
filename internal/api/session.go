@@ -49,6 +49,11 @@ func (s *Server) authMiddleware(routes *http.ServeMux, next http.Handler) http.H
 				next.ServeHTTP(w, r)
 				return
 			}
+		case "/api/v1/channels/voice/webhook":
+			if r.Method == http.MethodPost {
+				next.ServeHTTP(w, r)
+				return
+			}
 		case "/api/v1/health", "/api/v1/ready", "/api/v1/session":
 			if r.URL.Path == "/api/v1/session" && s.isAppCredential(r) {
 				writeError(w, http.StatusForbidden, "app credential cannot access operator session")

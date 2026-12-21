@@ -81,6 +81,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		events.ToolFailed,
 		events.HandoffRecorded,
 		events.DecisionRecorded,
+		events.VoiceSessionUpdated,
 		events.TaskRetried,
 		events.TaskCompleted,
 		events.TaskFailed,

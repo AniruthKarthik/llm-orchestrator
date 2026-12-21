@@ -34,7 +34,7 @@ type ChannelStore interface {
 func validateChannelIdentity(ci *ChannelIdentity) error {
 	ci.Channel = strings.ToLower(strings.TrimSpace(ci.Channel))
 	switch ci.Channel {
-	case "slack", "discord", "whatsapp":
+	case "slack", "discord", "whatsapp", "voice":
 	default:
 		return fmt.Errorf("%w: unsupported channel %q", ErrInvalid, ci.Channel)
 	}

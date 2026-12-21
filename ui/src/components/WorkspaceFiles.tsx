@@ -56,6 +56,7 @@ export function WorkspaceFiles() {
       const mt = (file.mediaType || '').toLowerCase();
       const isImage = ['image/png', 'image/jpeg', 'image/webp'].includes(mt);
       const isAudio = ['audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/flac', 'audio/mp4', 'audio/webm'].includes(mt);
+      const isVideo = ['video/mp4', 'video/webm'].includes(mt);
       const baseHref = `/api/v1/files/${encodeURIComponent(file.handle.id)}/versions/${file.handle.version}`;
       return (
         <div key={file.handle.id} className="border-t border-border pt-2 flex flex-wrap items-center gap-3 text-sm">
@@ -68,6 +69,9 @@ export function WorkspaceFiles() {
           )}
           {isAudio && (
             <audio controls preload="none" src={`${baseHref}?preview=1`} className="h-8 max-w-xs" aria-label={`Play ${file.name}`} />
+          )}
+          {isVideo && (
+            <video controls preload="none" src={`${baseHref}?preview=1`} className="max-h-24 rounded border border-border bg-black" aria-label={`Play ${file.name}`} />
           )}
           <a className="underline break-all" href={baseHref}>{file.name}</a>
           <span className="text-muted-foreground">{file.size.toLocaleString()} bytes · revision {file.handle.version} · {file.createdBy}</span>

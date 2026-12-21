@@ -71,6 +71,9 @@ func (s *Supervisor) loop(ctx context.Context) {
 			if err := s.store.PruneFiles(ctx, time.Now()); err != nil {
 				slog.Error("file retention failed")
 			}
+			if _, err := s.store.PruneVoiceSessions(ctx, time.Now()); err != nil {
+				slog.Error("voice session retention failed")
+			}
 			if err := s.checkStuckTasks(ctx); err != nil {
 				log.Printf("Supervisor error checking stuck tasks: %v", err)
 			}
