@@ -20,6 +20,7 @@ type Store interface {
 	HandoffStore
 	ModelConnectionStore
 	ConnectorStore
+	ChannelStore
 	MemberStore
 	CredentialStore
 	ReadMetrics(context.Context) (Metrics, error)

@@ -385,6 +385,42 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "slack.post" || task.Name == "slack.notify_approval") {
+		desc.Governed = true
+		sp, err := parseSlackParams(task.Input, task.Name)
+		if err != nil {
+			return ActionDescriptor{}, err
+		}
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "message"
+			desc.Operation = task.Name
+			desc.Scope = "workspace:" + ws + ":slack:write"
+		}
+		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+			desc.Destination = "slack:" + sp.Channel
+		}
+		textPreview := observer.RedactString(sp.Text)
+		if len(textPreview) > maxPreviewString {
+			textPreview = textPreview[:maxPreviewString] + "…"
+		}
+		previewData = map[string]any{
+			"connectorId": sp.ConnectorID,
+			"channel":     sp.Channel,
+			"threadTs":    sp.ThreadTS,
+			"approvalId":  sp.ApprovalID,
+			"textPreview": textPreview,
+		}
+		digestPayload = map[string]any{
+			"connectorId": sp.ConnectorID,
+			"channel":     sp.Channel,
+			"threadTs":    sp.ThreadTS,
+			"text":        sp.Text,
+			"approvalId":  sp.ApprovalID,
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
 	} else if task.Provider != "" || task.AgentID != "" {
 		provider, model := task.Provider, task.Model
 		if task.AgentID != "" && execCtx != nil {
