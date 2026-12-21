@@ -176,6 +176,10 @@ func (p *ModelPool) checkEligibility(c store.ModelConnection, policy *core.Model
 
 // Route evaluates workspace model connections against policy and returns the ordered fallback chain.
 func (p *ModelPool) Route(ctx context.Context, policy *core.ModelRoutingPolicy) (RouteDecision, error) {
+	return p.routeForModel(ctx, policy, "")
+}
+
+func (p *ModelPool) routeForModel(ctx context.Context, policy *core.ModelRoutingPolicy, model string) (RouteDecision, error) {
 	if err := policy.Validate(); err != nil {
 		return RouteDecision{}, fmt.Errorf("%w: %v", store.ErrInvalid, err)
 	}
@@ -205,6 +209,12 @@ func (p *ModelPool) Route(ctx context.Context, policy *core.ModelRoutingPolicy) 
 	var decision RouteDecision
 	var eligible []store.ModelConnection
 	var sawPrivacyBlock, sawCapMiss, sawOutage bool
+	checkEligibility := func(conn store.ModelConnection, privacy int) string {
+		if model != "" && len(conn.Models) > 0 && !slices.Contains(conn.Models, model) {
+			return fmt.Sprintf("missing model %q", model)
+		}
+		return p.checkEligibility(conn, policy, privacy)
+	}
 
 	hasAllCaps := func(c store.ModelConnection) bool {
 		if policy == nil {
@@ -223,7 +233,7 @@ func (p *ModelPool) Route(ctx context.Context, policy *core.ModelRoutingPolicy) 
 		if !ok {
 			return RouteDecision{}, fmt.Errorf("%w: model connection %q", store.ErrNotFound, policy.ConnectionID)
 		}
-		if reason := p.checkEligibility(c, policy, requiredPrivacy); reason != "" {
+		if reason := checkEligibility(c, requiredPrivacy); reason != "" {
 			decision.Rejected = append(decision.Rejected, RouteRejection{ConnectionID: c.ID, Reason: reason})
 			switch {
 			case reason == "connection in outage cooldown":
@@ -240,7 +250,7 @@ func (p *ModelPool) Route(ctx context.Context, policy *core.ModelRoutingPolicy) 
 					if !exists {
 						continue
 					}
-					if fbReason := p.checkEligibility(fb, policy, requiredPrivacy); fbReason != "" {
+					if fbReason := checkEligibility(fb, requiredPrivacy); fbReason != "" {
 						decision.Rejected = append(decision.Rejected, RouteRejection{ConnectionID: fb.ID, Reason: fbReason})
 						continue
 					}
@@ -252,7 +262,7 @@ func (p *ModelPool) Route(ctx context.Context, policy *core.ModelRoutingPolicy) 
 		}
 	} else {
 		for _, c := range conns {
-			if reason := p.checkEligibility(c, policy, requiredPrivacy); reason != "" {
+			if reason := checkEligibility(c, requiredPrivacy); reason != "" {
 				decision.Rejected = append(decision.Rejected, RouteRejection{ConnectionID: c.ID, Reason: reason})
 				switch {
 				case reason == "connection in outage cooldown":
@@ -330,7 +340,7 @@ func (p *ModelPool) Route(ctx context.Context, policy *core.ModelRoutingPolicy) 
 				decision.Rejected = append(decision.Rejected, RouteRejection{ConnectionID: fbID, Reason: "fallback connection not found"})
 				continue
 			}
-			if reason := p.checkEligibility(fb, policy, chainCeiling); reason != "" {
+			if reason := checkEligibility(fb, chainCeiling); reason != "" {
 				if store.PrivacyRank(fb.Privacy) < chainCeiling {
 					reason = "privacy downgrade blocked"
 				}
@@ -437,12 +447,16 @@ func (e *Executor) executeRoutedAgent(
 	invoker governedToolInvoker,
 ) (map[string]any, error) {
 	policy := task.Options.ModelPolicy
-	if len(task.Options.Images) > 0 && !slices.Contains(policy.RequiredCapabilities, "vision") {
-		copy := *policy
-		copy.RequiredCapabilities = append(slices.Clone(policy.RequiredCapabilities), "vision")
-		policy = &copy
+	var model string
+	if len(task.Options.Images) > 0 {
+		model = baseAgent.Model
+		if !slices.Contains(policy.RequiredCapabilities, "vision") {
+			copy := *policy
+			copy.RequiredCapabilities = append(slices.Clone(policy.RequiredCapabilities), "vision")
+			policy = &copy
+		}
 	}
-	decision, err := e.modelPool.Route(ctx, policy)
+	decision, err := e.modelPool.routeForModel(ctx, policy, model)
 	if err != nil {
 		return nil, err
 	}

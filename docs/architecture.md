@@ -25,6 +25,7 @@ flowchart LR
 - A workflow is the current editable definition. Each admitted run snapshots the definition and its agents, owns its task states and attempts, and records outputs by run identity. Scheduler and projection guards protect active work. [Data model](data-model.md)
 - A validated DAG yields sorted stages. Gates check successful prerequisites and branch semantics. Bounded workers perform attempts, subject to a global concurrency limit. Approvals and retry delays release attempt permits. [Executor](modules/executor.md)
 - Storage receives caller contexts and owns record snapshots. PostgreSQL commits run transitions and audit rows together. The in-memory implementation applies equivalent transitions under its lock. [Storage](modules/storage.md)
+- Typed file handles select an immutable workspace revision. Each revision has its own expiry and integrity digest. A shorter expiry on the head version does not shorten older revisions. Revoking the file ID blocks every revision.
 - The event bus and WebSocket carry bounded live delivery. The execution monitor backfills durable events after reconnect or overflow and deduplicates by event ID. [Observability](modules/services-observability.md)
 
 ## State and extension boundaries

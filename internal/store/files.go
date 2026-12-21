@@ -105,7 +105,7 @@ func (m *MemoryStore) ReadFile(ctx context.Context, h core.FileHandle) (FileReco
 		return FileRecord{}, err
 	}
 	versions := m.files[h.ID]
-	if h.WorkspaceID != m.workspace || h.Version < 1 || h.Version > len(versions) || m.revokedFiles[h.ID] || !time.Now().Before(versions[len(versions)-1].ExpiresAt) {
+	if h.WorkspaceID != m.workspace || h.Version < 1 || h.Version > len(versions) || m.revokedFiles[h.ID] {
 		return FileRecord{}, ErrNotFound
 	}
 	f := versions[h.Version-1]
@@ -125,7 +125,7 @@ func (m *MemoryStore) ListFiles(ctx context.Context) ([]FileRecord, error) {
 	result := []FileRecord{}
 	for id, versions := range m.files {
 		f := versions[len(versions)-1]
-		if !m.revokedFiles[id] && time.Now().Before(f.ExpiresAt) {
+		if !m.revokedFiles[id] && f.Data != nil && time.Now().Before(f.ExpiresAt) {
 			f.Data = nil
 			result = append(result, f)
 		}
@@ -156,12 +156,14 @@ func (m *MemoryStore) PruneFiles(ctx context.Context, now time.Time) error {
 		return err
 	}
 	for id, versions := range m.files {
+		retained := false
 		for i := range versions {
 			if !now.Before(versions[i].ExpiresAt) {
 				versions[i].Data = nil
 			}
+			retained = retained || versions[i].Data != nil
 		}
-		if !now.Before(versions[len(versions)-1].ExpiresAt) {
+		if !retained {
 			delete(m.files, id)
 			m.revokedFiles[id] = true
 		}
@@ -205,7 +207,7 @@ func (s *PostgresStore) ReadFile(ctx context.Context, h core.FileHandle) (FileRe
 	}
 	var raw, data []byte
 	err := s.pool.QueryRow(ctx, `SELECT v.metadata,v.data FROM file_versions v JOIN files f ON f.id=v.id
-	 WHERE v.id=$1 AND v.version=$2 AND NOT f.revoked AND f.expires_at>now()`, h.ID, h.Version).Scan(&raw, &data)
+	 WHERE v.id=$1 AND v.version=$2 AND NOT f.revoked AND v.expires_at>now()`, h.ID, h.Version).Scan(&raw, &data)
 	if err != nil {
 		return FileRecord{}, classifyPostgresError(err)
 	}
@@ -247,9 +249,6 @@ func (s *PostgresStore) RevokeFile(ctx context.Context, id string) error {
 }
 func (s *PostgresStore) PruneFiles(ctx context.Context, now time.Time) error {
 	return classifyPostgresError(s.writeTx(ctx, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "UPDATE files SET revoked=true WHERE expires_at<=$1", now); err != nil {
-			return err
-		}
 		_, err := tx.Exec(ctx, "DELETE FROM file_versions WHERE expires_at<=$1", now)
 		return err
 	}))

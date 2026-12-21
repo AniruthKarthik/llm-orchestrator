@@ -14,12 +14,16 @@ import (
 )
 
 type OpenAIProvider struct {
-	name   string
-	caps   providers.Capabilities
-	client *httpclient.Client
+	name        string
+	caps        providers.Capabilities
+	client      *httpclient.Client
+	imageClient *httpclient.Client
 }
 
+const imageRequestTimeout = 2 * time.Minute
+
 func NewOpenAIProvider(apiKey string) *OpenAIProvider {
+	const endpoint = "https://api.openai.com/v1"
 	return &OpenAIProvider{
 		name: "openai",
 		caps: providers.Capabilities{
@@ -28,11 +32,8 @@ func NewOpenAIProvider(apiKey string) *OpenAIProvider {
 			SupportsVision:          true,
 			SupportsImageGeneration: true,
 		},
-		client: httpclient.NewClient(
-			apiKey,
-			"https://api.openai.com/v1",
-			30*time.Second,
-		),
+		client:      httpclient.NewClient(apiKey, endpoint, 30*time.Second),
+		imageClient: httpclient.NewClient(apiKey, endpoint, imageRequestTimeout),
 	}
 }
 
@@ -50,10 +51,13 @@ func NewCompatibleProvider(name, baseURL, apiKey string, caps providers.Capabili
 			return fmt.Errorf("local-only provider forbids HTTP redirects")
 		}
 	}
+	imageHTTP := *hc
+	imageHTTP.Timeout = imageRequestTimeout
 	return &OpenAIProvider{
-		name:   name,
-		caps:   caps,
-		client: httpclient.NewClientWithHTTP(apiKey, baseURL, hc),
+		name:        name,
+		caps:        caps,
+		client:      httpclient.NewClientWithHTTP(apiKey, baseURL, hc),
+		imageClient: httpclient.NewClientWithHTTP(apiKey, baseURL, &imageHTTP),
 	}
 }
 

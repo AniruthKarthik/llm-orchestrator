@@ -22,6 +22,7 @@ const (
 	MaxWorkflowIterations = 2000
 	MaxImages             = 2
 	MaxImageBytes         = 256 * 1024
+	MaxImageFileBytes     = 5 * 1024 * 1024
 	MaxImageDimension     = 1024
 	MaxApprovalTTL        = 7 * 24 * 60 * 60 * 1000 // 7 days in ms
 )

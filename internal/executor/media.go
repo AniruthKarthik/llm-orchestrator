@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"net/http"
 	"path/filepath"
-	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,6 +54,14 @@ func parseImageGenerateParams(input map[string]any, opts *core.ExecutionOptions)
 	if p.Prompt == "" {
 		return p, fmt.Errorf("%w: prompt is required for image.generate", ErrNotApplied)
 	}
+	if p.Size != "" {
+		widthText, heightText, _ := strings.Cut(p.Size, "x")
+		width, widthErr := strconv.Atoi(widthText)
+		height, heightErr := strconv.Atoi(heightText)
+		if widthErr != nil || heightErr != nil || width < 1 || height < 1 || width > core.MaxImageDimension || height > core.MaxImageDimension {
+			return p, fmt.Errorf("%w: image size must be WIDTHxHEIGHT with dimensions between 1 and %d", ErrNotApplied, core.MaxImageDimension)
+		}
+	}
 	if p.MIMEType == "" {
 		p.MIMEType = "image/png"
 	}
@@ -69,8 +79,8 @@ func parseImageGenerateParams(input map[string]any, opts *core.ExecutionOptions)
 }
 
 func validateRasterImageBytes(raw []byte, expectedMIME string) (string, int, int, error) {
-	if len(raw) == 0 || len(raw) > core.MaxImageBytes {
-		return "", 0, 0, fmt.Errorf("image size %d bytes exceeds limit (%d)", len(raw), core.MaxImageBytes)
+	if len(raw) == 0 || len(raw) > core.MaxImageFileBytes {
+		return "", 0, 0, fmt.Errorf("image size must be between 1 and %d bytes (received %d)", core.MaxImageFileBytes, len(raw))
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
@@ -203,23 +213,17 @@ func (w imageGenerateWorker) Execute(ctx context.Context, execCtx *ExecutionCont
 		if !hasImgCap {
 			policy.RequiredCapabilities = append(append([]string(nil), policy.RequiredCapabilities...), "image_generation")
 		}
-		decision, rErr := w.executor.modelPool.Route(ctx, &policy)
+		decision, rErr := w.executor.modelPool.routeForModel(ctx, &policy, modelName)
 		if rErr != nil {
 			return nil, fmt.Errorf("%w: model policy denied image.generate: %v", ErrNotApplied, rErr)
 		}
-		conn, gErr := w.executor.store.GetModelConnection(ctx, decision.Selected)
-		if gErr != nil {
-			return nil, fmt.Errorf("%w: %v", ErrNotApplied, gErr)
-		}
+		conn := decision.Chain[0]
 		w.executor.mu.RLock()
 		resolver := w.executor.modelSecretResolver
 		w.executor.mu.RUnlock()
 		agentID := task.AgentID
 		if agentID == "" {
 			agentID = task.ID
-		}
-		if modelName != "" && len(conn.Models) > 0 && !slices.Contains(conn.Models, modelName) {
-			return nil, fmt.Errorf("%w: image model is outside the connection model list", ErrNotApplied)
 		}
 		if !w.executor.modelPool.Acquire(conn) {
 			return nil, fmt.Errorf("%w: image connection rate limit reached", ErrNotApplied)
@@ -270,7 +274,14 @@ func (w imageGenerateWorker) Execute(ctx context.Context, execCtx *ExecutionCont
 		Metadata: map[string]any{"workflowId": task.WorkflowID, "taskId": task.ID},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("image generation failed: %s", observer.RedactString(err.Error()))
+		var failure *providers.GenerationFailure
+		var rejection *providers.ResponseError
+		outcome := ErrOutcomeUncertain
+		if (errors.As(err, &failure) && failure.Kind == providers.FailureConfiguration) ||
+			(errors.As(err, &rejection) && rejection.Status >= http.StatusBadRequest && rejection.Status < http.StatusInternalServerError && rejection.Status != http.StatusRequestTimeout) {
+			outcome = ErrNotApplied
+		}
+		return nil, fmt.Errorf("%w: image generation failed: %s", outcome, observer.RedactString(err.Error()))
 	}
 	if resp == nil || len(resp.Data) == 0 {
 		return nil, fmt.Errorf("%w: image generator returned empty output", ErrOutcomeUncertain)
@@ -278,6 +289,9 @@ func (w imageGenerateWorker) Execute(ctx context.Context, execCtx *ExecutionCont
 	mimeType, width, height, err := validateRasterImageBytes(resp.Data, resp.MIMEType)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid generated image: %v", ErrOutcomeUncertain, err)
+	}
+	if _, _, err := image.Decode(bytes.NewReader(resp.Data)); err != nil {
+		return nil, fmt.Errorf("%w: failed to decode generated image: %v", ErrOutcomeUncertain, err)
 	}
 	actor := "system"
 	if execCtx != nil && execCtx.requestedBy != "" {

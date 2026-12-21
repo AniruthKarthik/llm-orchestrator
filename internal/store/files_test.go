@@ -52,6 +52,34 @@ func testFileLifecycle(t *testing.T, db Store) {
 	if _, err := db.ReadFile(ctx, saved.Handle); !errors.Is(err, ErrNotFound) {
 		t.Fatal("retention", err)
 	}
+
+	f.Handle.ID = "revision-retention"
+	now := time.Now()
+	f.ExpiresAt = now.Add(3 * time.Hour)
+	retained, err := db.PutFile(ctx, f, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ExpiresAt = now.Add(time.Hour)
+	shortLived, err := db.PutFile(ctx, f, retained.Handle.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PruneFiles(ctx, now.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ReadFile(ctx, shortLived.Handle); !errors.Is(err, ErrNotFound) {
+		t.Fatal("short-lived revision remains readable", err)
+	}
+	if got, err := db.ReadFile(ctx, retained.Handle); err != nil || !bytes.Equal(got.Data, f.Data) {
+		t.Fatal("pruning a newer revision removed unexpired contents", got, err)
+	}
+	if err := db.RevokeFile(ctx, retained.Handle.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ReadFile(ctx, retained.Handle); !errors.Is(err, ErrNotFound) {
+		t.Fatal("explicit revocation must hide retained revisions", err)
+	}
 }
 
 func TestMemoryFiles(t *testing.T) { testFileLifecycle(t, NewMemoryStore()) }

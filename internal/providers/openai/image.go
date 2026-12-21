@@ -43,7 +43,7 @@ func (p *OpenAIProvider) GenerateImage(ctx context.Context, req providers.ImageG
 	default:
 		return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: errors.New("this image model requires PNG output")}
 	}
-	resp, err := p.client.Post(ctx, "/images/generations", nil, body)
+	resp, err := p.imageClient.Post(ctx, "/images/generations", nil, body)
 	if err != nil {
 		return nil, providers.RequestFailure(ctx, err)
 	}
@@ -51,7 +51,7 @@ func (p *OpenAIProvider) GenerateImage(ctx context.Context, req providers.ImageG
 	if resp.StatusCode != http.StatusOK {
 		return nil, providers.GenerationError(p.Name(), resp)
 	}
-	limit := int64(base64.StdEncoding.EncodedLen(core.MaxImageBytes) + 64*1024)
+	limit := int64(base64.StdEncoding.EncodedLen(core.MaxImageFileBytes) + 64*1024)
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, providers.DecodeFailure(ctx, err)
@@ -70,7 +70,7 @@ func (p *OpenAIProvider) GenerateImage(ctx context.Context, req providers.ImageG
 		return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("invalid or oversized image response")}
 	}
 	data, err := base64.StdEncoding.Strict().DecodeString(result.Data[0].Base64)
-	if err != nil || len(data) == 0 || len(data) > core.MaxImageBytes {
+	if err != nil || len(data) == 0 || len(data) > core.MaxImageFileBytes {
 		return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("invalid or oversized embedded image")}
 	}
 	return &providers.ImageGenerateResponse{
