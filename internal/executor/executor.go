@@ -132,6 +132,9 @@ func NewExecutor(
 	registry.Register("memory.write", memoryWorker{executor: exec, operation: "memory.write"})
 	registry.Register("memory.read", memoryWorker{executor: exec, operation: "memory.read"})
 	registry.Register("memory.delete", memoryWorker{executor: exec, operation: "memory.delete"})
+	registry.Register("knowledge.index", knowledgeWorker{executor: exec, operation: "knowledge.index"})
+	registry.Register("knowledge.search", knowledgeWorker{executor: exec, operation: "knowledge.search"})
+	registry.Register("knowledge.status", knowledgeWorker{executor: exec, operation: "knowledge.status"})
 	return exec
 }
 
@@ -808,6 +811,10 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	}
 	if task.Name == "memory.write" || task.Name == "memory.read" || task.Name == "memory.delete" {
 		w := memoryWorker{executor: e, operation: task.Name}
+		return w.Execute, nil
+	}
+	if task.Name == "knowledge.index" || task.Name == "knowledge.search" || task.Name == "knowledge.status" {
+		w := knowledgeWorker{executor: e, operation: task.Name}
 		return w.Execute, nil
 	}
 	registry := e.agentRegistry

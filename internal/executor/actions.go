@@ -190,13 +190,21 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 		if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
 			desc.Destination = "sheets:" + sp.SpreadsheetID + "/" + sp.Range
 		}
-		sampleRows := min(len(sp.Values), 3)
+		sampleCount := min(len(sp.Values), 3)
+		sampleRows := make([][]any, sampleCount)
+		for i := range sampleCount {
+			row := make([]any, len(sp.Values[i]))
+			for j, cell := range sp.Values[i] {
+				row[j] = redactMemoryValue(cell)
+			}
+			sampleRows[i] = row
+		}
 		previewData = map[string]any{
 			"connectorId":   sp.ConnectorID,
 			"spreadsheetId": sp.SpreadsheetID,
 			"range":         sp.Range,
 			"rowCount":      len(sp.Values),
-			"sampleRows":    sp.Values[:sampleRows],
+			"sampleRows":    sampleRows,
 		}
 		digestPayload = map[string]any{
 			"connectorId":      sp.ConnectorID,
@@ -271,7 +279,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 				desc.Destination = "gmail:draft/" + gp.DraftID
 			}
 		}
-		bodyPreview := gp.Body
+		bodyPreview := observer.RedactString(gp.Body)
 		if len(bodyPreview) > maxPreviewString {
 			bodyPreview = bodyPreview[:maxPreviewString] + "…"
 		}
@@ -280,7 +288,7 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			"to":          gp.To,
 			"cc":          gp.CC,
 			"bcc":         gp.BCC,
-			"subject":     gp.Subject,
+			"subject":     observer.RedactString(gp.Subject),
 			"draftId":     gp.DraftID,
 			"threadId":    gp.ThreadID,
 			"bodyPreview": bodyPreview,
@@ -595,6 +603,55 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			}
 			previewData = map[string]any{"id": id}
 			digestPayload = map[string]any{"id": id}
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+			previewData["iteration_index"] = *iteration
+		}
+	} else if task.AgentID == "" && task.Provider == "" && (task.Name == "knowledge.index" || task.Name == "knowledge.status") {
+		desc.Governed = true
+		if task.Name == "knowledge.index" {
+			st, _ := task.Input["sourceType"].(string)
+			sid, _ := task.Input["sourceId"].(string)
+			rev, _ := task.Input["revision"].(string)
+			title, _ := task.Input["title"].(string)
+			if task.Options == nil || task.Options.Action == nil {
+				desc.Category = "record"
+				desc.Operation = "knowledge.index"
+				desc.Scope = "workspace:" + ws + ":knowledge:write"
+			}
+			if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+				desc.Destination = "knowledge:" + strings.ToLower(strings.TrimSpace(st)) + "/" + strings.TrimSpace(sid)
+			}
+			previewData = map[string]any{
+				"sourceType": st,
+				"sourceId":   sid,
+				"title":      observer.RedactString(title),
+				"revision":   rev,
+			}
+			digestPayload = map[string]any{
+				"sourceType":     st,
+				"sourceId":       sid,
+				"revision":       rev,
+				"allowedMembers": task.Input["allowedMembers"],
+				"allowedRoles":   task.Input["allowedRoles"],
+				"text":           task.Input["text"],
+				"rows":           task.Input["rows"],
+				"fileHandle":     task.Input["fileHandle"],
+			}
+		} else {
+			docID, _ := task.Input["documentId"].(string)
+			status, _ := task.Input["status"].(string)
+			if task.Options == nil || task.Options.Action == nil {
+				desc.Category = "record"
+				desc.Operation = "knowledge.status"
+				desc.Scope = "workspace:" + ws + ":knowledge:write"
+			}
+			if task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "" {
+				desc.Destination = "knowledge:doc/" + strings.TrimSpace(docID)
+			}
+			previewData = map[string]any{"documentId": docID, "status": status}
+			digestPayload = map[string]any{"documentId": docID, "status": status}
 		}
 		if iteration != nil {
 			digestPayload["iteration_index"] = *iteration

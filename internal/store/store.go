@@ -24,6 +24,7 @@ type Store interface {
 	DomainMemoryStore
 	ScheduleStore
 	EventTriggerStore
+	KnowledgeStore
 	MemberStore
 	CredentialStore
 	ReadMetrics(context.Context) (Metrics, error)

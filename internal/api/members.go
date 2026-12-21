@@ -42,6 +42,7 @@ func allowed(role, route string) bool {
 		"GET /api/v1/memories", "GET /api/v1/memories/{id}",
 		"GET /api/v1/schedules", "GET /api/v1/schedules/{id}", "GET /api/v1/schedules/{id}/deliveries",
 		"GET /api/v1/triggers", "GET /api/v1/triggers/{id}", "GET /api/v1/triggers/{id}/deliveries",
+		"GET /api/v1/knowledge/documents", "GET /api/v1/knowledge/documents/{id}", "POST /api/v1/knowledge/search",
 		"GET /api/v1/metrics/export", "GET /api/v1/alerts", "GET /api/v1/budget",
 		"GET /api/v1/catalog/skills", "GET /api/v1/catalog/skills/{id}/versions", "GET /api/v1/catalog/skills/{id}/versions/{version}",
 		"GET /api/v1/catalog/agents", "GET /api/v1/catalog/agents/{id}/versions", "GET /api/v1/catalog/agents/{id}/versions/{version}",
@@ -52,7 +53,8 @@ func allowed(role, route string) bool {
 		"POST /api/v1/catalog/skills", "POST /api/v1/catalog/skills/{id}/versions/{version}/publish",
 		"POST /api/v1/catalog/agents", "POST /api/v1/catalog/agents/{id}/versions/{version}/publish",
 		"PUT /api/v1/tools/{name}", "DELETE /api/v1/tools/{name}",
-		"POST /api/v1/memories", "PUT /api/v1/memories/{id}", "DELETE /api/v1/memories/{id}":
+		"POST /api/v1/memories", "PUT /api/v1/memories/{id}", "DELETE /api/v1/memories/{id}",
+		"POST /api/v1/knowledge/documents", "DELETE /api/v1/knowledge/documents/{id}", "POST /api/v1/knowledge/documents/{id}/status":
 		return role == "builder"
 	case executeWorkflowRoute, "POST /api/v1/executions/{runID}/resume", "POST /api/v1/executions/{runID}/cancel",
 		"POST /api/v1/a2a/tasks", "POST /api/v1/a2a/tasks/{runID}/cancel", "POST /api/v1/a2a/tasks/{runID}/resume",
