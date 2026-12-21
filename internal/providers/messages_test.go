@@ -15,3 +15,22 @@ func TestOpenAICompatibleMessageContent(t *testing.T) {
 		t.Fatalf("wrong image encoding: %s %v", media, err)
 	}
 }
+
+func TestContextWindowsAndTokenCounting(t *testing.T) {
+	if DefaultContextWindow("openai", "gpt-4.1") != 128_000 {
+		t.Fatal("unexpected openai window")
+	}
+	if DefaultContextWindow("anthropic", "claude-sonnet-4") != 200_000 {
+		t.Fatal("unexpected anthropic window")
+	}
+	if DefaultContextWindow("unknown", "m") != 8192 {
+		t.Fatal("unexpected default window")
+	}
+	req := GenerateRequest{Messages: []Message{
+		{Role: "system", Content: "abc"},
+		{Role: "user", Content: "defg", Images: []ImageInput{{MIMEType: "image/png", Base64: "x"}}},
+	}}
+	if got := CountRequestTokens(req, 32, 2048); got != 32+3+4+2048 {
+		t.Fatalf("unexpected token count: %d", got)
+	}
+}

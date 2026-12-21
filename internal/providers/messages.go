@@ -36,11 +36,30 @@ func ChatContent(message Message) any {
 // The task can declare the context window for a specific deployment.
 func DefaultContextWindow(provider, model string) int {
 	switch provider + "/" + model {
-	case "openai/gpt-4.1-mini", "openai/gpt-4.1":
+	case "openai/gpt-4.1-mini", "openai/gpt-4.1", "openai/gpt-4o", "openai/gpt-4o-mini":
 		return 128_000
-	case "openai/gpt-4o", "openai/gpt-4o-mini":
+	case "anthropic/claude-3-5-sonnet", "anthropic/claude-3-7-sonnet", "anthropic/claude-sonnet-4":
+		return 200_000
+	case "gemini/gemini-2.5-pro", "gemini/gemini-2.5-flash", "gemini/gemini-2.0-flash":
 		return 128_000
+	case "groq/llama-3.3-70b-versatile":
+		return 32_768
 	default:
 		return 8192
 	}
+}
+
+// EstimateTokens returns a conservative text token estimate (one token per UTF-8 byte).
+func EstimateTokens(text string) int {
+	return len(text)
+}
+
+// CountRequestTokens estimates total input tokens across all messages, including
+// per-message overhead and reserved image tokens.
+func CountRequestTokens(req GenerateRequest, messageOverhead, imageReserve int) int {
+	total := messageOverhead
+	for _, msg := range req.Messages {
+		total += EstimateTokens(msg.Content) + len(msg.Images)*imageReserve
+	}
+	return total
 }
