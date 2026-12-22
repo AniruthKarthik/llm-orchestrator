@@ -296,12 +296,14 @@ export function TaskInspector({
               </div>
 
               {boundAgentId && (
-                <div role="note" className="rounded-md border border-info-border bg-info-bg/60 px-3 py-2 text-[11px] text-info-text space-y-1">
+                <div role="note" className={`rounded-md border px-3 py-2 text-[11px] space-y-1 ${boundAgent ? 'border-info-border bg-info-bg/60 text-info-text' : 'border-warning-border bg-warning-bg text-warning-text'}`}>
                   <div className="font-semibold flex items-center gap-1.5">
-                    <ShieldCheck size={12} /> Effective config from saved agent: <span className="font-mono">{boundAgentId}</span>
+                    <ShieldCheck size={12} /> {boundAgent ? <>Effective config from saved agent: <span className="font-mono">{boundAgentId}</span></> : <>Saved agent <span className="font-mono">{boundAgentId}</span> not found in registry</>}
                   </div>
                   <p className="text-foreground/80">
-                    The runtime resolves this saved agent first. Provider and model below are read-only; switch to &ldquo;Use task provider/model&rdquo; to clear the binding and override them.
+                    {boundAgent
+                      ? 'The runtime resolves this saved agent first. Provider and model below are read-only; switch to "Use task provider/model" to clear the binding and override them.'
+                      : 'The runtime resolves this agent ID from the catalog before task-level fields. Verify it exists or switch to "Use task provider/model" to clear the binding.'}
                   </p>
                 </div>
               )}

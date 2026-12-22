@@ -46,6 +46,7 @@ export function TriggersPanel({ canManage }: { canManage: boolean }) {
   const [workflows, setWorkflows] = useState<WorkflowOption[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [openHistory, setOpenHistory] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [deliveries, setDeliveries] = useState<TriggerDelivery[]>([]);
@@ -136,9 +137,34 @@ export function TriggersPanel({ canManage }: { canManage: boolean }) {
     }
   };
 
+  const reEnroll = async (t: EventTrigger) => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await api.put(`/triggers/${encodeURIComponent(t.id)}`, {
+        id: t.id,
+        name: t.name,
+        source: t.source,
+        eventType: t.eventType ?? '',
+        workflowId: t.workflowId,
+        secretRef: t.secretRef,
+        enabled: t.enabled,
+        maxSkewSeconds: t.maxSkewSeconds || 300,
+      });
+      setNotice(`Trigger "${t.id}" re-saved and enrolled with your operator identity.`);
+      await load();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to enroll trigger');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const remove = async (id: string) => {
     setBusy(true);
     setError('');
+    setNotice('');
     try {
       await api.delete(`/triggers/${encodeURIComponent(id)}`);
       await load();
@@ -150,7 +176,7 @@ export function TriggersPanel({ canManage }: { canManage: boolean }) {
   };
 
   return (
-    <section className="editorial-card-static p-6 space-y-4">
+    <section className="editorial-card-static p-4 sm:p-6 space-y-4">
       <div className="flex items-center gap-2">
         <Webhook size={18} />
         <h2 className="text-base font-semibold">Event Triggers &amp; Subscriptions</h2>
@@ -161,6 +187,7 @@ export function TriggersPanel({ canManage }: { canManage: boolean }) {
         </p>
       )}
       {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
+      {notice && <p className="text-xs text-success-text" role="status">{notice}</p>}
 
       {items.length === 0 ? (
         <p className="text-sm text-muted-foreground">No inbound event triggers configured.</p>
@@ -192,6 +219,9 @@ export function TriggersPanel({ canManage }: { canManage: boolean }) {
                         />
                         <button type="button" disabled={busy} onClick={() => void testTrigger(t)} aria-label={`Test trigger ${t.id}`} className="inline-flex items-center gap-1 rounded border border-primary/40 bg-primary/10 px-2 py-1 text-xs font-medium text-primary hover:bg-primary/20">
                           <FlaskConical size={12} /> Test trigger
+                        </button>
+                        <button type="button" disabled={busy} onClick={() => void reEnroll(t)} title="Re-save trigger to enroll current operator identity" className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-xs hover:bg-secondary">
+                          <RefreshCw size={12} /> Enroll
                         </button>
                         <button type="button" disabled={busy} onClick={() => void renew(t)} className="inline-flex items-center gap-1 rounded border border-border px-2 py-1 text-xs hover:bg-secondary">
                           <RefreshCw size={12} /> Renew
@@ -229,8 +259,8 @@ export function TriggersPanel({ canManage }: { canManage: boolean }) {
                 {openHistory === t.id && (
                   <div className="border-t border-border pt-2 space-y-2 text-xs">
                     <div className="flex items-center gap-2">
-                      <label>Status filter:</label>
-                      <select value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); void loadDeliveries(t.id, e.target.value); }} className="rounded border border-border bg-background px-2 py-1 text-xs">
+                      <label htmlFor={`trigger-status-filter-${t.id}`}>Status filter:</label>
+                      <select id={`trigger-status-filter-${t.id}`} value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); void loadDeliveries(t.id, e.target.value); }} className="rounded border border-border bg-background px-2 py-1 text-xs">
                         <option value="">All</option>
                         <option value="DISPATCHED">Dispatched</option>
                         <option value="FAILED">Failed</option>

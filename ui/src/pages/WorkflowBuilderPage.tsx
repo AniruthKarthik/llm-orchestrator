@@ -535,7 +535,13 @@ function WorkflowBuilderPageInner() {
     };
   }, [planOpen]);
 
+  const computeFitPaddingRef = useRef(computeFitPadding);
+  useEffect(() => {
+    computeFitPaddingRef.current = computeFitPadding;
+  }, [computeFitPadding]);
+
   const handleUndo = useCallback(() => {
+    commitInspectorEdit();
     const prev = undoStack.current.pop();
     if (!prev) return;
     redoStack.current.push(cloneHistoryEntry(nodesRef.current, edgesRef.current));
@@ -543,7 +549,7 @@ function WorkflowBuilderPageInner() {
     setEdges(prev.edges);
     setSelectedNode((cur) => (cur ? prev.nodes.find((n) => n.id === cur.id) ?? null : null));
     syncHistoryMeta();
-  }, [setEdges, setNodes, syncHistoryMeta]);
+  }, [commitInspectorEdit, setEdges, setNodes, syncHistoryMeta]);
 
   const handleRedo = useCallback(() => {
     const next = redoStack.current.pop();
@@ -611,6 +617,46 @@ function WorkflowBuilderPageInner() {
     setNodes((nds) => nds.map((n) => ({ ...n, position: posMap.get(n.id) ?? n.position })));
     requestAnimationFrame(() => void fitView({ padding: computeFitPadding(), duration: 250 }));
   }, [canEdit, computeFitPadding, fitView, pushHistory, setNodes]);
+
+  // Refit canvas cleanly when container resizes (e.g. mobile rotation / split pane) (UI-12)
+  useEffect(() => {
+    const el = canvasWrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let raf = 0;
+    const ro = new ResizeObserver(() => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        if (nodesRef.current.length > 0) {
+          void fitView({ padding: computeFitPadding(), duration: 0 });
+        }
+      });
+    });
+    ro.observe(el);
+    return () => {
+      cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [computeFitPadding, fitView]);
+
+  // Enrich bound-agent nodes with effective saved agent provider/model so TaskNode never shows a false "No model" (UI-02)
+  const displayNodes = useMemo(() => {
+    if (agents.data.length === 0) return nodes;
+    const byId = new Map(agents.data.map((a) => [a.id, a]));
+    return nodes.map((n) => {
+      const bound = isBoundAgentId(n.data.agentId) ? n.data.agentId : '';
+      if (!bound) return n;
+      const agent = byId.get(bound);
+      if (!agent) return n;
+      return {
+        ...n,
+        data: {
+          ...n.data,
+          provider: agent.provider || n.data.provider || '',
+          model: agent.model || n.data.model || '',
+        },
+      };
+    });
+  }, [nodes, agents.data]);
 
   const displayEdges = useMemo(() => {
     const approvalTargets = new Set(nodes.filter((n) => Boolean(n.data.requiresApproval)).map((n) => n.id));
@@ -797,7 +843,7 @@ function WorkflowBuilderPageInner() {
       syncHistoryMeta();
       setNodes(newNodes);
       setEdges(newEdges);
-      requestAnimationFrame(() => void fitView({ padding: computeFitPadding(), duration: 0 }));
+      requestAnimationFrame(() => void fitView({ padding: computeFitPaddingRef.current(), duration: 0 }));
       void loadExecutionPlan(wfId);
     } catch (error: unknown) {
       if (request.signal.aborted) return;
@@ -805,7 +851,7 @@ function WorkflowBuilderPageInner() {
       setLoadError(msg);
       console.error('Failed to load workflow:', error);
     }
-  }, [addChildNode, canEdit, computeFitPadding, deleteTask, fitView, loadExecutionPlan, setEdges, setNodes, syncHistoryMeta]);
+  }, [addChildNode, canEdit, deleteTask, fitView, loadExecutionPlan, setEdges, setNodes, syncHistoryMeta]);
 
   useEffect(() => {
     void fetchProviders();
@@ -819,6 +865,7 @@ function WorkflowBuilderPageInner() {
   }, [savedWorkflowId, fetchProviders, fetchAgents, loadWorkflow]);
 
   const onNodeClick = async (_: React.MouseEvent, node: Node) => {
+    commitInspectorEdit();
     resultRequest.current?.abort();
     const request = new AbortController();
     resultRequest.current = request;
@@ -856,6 +903,7 @@ function WorkflowBuilderPageInner() {
   ), [savedWorkflowId, workflowName, workflowDesc, workflowSettings]);
 
   const saveWorkflow = useCallback(async (): Promise<boolean> => {
+    commitInspectorEdit();
     if (!canEdit) {
       setSaveError('Your role is read-only for workflow authoring.');
       return false;
@@ -910,7 +958,7 @@ function WorkflowBuilderPageInner() {
     } finally {
       setIsSaving(false);
     }
-  }, [buildPayload, canEdit, loadExecutionPlan, navigate, savedWorkflowId, setNodes, workflowDesc, workflowName, workflowSettings]);
+  }, [buildPayload, canEdit, commitInspectorEdit, loadExecutionPlan, navigate, savedWorkflowId, setNodes, workflowDesc, workflowName, workflowSettings]);
 
   // Register dirty-navigation guard (UI-01)
   useEffect(() => {
@@ -1020,8 +1068,10 @@ function WorkflowBuilderPageInner() {
             </span>
           )}
           {!isDirty && lastSavedAt && (
-            <span role="status" className="font-mono text-[10px] text-success-text hidden md:inline-flex items-center gap-1">
-              <CheckCircle2 size={11} /> Saved {lastSavedAt}
+            <span role="status" className="font-mono text-[10px] text-success-text inline-flex items-center gap-1">
+              <CheckCircle2 size={11} />
+              <span className="sm:hidden">Saved</span>
+              <span className="hidden sm:inline">Saved {lastSavedAt}</span>
             </span>
           )}
         </div>
@@ -1225,7 +1275,7 @@ function WorkflowBuilderPageInner() {
       <div className="flex-1 flex overflow-hidden relative min-w-0">
         <div ref={canvasWrapRef} className="flex-1 relative drafting-canvas min-w-0">
           <ReactFlow
-            nodes={nodes}
+            nodes={displayNodes}
             edges={displayEdges}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}

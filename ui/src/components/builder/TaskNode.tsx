@@ -8,6 +8,7 @@ export type TaskNodeData = {
   label: string;
   status: string;
   description?: string;
+  agentId?: string;
   provider?: string;
   model?: string;
   requiresApproval?: boolean;
@@ -71,13 +72,13 @@ const TaskNode = ({ id, data, selected }: NodeProps<Node<TaskNodeData>>) => {
       <div className={cn('px-3.5 py-2 border-b border-border/75 rounded-tr-[5px] flex items-center justify-between gap-2', headerWash)}>
         <div className="flex items-center gap-1.5 min-w-0">
           {statusIcon}
-          <span className="font-mono text-[9.5px] font-medium uppercase tracking-[0.11em] text-foreground/80 truncate">
-            {data.provider || 'unassigned'}
+          <span className="font-mono text-[10px] font-medium uppercase tracking-[0.11em] text-foreground/85 truncate">
+            {data.provider || (data.agentId ? 'saved agent' : 'unassigned')}
           </span>
           {data.requiresApproval && (
             <span
               title="Requires manual approval before execution"
-              className="inline-flex items-center gap-0.5 font-mono text-[8.5px] uppercase tracking-wider px-1 py-0.5 rounded-sm bg-gold-soft border border-gold-border text-warning-text shrink-0"
+              className="inline-flex items-center gap-0.5 font-mono text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded-sm bg-gold-soft border border-gold-border text-warning-text shrink-0"
             >
               <ShieldAlert size={9} /> Gate
             </span>
@@ -129,12 +130,16 @@ const TaskNode = ({ id, data, selected }: NodeProps<Node<TaskNodeData>>) => {
             <span className="font-mono text-[10px] text-muted-foreground truncate">
               {data.model}
             </span>
+          ) : data.agentId ? (
+            <span className="font-mono text-[10px] text-info-text truncate" title={`Bound to saved agent ${data.agentId}`}>
+              agent: {data.agentId}
+            </span>
           ) : (
-            <span className="font-mono text-[9.5px] text-warning-text inline-flex items-center gap-1 truncate">
+            <span className="font-mono text-[10px] text-warning-text inline-flex items-center gap-1 truncate">
               <AlertCircle size={10} className="shrink-0" /> No model
             </span>
           )}
-          <StatusBadge status={status || 'PENDING'} className="text-[9px] px-1.5 py-0.5" />
+          <StatusBadge status={status || 'PENDING'} className="text-[10px] px-1.5 py-0.5" />
         </div>
       </div>
 

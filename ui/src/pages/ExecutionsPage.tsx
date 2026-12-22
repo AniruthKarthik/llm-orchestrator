@@ -623,7 +623,9 @@ export default function ExecutionsPage() {
                 )}
               >
                 {paused ? <Play size={10} /> : <Pause size={10} />}
-                {paused ? 'Resume' : 'Pause'}
+                {paused
+                  ? `Resume${pauseState && liveUnfiltered.length > pauseState.frozen.length ? ` (+${liveUnfiltered.length - pauseState.frozen.length})` : ''}`
+                  : 'Pause'}
               </button>
             </div>
           </div>

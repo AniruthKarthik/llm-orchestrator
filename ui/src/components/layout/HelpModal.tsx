@@ -94,6 +94,7 @@ export function HelpModal({
         <Dialog.Content
           aria-label="Help & Reference Guide"
           aria-describedby={undefined}
+          onCloseAutoFocus={(e) => e.preventDefault()}
           className="fixed left-1/2 top-1/2 z-[111] -translate-x-1/2 -translate-y-1/2 w-[calc(100%-2rem)] max-w-4xl max-h-[84vh] rounded-md border border-border-strong bg-popover shadow-[var(--shadow-elevated)] overflow-hidden flex flex-col animate-rise focus:outline-none"
         >
           <Dialog.Title className="sr-only">Help &amp; Reference Guide</Dialog.Title>

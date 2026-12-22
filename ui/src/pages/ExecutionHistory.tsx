@@ -259,8 +259,10 @@ function RunDetails({
   }, [path, reload, runId]);
 
   // Secondary effects fetch isolated so a 503 on /effects never blocks core run details (UI-05)
+  const runIsActive = run ? isActive(run) : false;
   useEffect(() => {
     const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
     async function refreshEffects() {
       try {
         const { data } = await api.get<EffectSummary[]>('/effects', {
@@ -276,10 +278,16 @@ function RunDetails({
           setEffectsError(err instanceof Error ? err.message : 'Could not load side-effect ledger');
         }
       }
+      if (!controller.signal.aborted && runIsActive) {
+        timer = setTimeout(() => void refreshEffects(), 2_500);
+      }
     }
     void refreshEffects();
-    return () => controller.abort();
-  }, [runId, reload]);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [runId, reload, runIsActive]);
 
   const manualRetry = () => {
     retryCountRef.current = 0;

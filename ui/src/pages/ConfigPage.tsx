@@ -22,21 +22,17 @@ import { SchedulesPanel } from '@/components/SchedulesPanel';
 import { TriggersPanel } from '@/components/TriggersPanel';
 import { KnowledgePanel } from '@/components/KnowledgePanel';
 import { VoiceSessionsPanel } from '@/components/VoiceSessionsPanel';
-import { PageHeader, ErrorAlert } from '@/components/ui/primitives';
-import { Skeleton } from '@/components/ui/Skeleton';
+import { PageHeader } from '@/components/ui/primitives';
+import { useSession } from '@/context/SessionContext';
 import api from '@/api/client';
 import { cn } from '@/lib/utils';
 
 export default function ConfigPage() {
   const location = useLocation();
-  const [session, setSession] = useState<{
-    role: string; workspaceId: string; memberId: string; membersEnabled: boolean; composeEditing: boolean;
-  }>();
-  const [error, setError] = useState('');
+  const session = useSession();
   const [activeSection, setActiveSection] = useState('');
 
   useEffect(() => {
-    if (!session) return;
     const els = Array.from(document.querySelectorAll('[id^="settings-"]'));
     if (els.length === 0) return;
     const observer = new IntersectionObserver(
@@ -52,47 +48,15 @@ export default function ConfigPage() {
     );
     els.forEach((el) => observer.observe(el));
     return () => observer.disconnect();
-  }, [session]);
+  }, []);
 
   useEffect(() => {
-    if (!session || !location.hash) return;
+    if (!location.hash) return;
     const target = document.getElementById(location.hash.slice(1));
     if (target) {
       requestAnimationFrame(() => target.scrollIntoView({ behavior: 'smooth', block: 'start' }));
     }
-  }, [session, location.hash]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    api.get('/session', { signal: controller.signal })
-      .then(({ data }) => setSession(data))
-      .catch((err) => { if (!controller.signal.aborted) setError(err.message); });
-    return () => controller.abort();
-  }, []);
-
-  if (error) {
-    return (
-      <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto">
-        <ErrorAlert title="Unable to load settings" message={error} />
-      </div>
-    );
-  }
-  if (!session) {
-    return (
-      <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto space-y-6" role="status" aria-label="Loading settings">
-        <Skeleton className="h-12 w-72" />
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-          <div className="lg:col-span-3 editorial-card-static p-3 space-y-2">
-            {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-10 w-full" />)}
-          </div>
-          <div className="lg:col-span-9 space-y-6">
-            <Skeleton className="h-44 w-full" />
-            <Skeleton className="h-64 w-full" />
-          </div>
-        </div>
-      </div>
-    );
-  }
+  }, [location.hash]);
 
   const sections = [
     ...(session.membersEnabled && session.role === 'owner' ? [{ id: 'members', label: 'Members & RBAC', icon: <Users size={14} />, note: 'Keys, roles & SSO' }] : []),
@@ -105,7 +69,7 @@ export default function ConfigPage() {
   ];
 
   return (
-    <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto space-y-7 animate-rise">
+    <div className="px-4 sm:px-8 py-6 sm:py-7 max-w-[1440px] w-full mx-auto space-y-6 sm:space-y-7 animate-rise min-w-0">
       <PageHeader
         eyebrow={`WORKSPACE / ${session.workspaceId.toUpperCase()}`}
         title="Workspace settings"

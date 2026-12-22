@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
   GitBranch,
@@ -21,6 +21,9 @@ import {
 import { cn } from '@/lib/utils';
 import { useWebSocket } from '@/hooks/useWebSocket';
 import { WsContext } from '@/context/WsContext';
+import { useDirtyGuard } from '@/context/DirtyGuardContext';
+import { useSession } from '@/context/SessionContext';
+import { getCapabilities } from '@/lib/permissions';
 import { useStorageMode } from '@/hooks/useStorageMode';
 import { useTheme } from '@/hooks/useTheme';
 import { InMemoryBanner } from '@/components/ui/InMemoryBanner';
@@ -60,14 +63,25 @@ function TokenUsagePopover() {
   const usage = useTokenUsage();
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const btnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!open) return;
     const onClick = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpen(false);
+        btnRef.current?.focus();
+      }
+    };
     window.addEventListener('mousedown', onClick);
-    return () => window.removeEventListener('mousedown', onClick);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onClick);
+      window.removeEventListener('keydown', onKey);
+    };
   }, [open]);
 
   const total = usage?.totalTokens ?? 0;
@@ -76,20 +90,26 @@ function TokenUsagePopover() {
   const byModel = usage?.byModel ?? [];
 
   return (
-    <div ref={wrapRef} className="relative">
+    <div ref={wrapRef} className="relative shrink-0">
       <button
+        ref={btnRef}
         type="button"
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border bg-card hover:bg-secondary text-xs font-medium text-foreground transition-colors"
+        aria-label={`Token Usage: ${total === 0 ? 'none recorded' : `${fmt(total)} tokens`}`}
+        className="inline-flex items-center gap-1.5 h-8 px-2 sm:px-2.5 rounded-md border border-border bg-card hover:bg-secondary text-xs font-medium text-foreground transition-colors shrink-0"
       >
-        <Coins size={13} className="text-warning-text" />
-        <span className="hidden sm:inline text-muted-foreground">Token Usage</span>
+        <Coins size={13} className="text-warning-text shrink-0" />
+        <span className="hidden md:inline text-muted-foreground">Token Usage</span>
         <span className="font-mono font-semibold tabular-nums">{total === 0 ? '—' : fmt(total)}</span>
       </button>
 
       {open && (
-        <div className="absolute right-0 mt-2 w-64 rounded-md border border-border-strong bg-popover shadow-xl p-3.5 text-xs space-y-2.5 z-50">
+        <div
+          role="dialog"
+          aria-label="Token usage summary"
+          className="absolute right-0 mt-2 w-64 max-w-[calc(100vw-2rem)] rounded-md border border-border-strong bg-popover shadow-xl p-3.5 text-xs space-y-2.5 z-50"
+        >
           <div className="flex items-center justify-between border-b border-border pb-2">
             <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground font-semibold">
               Token Usage
@@ -148,37 +168,93 @@ const navItems = [
 
 export const DashboardLayout = ({ children }: { children: React.ReactNode }) => {
   const location = useLocation();
+  const navigate = useNavigate();
+  const { confirmLeave } = useDirtyGuard();
+  const { role } = useSession();
+  const caps = getCapabilities(role);
+  const canAuthor = !role || caps.canAuthor;
+
   const { isConnected, events, addListener } = useWebSocket();
   const storageMode = useStorageMode();
   const { theme, toggleTheme } = useTheme();
   const [cmdOpen, setCmdOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [helpTopic, setHelpTopic] = useState<string | undefined>(undefined);
+  const lastTriggerRef = useRef<HTMLElement | null>(null);
+  const desktopSearchBtnRef = useRef<HTMLButtonElement>(null);
+  const mobileSearchBtnRef = useRef<HTMLButtonElement>(null);
+  const helpBtnRef = useRef<HTMLButtonElement>(null);
+  const navRef = useRef<HTMLElement>(null);
 
-  const openHelp = (topicId?: string) => {
+  const openCommandPalette = (trigger?: HTMLElement | null) => {
+    lastTriggerRef.current = trigger ?? (document.activeElement as HTMLElement | null);
+    setHelpOpen(false);
+    setCmdOpen(true);
+  };
+
+  const closeCommandPalette = () => {
+    setCmdOpen(false);
+    const el = lastTriggerRef.current;
+    lastTriggerRef.current = null;
+    if (el && document.contains(el)) {
+      requestAnimationFrame(() => el.focus());
+    }
+  };
+
+  const openHelp = (topicId?: string, trigger?: HTMLElement | null) => {
+    lastTriggerRef.current = trigger ?? (document.activeElement as HTMLElement | null);
     setHelpTopic(topicId);
     setHelpOpen(true);
+  };
+
+  const closeHelp = () => {
+    setHelpOpen(false);
+    const el = lastTriggerRef.current;
+    lastTriggerRef.current = null;
+    if (el && document.contains(el)) {
+      requestAnimationFrame(() => el.focus());
+    }
+  };
+
+  const guardedNavigate = (to: string, e?: React.MouseEvent) => {
+    if (e && (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0)) return;
+    if (to === location.pathname) return;
+    e?.preventDefault();
+    confirmLeave(() => navigate(to));
   };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setHelpOpen(false);
-        setCmdOpen((o) => !o);
+        if (cmdOpen) {
+          closeCommandPalette();
+        } else {
+          openCommandPalette(document.activeElement as HTMLElement | null);
+        }
         return;
       }
       const tag = (e.target as HTMLElement | null)?.tagName;
       const isEditable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable;
       if (!isEditable && e.key === '?' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
-        setCmdOpen(false);
-        setHelpOpen((o) => !o);
+        if (helpOpen) {
+          closeHelp();
+        } else {
+          setCmdOpen(false);
+          openHelp('overview', document.activeElement as HTMLElement | null);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [cmdOpen, helpOpen]);
+
+  // Scroll active nav link into view on horizontal mobile rail
+  useEffect(() => {
+    const activeLink = navRef.current?.querySelector('[aria-current="page"]');
+    activeLink?.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
+  }, [location.pathname]);
 
   React.useEffect(() => {
     return addListener((e) => {
@@ -193,7 +269,7 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
           const error = e.payload?.error;
           toast.error(
             `Workflow failed: ${typeof error === 'string' ? error : 'Unknown error'}`,
-            e.runId ? { label: 'Inspect run', to: `/executions?run=${encodeURIComponent(e.runId)}` } : { label: 'Executions', to: '/executions' }
+            e.runId ? { label: 'Inspect run', to: `/executions?run=${encodeURIComponent(e.runId)}` } : { label: 'Executions', to: '/executions' },
           );
           break;
         }
@@ -201,14 +277,14 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
           const error = e.payload?.error;
           toast.error(
             `Task ${e.taskId} failed: ${typeof error === 'string' ? error : 'Unknown error'}`,
-            e.runId ? { label: 'Inspect run', to: `/executions?run=${encodeURIComponent(e.runId)}` } : { label: 'Executions', to: '/executions' }
+            e.runId ? { label: 'Inspect run', to: `/executions?run=${encodeURIComponent(e.runId)}` } : { label: 'Executions', to: '/executions' },
           );
           break;
         }
         case 'TASK_WAITING_FOR_APPROVAL':
           toast.warning(
             `Task ${e.taskId} requires manual approval`,
-            { label: 'Review approval', to: e.runId ? `/executions?run=${encodeURIComponent(e.runId)}` : '/executions' }
+            { label: 'Review approval', to: e.runId ? `/executions?run=${encodeURIComponent(e.runId)}` : '/executions' },
           );
           break;
       }
@@ -220,8 +296,15 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
 
   return (
     <div className="min-h-screen h-screen flex flex-col bg-background overflow-hidden text-sm">
-      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} onOpenHelp={openHelp} />
-      <HelpModal open={helpOpen} initialTopicId={helpTopic} onClose={() => setHelpOpen(false)} />
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[200] focus:rounded-md focus:bg-primary focus:px-3 focus:py-2 focus:text-xs focus:font-medium focus:text-primary-foreground focus:shadow-lg"
+      >
+        Skip to main content
+      </a>
+
+      <CommandPalette open={cmdOpen} onClose={closeCommandPalette} onOpenHelp={(topicId) => openHelp(topicId, helpBtnRef.current)} />
+      <HelpModal open={helpOpen} initialTopicId={helpTopic} onClose={closeHelp} />
 
       {/* Dual-tier top masthead */}
       <header
@@ -233,30 +316,38 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
           className="absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-primary via-gold to-primary opacity-80"
         />
         {/* Tier 1: Brand + Command Search + Actions */}
-        <div className="h-14 px-4 sm:px-6 flex items-center justify-between gap-4 border-b border-border/75">
-          <div className="flex items-center gap-3 min-w-0">
-            <Link to="/" className="flex items-center gap-2.5 group shrink-0">
-              <div className="w-8 h-8 rounded-sm bg-gradient-to-br from-primary to-primary-hover text-primary-foreground flex items-center justify-center shadow-[var(--shadow-primary)] ring-1 ring-white/15 group-hover:scale-[1.03] transition-transform">
+        <div className="h-14 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 border-b border-border/75">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink">
+            <Link
+              to="/"
+              onClick={(e) => guardedNavigate('/', e)}
+              aria-label="LLM Orchestrator home"
+              className="flex items-center gap-2 group min-w-0 shrink"
+            >
+              <div className="w-8 h-8 rounded-sm bg-gradient-to-br from-primary to-primary-hover text-primary-foreground flex items-center justify-center shadow-[var(--shadow-primary)] ring-1 ring-white/15 group-hover:scale-[1.03] transition-transform shrink-0">
                 <Layers size={15} />
               </div>
-              <span className="font-display text-[17px] font-semibold tracking-tight text-foreground">
+              <span className="hidden min-[400px]:inline sm:hidden font-display text-[15px] font-semibold tracking-tight text-foreground truncate">
+                Orchestrator
+              </span>
+              <span className="hidden sm:inline font-display text-[17px] font-semibold tracking-tight text-foreground whitespace-nowrap">
                 LLM Orchestrator
               </span>
             </Link>
-            <span className="hidden md:inline-block h-5 w-px bg-border" aria-hidden="true" />
+            <span className="hidden md:inline-block h-5 w-px bg-border shrink-0" aria-hidden="true" />
             <span
               title={isConnected ? 'Real-time event stream connected' : 'Real-time event stream disconnected'}
               className={cn(
-                'hidden sm:inline-flex items-center gap-1.5 font-mono text-[10px] font-medium uppercase tracking-[0.1em] px-2.5 py-0.5 rounded-sm border shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]',
+                'hidden sm:inline-flex items-center gap-1.5 font-mono text-[10px] font-medium uppercase tracking-[0.1em] px-2.5 py-0.5 rounded-sm border shadow-[inset_0_1px_0_rgba(255,255,255,0.3)] shrink-0',
                 isConnected
                   ? 'bg-success-bg border-success-border text-success-text'
-                  : 'bg-danger-bg border-danger-border text-danger-text'
+                  : 'bg-danger-bg border-danger-border text-danger-text',
               )}
             >
               <span
                 className={cn(
                   'w-1.5 h-1.5 rounded-full',
-                  isConnected ? 'bg-success-text animate-pulse' : 'bg-danger-text'
+                  isConnected ? 'bg-success-text animate-pulse' : 'bg-danger-text',
                 )}
               />
               {isConnected ? 'Live' : 'Offline'}
@@ -265,13 +356,14 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
 
           {/* Center Global Search trigger */}
           <button
+            ref={desktopSearchBtnRef}
             type="button"
-            onClick={() => setCmdOpen(true)}
+            onClick={() => openCommandPalette(desktopSearchBtnRef.current)}
             className="hidden lg:flex items-center justify-between gap-4 h-8 w-80 xl:w-[400px] px-3 rounded-md border border-input bg-background/80 hover:bg-card hover:border-border-strong text-xs text-muted-foreground transition-all shadow-[inset_0_1px_2px_rgba(25,23,20,0.04)]"
           >
             <span className="inline-flex items-center gap-2 truncate">
               <Search size={13} className="text-primary/80 shrink-0" />
-              <span className="truncate">Search pages, agents, ENV, help…</span>
+              <span className="truncate">Search pages, workflows, ENV, help…</span>
             </span>
             <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded-sm border border-border-strong/70 bg-card text-muted-foreground shadow-2xs shrink-0">
               ⌘K
@@ -279,12 +371,13 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
           </button>
 
           {/* Right Utilities */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
+              ref={mobileSearchBtnRef}
               type="button"
-              onClick={() => setCmdOpen(true)}
+              onClick={() => openCommandPalette(mobileSearchBtnRef.current)}
               aria-label="Open global search"
-              className="lg:hidden inline-flex items-center justify-center h-8 w-8 rounded-md border border-border bg-card text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
+              className="lg:hidden inline-flex items-center justify-center h-8 w-8 rounded-md border border-border bg-card text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors shrink-0"
             >
               <Search size={14} />
             </button>
@@ -292,13 +385,14 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
             <TokenUsagePopover />
 
             <button
+              ref={helpBtnRef}
               type="button"
-              onClick={() => openHelp('overview')}
+              onClick={() => openHelp('overview', helpBtnRef.current)}
               aria-label="Open help guide"
               title="Help & ENV reference (?)"
-              className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-secondary transition-all border border-border bg-card shadow-[var(--shadow-card)]"
+              className="inline-flex items-center justify-center gap-1.5 h-8 w-8 md:w-auto md:px-2.5 rounded-md text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-secondary transition-all border border-border bg-card shadow-[var(--shadow-card)] shrink-0"
             >
-              <HelpCircle size={13} className="text-primary" />
+              <HelpCircle size={13} className="text-primary shrink-0" />
               <span className="hidden md:inline">Help</span>
             </button>
 
@@ -307,18 +401,20 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
               onClick={toggleTheme}
               aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
               title={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
-              className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-secondary transition-all border border-border bg-card shadow-[var(--shadow-card)]"
+              className="inline-flex items-center justify-center gap-1.5 h-8 w-8 md:w-auto md:px-2.5 rounded-md text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-secondary transition-all border border-border bg-card shadow-[var(--shadow-card)] shrink-0"
             >
-              {theme === 'light' ? <Moon size={13} className="text-gold" /> : <Sun size={13} className="text-gold" />}
+              {theme === 'light' ? <Moon size={13} className="text-gold shrink-0" /> : <Sun size={13} className="text-gold shrink-0" />}
               <span className="hidden md:inline">{theme === 'light' ? 'Dark' : 'Light'}</span>
             </button>
 
-            {!['/', '/workflows', '/workflows/new'].includes(location.pathname) && (
+            {canAuthor && !['/', '/workflows', '/workflows/new'].includes(location.pathname) && (
               <Link
                 to="/workflows/new"
-                className="btn-primary inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all"
+                onClick={(e) => guardedNavigate('/workflows/new', e)}
+                aria-label="New workflow"
+                className="btn-primary inline-flex items-center justify-center gap-1.5 h-8 w-8 sm:w-auto sm:px-3.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all shrink-0"
               >
-                <Plus size={13} />
+                <Plus size={13} className="shrink-0" />
                 <span className="hidden sm:inline">New workflow</span>
               </Link>
             )}
@@ -328,8 +424,9 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
         {/* Tier 2: Horizontal Underline Navigation Rail with mobile scroll-fade hints */}
         <div className="relative bg-sidebar/85">
           <nav
+            ref={navRef}
             aria-label="Primary navigation"
-            className="px-4 sm:px-6 flex items-center gap-1 overflow-x-auto h-10"
+            className="px-3 sm:px-6 flex items-center gap-1 overflow-x-auto h-10"
           >
             {navItems.map((item) => {
               const active = isRouteActive(item.to);
@@ -337,11 +434,13 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
                 <Link
                   key={item.to}
                   to={item.to}
+                  onClick={(e) => guardedNavigate(item.to, e)}
+                  aria-current={active ? 'page' : undefined}
                   className={cn(
-                    'relative h-full inline-flex items-center gap-1.5 px-3 text-[12px] font-medium whitespace-nowrap transition-all shrink-0',
+                    'relative h-full inline-flex items-center gap-1.5 px-2.5 sm:px-3 text-[12px] font-medium whitespace-nowrap transition-all shrink-0',
                     active
                       ? 'text-foreground bg-primary-soft/55'
-                      : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50',
                   )}
                 >
                   <span className={cn('transition-colors', active ? 'text-primary' : 'text-muted-foreground')}>
@@ -370,7 +469,7 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
       </header>
 
       {/* Main Content — 100% edge-to-edge workspace with subtle ambient wash */}
-      <main className="flex-1 min-h-0 overflow-auto workspace-canvas flex flex-col">
+      <main id="main-content" tabIndex={-1} className="flex-1 min-h-0 overflow-auto workspace-canvas flex flex-col focus:outline-none">
         <WsContext.Provider value={{ isConnected, events, addListener }}>
           {storageMode === 'memory' && <InMemoryBanner />}
           <div className="flex-1 min-h-0 flex flex-col">{children}</div>

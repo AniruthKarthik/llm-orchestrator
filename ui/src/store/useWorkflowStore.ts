@@ -68,6 +68,7 @@ interface WorkflowState {
   metrics: MetricsData | null;
   metricsLoading: boolean;
   metricsError: string | null;
+  metricsLastUpdated: string | null;
 
   // Actions
   fetchWorkflows: () => Promise<void>;
@@ -86,6 +87,9 @@ const emptyResource = <T>(): ResourceState<T> => ({
   error: null,
 });
 
+// Shared in-flight promise so shell + Dashboard share one /metrics request (UI-22)
+let inflightMetrics: Promise<void> | null = null;
+
 export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   workflows: emptyResource<Workflow>(),
   providers: emptyResource<Provider>(),
@@ -94,6 +98,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   metrics: null,
   metricsLoading: false,
   metricsError: null,
+  metricsLastUpdated: null,
 
   fetchWorkflows: async () => {
     set((s) => ({ workflows: { ...s.workflows, isLoading: true, error: null } }));
@@ -140,14 +145,29 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   },
 
   fetchMetrics: async (signal) => {
-    if (get().metricsLoading || signal?.aborted) return;
+    if (signal?.aborted) return;
+    if (inflightMetrics) return inflightMetrics;
     set({ metricsLoading: true });
-    try {
-      const response = await api.get<MetricsData>('/metrics', { signal });
-      set({ metrics: response.data, metricsLoading: false, metricsError: null });
-    } catch (error) {
-      set((state) => ({ metricsLoading: false, metricsError: signal?.aborted ? state.metricsError : extractErrorMessage(error) }));
-    }
+    inflightMetrics = (async () => {
+      try {
+        const response = await api.get<MetricsData>('/metrics', { signal });
+        set({
+          metrics: response.data,
+          metricsLoading: false,
+          metricsError: null,
+          metricsLastUpdated: new Date().toLocaleTimeString(),
+        });
+      } catch (error) {
+        if (!signal?.aborted) {
+          set({ metricsLoading: false, metricsError: extractErrorMessage(error) });
+        } else {
+          set({ metricsLoading: false });
+        }
+      } finally {
+        inflightMetrics = null;
+      }
+    })();
+    return inflightMetrics;
   },
 
   createWorkflow: async (workflow) => {
@@ -186,8 +206,12 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
 
   executeWorkflow: async (id) => {
     try {
-      await api.post(`/workflows/${id}/execute`, {});
-      toast.success('Workflow execution started.');
+      const { data } = await api.post<{ runId?: string; status?: string }>(`/workflows/${id}/execute`, {});
+      const status = data?.status ?? 'QUEUED';
+      toast.success(
+        status === 'QUEUED' ? 'Workflow execution queued.' : 'Workflow execution started.',
+        data?.runId ? { label: 'Open run', to: `/executions?run=${encodeURIComponent(data.runId)}` } : undefined,
+      );
       return true;
     } catch (error: unknown) {
       const msg = extractErrorMessage(error);

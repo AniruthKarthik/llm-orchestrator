@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useRef, useState, type ReactNode } from 'react';
+import { useBlocker } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import { AlertTriangle, Loader2, X } from 'lucide-react';
 
@@ -30,6 +31,13 @@ export function DirtyGuardProvider({ children }: { children: ReactNode }) {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
 
+  // Block ALL router navigation (including browser Back/Forward & inline <Link>s) when dirty (UI-01)
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => {
+    const guard = guardRef.current;
+    if (!guard || !guard.isDirty()) return false;
+    return currentLocation.pathname !== nextLocation.pathname || currentLocation.search !== nextLocation.search;
+  });
+
   const registerGuard = useCallback((guard: DirtyGuardRegistration | null) => {
     guardRef.current = guard;
   }, []);
@@ -48,10 +56,16 @@ export function DirtyGuardProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const isRouterBlocked = blocker.state === 'blocked';
+  const open = pendingPrompt !== null || isRouterBlocked;
+  const dialogTitle = pendingPrompt?.title ?? 'Unsaved changes';
+  const dialogDescription = pendingPrompt?.description ?? 'You have unsaved edits to this workflow. Save before leaving, discard them, or stay on this page.';
+
   const handleStay = () => {
     if (saving) return;
     setSaveError('');
     setPendingPrompt(null);
+    if (blocker.state === 'blocked') blocker.reset();
   };
 
   const handleDiscard = () => {
@@ -60,20 +74,28 @@ export function DirtyGuardProvider({ children }: { children: ReactNode }) {
     guardRef.current?.discard?.();
     setSaveError('');
     setPendingPrompt(null);
-    action?.();
+    if (blocker.state === 'blocked') {
+      blocker.proceed();
+    } else {
+      action?.();
+    }
   };
 
   const handleSaveAndLeave = async () => {
     const guard = guardRef.current;
+    if (!guard) return;
     const action = pendingPrompt?.action;
-    if (!guard || !action) return;
     setSaving(true);
     setSaveError('');
     try {
       const ok = await guard.save();
       if (ok) {
         setPendingPrompt(null);
-        action();
+        if (blocker.state === 'blocked') {
+          blocker.proceed();
+        } else {
+          action?.();
+        }
       } else {
         setSaveError('Could not save changes. Fix the error and try again, or discard your edits.');
       }
@@ -83,8 +105,6 @@ export function DirtyGuardProvider({ children }: { children: ReactNode }) {
       setSaving(false);
     }
   };
-
-  const open = pendingPrompt !== null;
 
   return (
     <DirtyGuardContext.Provider value={{ registerGuard, confirmLeave }}>
@@ -102,10 +122,10 @@ export function DirtyGuardProvider({ children }: { children: ReactNode }) {
                   </span>
                   <div className="space-y-1">
                     <Dialog.Title className="font-display text-xl font-medium text-foreground leading-tight">
-                      {pendingPrompt?.title ?? 'Unsaved changes'}
+                      {dialogTitle}
                     </Dialog.Title>
                     <Dialog.Description className="text-xs text-muted-foreground leading-relaxed">
-                      {pendingPrompt?.description ?? 'You have unsaved edits to this workflow. Save before leaving, discard them, or stay on this page.'}
+                      {dialogDescription}
                     </Dialog.Description>
                   </div>
                 </div>

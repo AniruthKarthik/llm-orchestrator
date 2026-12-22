@@ -2,6 +2,8 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Shield, Cpu, Search, Users, Loader2, Plus, X, CheckCircle2, AlertCircle, Pencil } from 'lucide-react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
+import { useSession } from '@/context/SessionContext';
+import { getCapabilities } from '@/lib/permissions';
 import { PageHeader, ErrorAlert, EmptyState } from '@/components/ui/primitives';
 import { Skeleton } from '@/components/ui/Skeleton';
 import api from '@/api/client';
@@ -22,10 +24,10 @@ function agentTools(agent: Agent): string[] {
 }
 
 export default function AgentsPage() {
+  const { role: sessionRole } = useSession();
   const [searchParams, setSearchParams] = useSearchParams();
   const { agents, fetchAgents, providers, fetchProviders } = useWorkflowStore();
   const [search, setSearch] = useState('');
-  const [sessionRole, setSessionRole] = useState('');
   const [availableTools, setAvailableTools] = useState<ToolAction[]>([]);
   const [showForm, setShowForm] = useState(false);
 
@@ -47,16 +49,13 @@ export default function AgentsPage() {
     void fetchAgents();
     void fetchProviders();
     const controller = new AbortController();
-    api.get<{ role: string }>('/session', { signal: controller.signal })
-      .then(({ data }) => setSessionRole(data.role))
-      .catch(() => {});
     api.get<ToolAction[]>('/tools', { signal: controller.signal })
       .then(({ data }) => setAvailableTools(Array.isArray(data) ? data : []))
       .catch(() => {});
     return () => controller.abort();
   }, [fetchAgents, fetchProviders]);
 
-  const canManage = sessionRole === 'owner' || sessionRole === 'builder';
+  const canManage = !sessionRole || getCapabilities(sessionRole).canAuthor;
 
   useEffect(() => {
     if (canManage && searchParams.get('new') === '1') {

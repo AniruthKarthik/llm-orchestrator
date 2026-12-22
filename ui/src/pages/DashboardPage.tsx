@@ -1,6 +1,8 @@
-import { useEffect } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { useWsContext } from '@/context/WsContext';
+import { useSession } from '@/context/SessionContext';
+import { getCapabilities } from '@/lib/permissions';
 import {
   Activity,
   Loader2,
@@ -14,10 +16,11 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { formatDistanceToNow } from 'date-fns';
-import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip } from 'recharts';
 import { cn } from '@/lib/utils';
-import { PageHeader, StatusBadge, EmptyState } from '@/components/ui/primitives';
+import { PageHeader, StatusBadge, EmptyState, ErrorAlert } from '@/components/ui/primitives';
 import { Skeleton } from '@/components/ui/Skeleton';
+
+const TokenUsageChart = lazy(() => import('@/components/dashboard/TokenUsageChart'));
 
 function UtilizationBar({ used, limit }: { used: number; limit: number }) {
   if (!limit || limit <= 0) {
@@ -37,25 +40,38 @@ function UtilizationBar({ used, limit }: { used: number; limit: number }) {
 }
 
 export default function DashboardPage() {
-  const { workflows, agents, metrics, metricsLoading, fetchWorkflows, fetchAgents, fetchMetrics } = useWorkflowStore();
+  const {
+    workflows,
+    agents,
+    metrics,
+    metricsLoading,
+    metricsError,
+    metricsLastUpdated,
+    fetchWorkflows,
+    fetchAgents,
+    fetchMetrics,
+  } = useWorkflowStore();
   const { events } = useWsContext();
+  const { role } = useSession();
+  const canAuthor = !role || getCapabilities(role).canAuthor;
 
   useEffect(() => {
-    fetchWorkflows();
-    fetchAgents();
-    fetchMetrics();
+    void fetchWorkflows();
+    void fetchAgents();
+    void fetchMetrics();
   }, [fetchWorkflows, fetchAgents, fetchMetrics]);
 
+  const metricsUnavailable = !metrics && Boolean(metricsError);
   const activeWf = metrics?.activeWorkflows ?? workflows.data.filter((w) => w.status === 'RUNNING').length;
   const totalWf = metrics?.totalWorkflows ?? 0;
   const completedWf = metrics?.completedWorkflows ?? 0;
   const failedWf = metrics?.failedWorkflows ?? 0;
 
   const ledgerStats = [
-    { to: '/executions', label: 'Active Workflows', value: activeWf, note: 'executing now', icon: <Activity size={13} />, accent: 'text-info-text bg-info-bg border-info-border', topBar: 'bg-info-text' },
-    { to: '/queues', label: 'Tasks in Queue', value: metrics?.tasksInQueue ?? 0, note: 'pending & running', icon: <Clock size={13} />, accent: 'text-warning-text bg-warning-bg border-warning-border', topBar: 'bg-gold' },
-    { to: '/agents', label: 'Published Agents', value: agents.data.length, note: 'catalog specialists', icon: <Package size={13} />, accent: 'text-primary bg-accent border-primary/25', topBar: 'bg-primary' },
-    { to: '/providers', label: 'Providers Online', value: metrics?.providersOnline ?? 0, note: 'configured adapters', icon: <GitBranch size={13} />, accent: 'text-success-text bg-success-bg border-success-border', topBar: 'bg-success-text' },
+    { to: '/executions', label: 'Active Workflows', value: metricsUnavailable ? '—' : activeWf, note: metricsUnavailable ? 'unavailable' : 'executing now', icon: <Activity size={13} />, accent: 'text-info-text bg-info-bg border-info-border', topBar: 'bg-info-text' },
+    { to: '/queues', label: 'Tasks in Queue', value: metricsUnavailable || !metrics ? '—' : metrics.tasksInQueue, note: metricsUnavailable ? 'unavailable' : 'pending & running', icon: <Clock size={13} />, accent: 'text-warning-text bg-warning-bg border-warning-border', topBar: 'bg-gold' },
+    { to: '/agents', label: 'Registered Agents', value: agents.error ? '—' : agents.data.length, note: agents.error ? 'unavailable' : 'catalog & runtime', icon: <Package size={13} />, accent: 'text-primary bg-accent border-primary/25', topBar: 'bg-primary' },
+    { to: '/providers', label: 'Providers Online', value: metricsUnavailable || !metrics ? '—' : metrics.providersOnline, note: metricsUnavailable ? 'unavailable' : 'configured adapters', icon: <GitBranch size={13} />, accent: 'text-success-text bg-success-bg border-success-border', topBar: 'bg-success-text' },
     { to: '/executions', label: 'Session Events', value: events.length, note: 'streamed live', icon: <AlertTriangle size={13} />, accent: 'text-foreground bg-secondary border-border-strong/60', topBar: 'bg-border-strong' },
   ];
 
@@ -73,11 +89,11 @@ export default function DashboardPage() {
   const failDash = (failedRatio / 100) * circumference;
 
   return (
-    <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto space-y-8 animate-rise">
+    <div className="px-4 sm:px-8 py-6 sm:py-7 max-w-[1440px] w-full mx-auto space-y-6 sm:space-y-8 animate-rise">
       <PageHeader
         eyebrow="WORKSPACE / COMMAND CENTER"
         title="Overview"
-        description="A calm operational ledger of active pipelines, daily budgets, and live workspace activity."
+        description={`A calm operational ledger of active pipelines, daily budgets, and live workspace activity.${metricsLastUpdated ? ` Last updated ${metricsLastUpdated}.` : ''}`}
         actions={
           <>
             {metricsLoading && <Loader2 size={14} className="animate-spin text-muted-foreground mr-1" />}
@@ -87,24 +103,34 @@ export default function DashboardPage() {
             >
               Inspect executions
             </Link>
-            <Link
-              to="/workflows/new"
-              className="btn-primary inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all"
-            >
-              <Plus size={13} /> New workflow
-            </Link>
+            {canAuthor && (
+              <Link
+                to="/workflows/new"
+                className="btn-primary inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all"
+              >
+                <Plus size={13} /> New workflow
+              </Link>
+            )}
           </>
         }
       />
 
-      {/* Elevated Clickable Typographic Folio Ledger */}
+      {metricsError && (
+        <ErrorAlert
+          title={metrics ? 'Metrics refresh failed — showing last known values' : 'Metrics unavailable'}
+          message={metricsError}
+          onRetry={() => void fetchMetrics()}
+        />
+      )}
+
+      {/* Elevated Clickable Typographic Folio Ledger (compact on phones — UI-18) */}
       <section aria-label="Key metrics" className="editorial-card-static overflow-hidden">
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-border">
           {ledgerStats.map((stat) => (
             <Link
               key={stat.label}
               to={stat.to}
-              className="group relative px-5 py-5 flex flex-col justify-between gap-3 hover:bg-secondary/40 transition-colors"
+              className="group relative px-4 py-3.5 sm:px-5 sm:py-5 flex flex-col justify-between gap-2 sm:gap-3 hover:bg-secondary/40 transition-colors"
             >
               <span aria-hidden="true" className={cn('absolute top-0 inset-x-0 h-[2px] opacity-0 group-hover:opacity-100 transition-opacity', stat.topBar)} />
               <div className="flex items-center justify-between gap-2">
@@ -116,9 +142,9 @@ export default function DashboardPage() {
                 </span>
               </div>
               {metricsLoading && !metrics ? (
-                <Skeleton className="h-10 w-16" />
+                <Skeleton className="h-8 sm:h-10 w-16" />
               ) : (
-                <span className="font-display text-[42px] font-medium text-foreground tabular-nums leading-none tracking-[-0.03em]">
+                <span className="font-display text-[30px] sm:text-[42px] font-medium text-foreground tabular-nums leading-none tracking-[-0.03em]">
                   {stat.value}
                 </span>
               )}
@@ -385,24 +411,9 @@ export default function DashboardPage() {
                       {(metrics.tokenUsage?.totalTokens ?? 0).toLocaleString()} total tokens
                     </span>
                   </div>
-                  <div className="h-44 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={modelChartData} margin={{ top: 6, right: 8, bottom: 0, left: 0 }}>
-                        <XAxis dataKey="name" tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }} axisLine={{ stroke: 'var(--border)' }} tickLine={false} />
-                        <YAxis tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }} axisLine={false} tickLine={false} width={44} />
-                        <Tooltip
-                          contentStyle={{
-                            backgroundColor: 'var(--popover)',
-                            borderColor: 'var(--border-strong)',
-                            borderRadius: '0.375rem',
-                            fontSize: '11px',
-                            color: 'var(--foreground)',
-                          }}
-                        />
-                        <Bar dataKey="tokens" fill="var(--primary)" radius={[3, 3, 0, 0]} maxBarSize={48} />
-                      </BarChart>
-                    </ResponsiveContainer>
-                  </div>
+                  <Suspense fallback={<Skeleton className="h-44 w-full" />}>
+                    <TokenUsageChart data={modelChartData} />
+                  </Suspense>
                 </div>
               )}
             </section>

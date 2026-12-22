@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Upload, File as FileIcon } from 'lucide-react';
 import { ErrorAlert } from '@/components/ui/primitives';
+import { useSession } from '@/context/SessionContext';
+import { getCapabilities } from '@/lib/permissions';
 import api from '@/api/client';
 
 interface WorkspaceFile {
@@ -13,19 +15,17 @@ interface WorkspaceFile {
 }
 
 export function WorkspaceFiles() {
+  const { role } = useSession();
+  const canWrite = !role || getCapabilities(role).canAuthor;
   const [files, setFiles] = useState<WorkspaceFile[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [canWrite, setCanWrite] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
     api.get<WorkspaceFile[]>('/files', { signal: controller.signal })
       .then(({ data }) => setFiles(data))
       .catch(err => { if (!controller.signal.aborted) setError(err.message); });
-    api.get<{ role: string }>('/session', { signal: controller.signal })
-      .then(({ data }) => setCanWrite(['owner', 'builder'].includes(data.role)))
-      .catch(() => {});
     return () => controller.abort();
   }, []);
 

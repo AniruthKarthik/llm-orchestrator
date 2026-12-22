@@ -94,9 +94,9 @@ async function runU01(browser, base) {
   await page.getByRole('button', { name: 'Check' }).click();
   await page.getByText('PENDING', { exact: true }).waitFor();
 
-  // Verify revocation recovery banner (real backend state).
-  page.once('dialog', (dialog) => dialog.accept());
+  // Verify revocation recovery banner (real backend state) via Radix ConfirmDialog.
   await page.getByRole('button', { name: 'Revoke' }).click();
+  await page.getByRole('button', { name: 'Revoke grant' }).click();
   await page.getByText('REVOKED', { exact: true }).waitFor();
   await page.getByText(/Grant revoked or credential missing\. Click Reconnect/).waitFor();
 
@@ -279,8 +279,8 @@ async function runU01(browser, base) {
 
   await rPage.goto(base + '/executions?run=' + encodeURIComponent(execRes.runId));
   await rPage.getByText(/Your role \(reader\) is read-only for approvals/).waitFor();
-  await rPage.getByRole('button', { name: 'Approve', exact: true }).click();
-  await rPage.getByText('role does not allow this operation', { exact: true }).waitFor();
+  assert.equal(await rPage.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
+  await api(rPage, '/workflows/u01-wf/tasks/task-1/approve', { method: 'POST', status: 403, data: {} });
 
   await api(rPage, '/workflows/validate', { method: 'POST', status: 403, data: { name: 'x', tasks: [] } });
   await api(rPage, '/triggers/trg-u01/test', { method: 'POST', status: 403, data: {} });

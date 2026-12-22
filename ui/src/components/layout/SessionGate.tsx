@@ -1,38 +1,62 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Layers, Lock, Sun, Moon, AlertCircle, Loader2, ShieldCheck } from 'lucide-react';
 import { useTheme } from '@/hooks/useTheme';
+import { SessionContext, type SessionInfo } from '@/context/SessionContext';
 import api, { setCSRFToken } from '@/api/client';
 
-interface Session {
+interface SessionResponse {
   authenticated: boolean;
+  role?: string;
+  memberId?: string;
+  workspaceId?: string;
+  membersEnabled?: boolean;
+  composeEditing?: boolean;
   csrfToken: string;
   ssoEnabled: boolean;
 }
 
 export function SessionGate({ children }: { children: ReactNode }) {
-  const [authenticated, setAuthenticated] = useState<boolean | null>(null);
+  const [session, setSession] = useState<SessionInfo>({
+    authenticated: false,
+    role: '',
+    memberId: '',
+    workspaceId: 'default',
+    membersEnabled: false,
+    composeEditing: false,
+    csrfToken: '',
+    ssoEnabled: false,
+  });
+  const [loaded, setLoaded] = useState(false);
   const [key, setKey] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [ssoEnabled, setSSOEnabled] = useState(false);
   const { theme, toggleTheme } = useTheme();
 
   useEffect(() => {
     const controller = new AbortController();
     const expired = () => {
       setCSRFToken('');
-      setAuthenticated(false);
+      setSession((prev) => ({ ...prev, authenticated: false, role: '', csrfToken: '' }));
     };
     window.addEventListener('orchestrator:session-expired', expired);
-    api.get<Session>('/session', { signal: controller.signal }).then(({ data }) => {
+    api.get<SessionResponse>('/session', { signal: controller.signal }).then(({ data }) => {
       if (controller.signal.aborted) return;
       setCSRFToken(data.csrfToken);
-      setSSOEnabled(data.ssoEnabled);
-      setAuthenticated(data.authenticated);
+      setSession({
+        authenticated: data.authenticated,
+        role: data.role ?? '',
+        memberId: data.memberId ?? '',
+        workspaceId: data.workspaceId ?? 'default',
+        membersEnabled: Boolean(data.membersEnabled),
+        composeEditing: Boolean(data.composeEditing),
+        csrfToken: data.csrfToken,
+        ssoEnabled: data.ssoEnabled,
+      });
+      setLoaded(true);
     }).catch((err: unknown) => {
       if (controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : 'Unable to reach the server');
-      setAuthenticated(false);
+      setLoaded(true);
     });
     return () => {
       controller.abort();
@@ -45,10 +69,19 @@ export function SessionGate({ children }: { children: ReactNode }) {
     setBusy(true);
     setError('');
     try {
-      const { data } = await api.post<Session>('/session', { apiKey: key });
+      const { data } = await api.post<SessionResponse>('/session', { apiKey: key });
       setCSRFToken(data.csrfToken);
       setKey('');
-      setAuthenticated(data.authenticated);
+      setSession({
+        authenticated: data.authenticated,
+        role: data.role ?? '',
+        memberId: data.memberId ?? '',
+        workspaceId: data.workspaceId ?? 'default',
+        membersEnabled: Boolean(data.membersEnabled),
+        composeEditing: Boolean(data.composeEditing),
+        csrfToken: data.csrfToken,
+        ssoEnabled: data.ssoEnabled,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign-in failed');
     } finally {
@@ -56,8 +89,14 @@ export function SessionGate({ children }: { children: ReactNode }) {
     }
   }
 
-  if (authenticated) return children;
-  if (authenticated === null) {
+  if (session.authenticated) {
+    return (
+      <SessionContext.Provider value={session}>
+        {children}
+      </SessionContext.Provider>
+    );
+  }
+  if (!loaded) {
     return (
       <main className="min-h-screen flex flex-col items-center justify-center gap-3 bg-background text-muted-foreground p-6" role="status">
         <Loader2 size={20} className="animate-spin text-primary" />
@@ -88,7 +127,7 @@ export function SessionGate({ children }: { children: ReactNode }) {
             </div>
             <div className="font-display text-lg font-medium tracking-tight text-[#fdfbf7]">LLM Orchestrator</div>
           </div>
-          <span className="font-mono text-[9.5px] uppercase tracking-[0.16em] text-[#e5c68f] border border-[#e5c68f]/35 bg-[#e5c68f]/10 px-2.5 py-1 rounded-sm">
+          <span className="font-mono text-[10px] uppercase tracking-[0.16em] text-[#e5c68f] border border-[#e5c68f]/35 bg-[#e5c68f]/10 px-2.5 py-1 rounded-sm">
             Control Plane
           </span>
         </div>
@@ -103,22 +142,16 @@ export function SessionGate({ children }: { children: ReactNode }) {
               Quiet precision for multi-agent pipelines that cannot fail silently.
             </h2>
             <p className="text-[14px] leading-relaxed text-[#d2e4dd] max-w-md">
-              Compose deterministic DAGs, gate sensitive actions behind attributable approvals, route across hosted or local models, and recover cleanly from every interruption.
+              Compose deterministic DAGs, gate sensitive actions behind attributable approvals, route across hosted or local models, and resume interrupted runs from saved checkpoints.
             </p>
           </div>
 
-          {/* Rich architectural DAG schematic */}
           <div className="rounded-md border border-[#f3efe6]/15 bg-[#071f1a]/45 backdrop-blur-sm p-5 shadow-[0_20px_50px_-24px_rgba(0,0,0,0.65)] max-w-md">
-            <div className="flex items-center justify-between font-mono text-[9px] uppercase tracking-[0.16em] text-[#9ecab9] mb-3.5">
+            <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.16em] text-[#9ecab9] mb-3.5">
               <span>Execution Schematic</span>
               <span className="text-[#e5c68f]">3 stages · gated</span>
             </div>
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 420 96"
-              className="w-full h-24"
-              fill="none"
-            >
+            <svg aria-hidden="true" viewBox="0 0 420 96" className="w-full h-24" fill="none">
               <path d="M84 48 H144" stroke="#7ec7b0" strokeWidth="1.5" strokeDasharray="4 4" />
               <path d="M250 48 C274 48 274 22 298 22" stroke="#7ec7b0" strokeWidth="1.5" />
               <path d="M250 48 C274 48 274 74 298 74" stroke="#e5c68f" strokeWidth="1.5" strokeDasharray="3 3" />
@@ -182,12 +215,12 @@ export function SessionGate({ children }: { children: ReactNode }) {
                 Sign in to Orchestrator
               </h1>
               <p className="text-[13px] text-muted-foreground leading-relaxed">
-                Enter your workspace API key{ssoEnabled ? ' or authenticate via your identity provider' : ''} to open the control room.
+                Enter your workspace API key{session.ssoEnabled ? ' or authenticate via your identity provider' : ''} to open the control room.
               </p>
             </div>
 
             <form onSubmit={signIn} className="space-y-5">
-              {ssoEnabled && (
+              {session.ssoEnabled && (
                 <>
                   <a
                     className="w-full h-10 inline-flex items-center justify-center gap-2 rounded-md border border-border-strong bg-secondary/40 px-3 text-sm font-medium text-foreground hover:bg-secondary transition-colors"
@@ -205,7 +238,7 @@ export function SessionGate({ children }: { children: ReactNode }) {
               )}
 
               <label className="block space-y-2 text-sm">
-                <span className="font-mono text-[10.5px] uppercase tracking-[0.1em] text-muted-foreground flex items-center gap-1.5">
+                <span className="font-mono text-[11px] uppercase tracking-[0.1em] text-muted-foreground flex items-center gap-1.5">
                   <Lock size={11} className="text-gold" />
                   API key
                 </span>
@@ -237,7 +270,7 @@ export function SessionGate({ children }: { children: ReactNode }) {
               </button>
             </form>
 
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 font-mono text-[9.5px] text-muted-foreground tracking-wide border-t border-border pt-4">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 font-mono text-[10px] text-muted-foreground tracking-wide border-t border-border pt-4">
               <span>HttpOnly session</span>
               <span className="text-gold">·</span>
               <span>CSRF protected</span>

@@ -1,71 +1,50 @@
 # LLM Orchestrator: UI
 
-The frontend for LLM Orchestrator is a modern, reactive web application designed for visualizing, building, and monitoring AI workflows.
-
----
+The Atelier Control Room frontend for LLM Orchestrator — a light-first, dark-second React/TypeScript web application for authoring, validating, governing, and monitoring multi-agent DAG workflows, reusable templates, and standalone published apps.
 
 ## Tech Stack
 
-- **Framework:** [React](https://reactjs.org/) (TypeScript)
-- **Build Tool:** [Vite](https://vitejs.dev/)
-- **State Management:** [Zustand](https://github.com/pmndrs/zustand)
-- **Workflow Visualization:** [React Flow](https://reactflow.dev/)
-- **Styling:** Vanilla CSS (for maximum control and performance)
-- **Icons:** Custom SVG sprites
-
----
+- **Framework:** React 19 + TypeScript (strict)
+- **Build Tool:** Vite 8
+- **Styling & Theme:** Tailwind CSS v4, Atelier design tokens (warm archival paper light / midnight slate dark), bundled offline `@fontsource/fraunces`, `@fontsource/ibm-plex-sans`, and `@fontsource/ibm-plex-mono`
+- **Graph & Data Visualization:** `@xyflow/react` (strict directed DAG builder), `recharts`
+- **Primitives & Icons:** `@radix-ui/react-dialog`, `lucide-react`, `date-fns`
+- **State & Realtime:** Zustand (`useWorkflowStore`), shared `SessionContext`, `DirtyGuardContext`, and WebSocket (`/api/v1/ws`)
 
 ## Project Structure
 
-- `src/api`: Axios client and API service definitions.
-- `src/components/builder`: Components specific to the Workflow Builder (e.g., custom Task nodes).
-- `src/components/ui`: Reusable UI primitives (Buttons, Modals, Toasts).
-- `src/context`: React Context providers (e.g., for WebSocket management).
-- `src/hooks`: Custom React hooks for data fetching, theme management, and WebSocket events.
-- `src/pages`: Top-level page components (Builder, Dashboard, Executions).
-- `src/store`: Zustand stores for global state (Workflows, Config, Notifications).
+- `src/api`: Axios client (`client.ts`) with CSRF header management and normalized server errors.
+- `src/components/builder`: `TaskNode.tsx` and extracted `TaskInspector.tsx` (explicit named-agent precedence, typed `file.create` inputs, JSON input/options editors, keyboard/touch dependency checklist).
+- `src/components/layout`: `SessionGate.tsx`, dual-tier `DashboardLayout.tsx`, `CommandPalette.tsx` (with debounced server-side workflow search), `HelpModal.tsx`, `ThemeProvider.tsx`.
+- `src/components/ui`: Editorial primitives (`StatusBadge`, `PageHeader`, `ErrorAlert`, `EmptyState`), `ConfirmDialog`, `Skeleton`, `InMemoryBanner`, `Toaster`, `ErrorBoundary`.
+- `src/context`: `SessionContext`, `DirtyGuardContext`, `ThemeContext`, `WsContext`.
+- `src/lib`: Pure, unit-tested helpers (`workflowGraph.ts`, `executionEvents.ts`, `permissions.ts`, `downloadArtifact.ts`, `searchCatalog.ts`, `status.ts`).
+- `src/pages`: Dashboard, Workflows, WorkflowBuilder, Templates & Published Apps, PublishedApp (standalone shell with zero operator chrome), Executions & ExecutionHistory, Queues, Agents, Providers, Artifacts, Config (Settings), NotFound.
 
----
+## Development & Verification
 
-## Development
-
-### Prerequisites
-- **Node.js:** 22.18+ on the Node 22 release line
-- **npm:** Use the version bundled with Node.js.
-
-### Setup
-1.  **Install Dependencies:**
-    ```bash
-    npm ci
-    ```
-
-2.  **Start Development Server:**
-    ```bash
-    npm run dev
-    ```
-    The UI will be available at `http://localhost:5173`. By default, it expects the backend API to be running at `http://localhost:8080`.
-
-### Production Build
 ```bash
+cd ui
+npm ci
+npm run lint
+npx tsc -b --noEmit
+node --test tests/*.test.mjs
 npm run build
 ```
-The build artifacts will be located in the `dist/` directory, which can be served by the Go backend or any static web server.
 
----
+### Browser Suites (requires Go + Playwright Chromium)
 
-The standalone UI image proxies API and WebSocket requests to `orchestrator:8080`. Run it on a container network where the Go server has the DNS name or alias `orchestrator`.
+Each suite launches a disposable loopback `browser_smoke` server in memory mode with synthetic fixtures and no external credentials:
 
-## Real-time Updates
+```bash
+npm run test:browser          # Core workflow, approval, rejection, artifacts, files
+npm run test:browser:u01      # Connector connect/revoke/refresh, agents, builder, triggers, RBAC
+npm run test:browser:u03      # Pinned template app publish, standalone shell, download policy, revoke
+node smoke/alignment-check.mjs # Alignment regressions (UI-01..UI-21, mobile layout, focus restore)
+```
 
-The UI integrates with the backend via WebSockets (`/api/v1/ws`). This allows the application to:
-- Receive live updates on task status (e.g., transition from `PENDING` to `RUNNING` to `COMPLETED`).
-- Stream logs and execution events directly to the dashboard.
-- Update token usage metrics in real-time.
+## Notes
 
----
-
-## Design Principles
-
-- **Clarity:** Workflows should be easy to read and navigate, even as they grow in complexity.
-- **Responsiveness:** Immediate visual feedback for all user actions (node dragging, execution triggers).
-- **Aesthetics:** A modern, clean look that emphasizes the structured nature of DAGs.
+- All API calls use relative `/api/v1` paths (proxied by Vite in dev, or nginx `orchestrator:8080` in the standalone container).
+- Role-aware UI affordances mirror `internal/api/members.go`; backend RBAC remains the authority.
+- Workflow status chips reflect the currently loaded page (`On this page`) because `GET /api/v1/workflows` currently supports `after`, `search`, and `limit` cursor paging without a server-side `status` filter.

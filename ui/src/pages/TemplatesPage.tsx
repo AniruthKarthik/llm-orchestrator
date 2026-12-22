@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { Package, Download, Upload, RotateCcw, ArrowUpCircle, Pin, PinOff, CheckCircle2, Play, Globe, Ban } from 'lucide-react';
+import { Package, Download, Upload, RotateCcw, ArrowUpCircle, Pin, PinOff, CheckCircle2, Play, Globe, Ban, ShieldAlert, Eye } from 'lucide-react';
 import { PageHeader, StatusBadge, ErrorAlert } from '@/components/ui/primitives';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import { useSession } from '@/context/SessionContext';
+import { getCapabilities } from '@/lib/permissions';
 import api from '@/api/client';
 
 interface ConnectionReq {
@@ -72,9 +75,28 @@ interface PublishedApp {
   status: string;
 }
 
+interface AppReleaseSummary {
+  slug: string;
+  releaseVersion: number;
+  templateId: string;
+  templateVersion: number;
+  workflowId: string;
+  allowedInputs?: Record<string, FieldSpec>;
+  allowedOutputs?: string[];
+  allowArtifacts: boolean;
+  allowFiles: boolean;
+  createdBy?: string;
+  createdAt: string;
+}
+
 const field = 'rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors';
 
 export default function TemplatesPage() {
+  const { role: sessionRole } = useSession();
+  const caps = getCapabilities(sessionRole);
+  const canAuthor = !sessionRole || caps.canAuthor;
+  const canInstantiate = !sessionRole || caps.canInstantiate;
+
   const [heads, setHeads] = useState<TemplateHead[]>([]);
   const [versions, setVersions] = useState<TemplateVersion[]>([]);
   const [instances, setInstances] = useState<TemplateInstance[]>([]);
@@ -85,8 +107,16 @@ export default function TemplatesPage() {
   const [appMode, setAppMode] = useState<'form' | 'chat' | 'report'>('form');
   const [appInstId, setAppInstId] = useState('');
   const [appOutputs, setAppOutputs] = useState('');
+  const [appAllowArtifacts, setAppAllowArtifacts] = useState(false);
+  const [appAllowFiles, setAppAllowFiles] = useState(false);
+  const [appRotateToken, setAppRotateToken] = useState(false);
+  const [inspectedApp, setInspectedApp] = useState<{ slug: string; releases: AppReleaseSummary[] } | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<
+    | { kind: 'revoke'; slug: string }
+    | { kind: 'rollback'; slug: string }
+    | null
+  >(null);
   const [issuedToken, setIssuedToken] = useState<{ slug: string; token: string } | null>(null);
-  const [sessionRole, setSessionRole] = useState('');
   const [error, setError] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
   const [busy, setBusy] = useState(false);
@@ -99,19 +129,17 @@ export default function TemplatesPage() {
 
   const load = useCallback(async () => {
     try {
-      const [tplRes, instRes, connRes, appsRes, sessRes] = await Promise.all([
+      const [tplRes, instRes, connRes, appsRes] = await Promise.all([
         api.get<{ heads: TemplateHead[]; versions: TemplateVersion[] }>('/templates'),
         api.get<TemplateInstance[]>('/template-instances'),
         api.get<ConnectorOption[]>('/connectors').catch(() => ({ data: [] })),
         api.get<PublishedApp[]>('/published-apps').catch(() => ({ data: [] })),
-        api.get<{ role: string }>('/session'),
       ]);
       setHeads(Array.isArray(tplRes.data?.heads) ? tplRes.data.heads : []);
       setVersions(Array.isArray(tplRes.data?.versions) ? tplRes.data.versions : []);
       setInstances(Array.isArray(instRes.data) ? instRes.data : []);
       setConnectors(Array.isArray(connRes.data) ? connRes.data : []);
       setApps(Array.isArray(appsRes.data) ? appsRes.data : []);
-      setSessionRole(sessRes.data?.role ?? '');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load templates');
     }
@@ -120,9 +148,6 @@ export default function TemplatesPage() {
   useEffect(() => {
     queueMicrotask(() => void load());
   }, [load]);
-
-  const canAuthor = sessionRole === 'owner' || sessionRole === 'builder';
-  const canInstantiate = sessionRole === 'owner' || sessionRole === 'builder' || sessionRole === 'operator';
 
   const runAction = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -215,6 +240,22 @@ export default function TemplatesPage() {
       setStatusMsg(`Upgraded ${inst.workflowId} to version ${data.instance.templateVersion}.`);
     });
 
+  const inspectAppReleases = async (slug: string) => {
+    if (inspectedApp?.slug === slug) {
+      setInspectedApp(null);
+      return;
+    }
+    setError('');
+    try {
+      const { data } = await api.get<{ app: PublishedApp; releases: AppReleaseSummary[] }>(
+        `/published-apps/${encodeURIComponent(slug)}`,
+      );
+      setInspectedApp({ slug, releases: Array.isArray(data?.releases) ? data.releases : [] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load app release policy.');
+    }
+  };
+
   const publishApp = (e: FormEvent) => {
     e.preventDefault();
     void runAction(async () => {
@@ -225,6 +266,9 @@ export default function TemplatesPage() {
         mode: appMode,
         templateInstanceId: appInstId,
         allowedOutputs: allowedOutputs.length > 0 ? allowedOutputs : undefined,
+        allowArtifacts: appAllowArtifacts,
+        allowFiles: appAllowFiles,
+        rotateToken: appRotateToken,
       });
       if (data.appToken) {
         setIssuedToken({ slug: data.app.slug, token: data.appToken });
@@ -233,20 +277,37 @@ export default function TemplatesPage() {
       setAppSlug('');
       setAppTitle('');
       setAppOutputs('');
+      setAppAllowArtifacts(false);
+      setAppAllowFiles(false);
+      setAppRotateToken(false);
     });
   };
 
-  const rollbackApp = (slug: string) =>
-    runAction(async () => {
-      const { data } = await api.post<PublishedApp>(`/published-apps/${encodeURIComponent(slug)}/rollback`, { targetVersion: 0 });
-      setStatusMsg(`Rolled back app "${slug}" to release v${data.activeVersion}.`);
-    });
+  const executeConfirmedAppAction = () => {
+    if (!pendingConfirm) return;
+    const action = pendingConfirm;
+    setPendingConfirm(null);
+    if (action.kind === 'rollback') {
+      void runAction(async () => {
+        const { data } = await api.post<PublishedApp>(
+          `/published-apps/${encodeURIComponent(action.slug)}/rollback`,
+          { targetVersion: 0 },
+        );
+        setStatusMsg(`Rolled back app "${action.slug}" to release v${data.activeVersion}.`);
+      });
+    } else {
+      void runAction(async () => {
+        await api.post(`/published-apps/${encodeURIComponent(action.slug)}/revoke`);
+        setStatusMsg(`Revoked app "${action.slug}". Its access key no longer works.`);
+      });
+    }
+  };
 
-  const revokeApp = (slug: string) =>
-    runAction(async () => {
-      await api.post(`/published-apps/${encodeURIComponent(slug)}/revoke`);
-      setStatusMsg(`Revoked app "${slug}". Its access key no longer works.`);
-    });
+  const selectedInstance = instances.find((i) => i.id === appInstId);
+  const selectedTemplateVer = selectedInstance
+    ? versions.find((v) => v.id === selectedInstance.templateId && v.version === selectedInstance.templateVersion)
+    : undefined;
+  const existingAppMatch = apps.find((a) => a.slug === appSlug.trim());
 
   const grouped = new Map<string, TemplateVersion[]>();
   for (const v of versions) {
@@ -501,42 +562,143 @@ export default function TemplatesPage() {
                   </div>
                   <div className="text-muted-foreground font-mono text-[11px]">Template: {app.templateId}</div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void inspectAppReleases(app.slug)}
+                    className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 font-medium hover:bg-secondary"
+                  >
+                    <Eye size={12} /> {inspectedApp?.slug === app.slug ? 'Hide policy' : 'Policy'}
+                  </button>
                   <a href={`/apps/${encodeURIComponent(app.slug)}`} target="_blank" rel="noreferrer" className="rounded-md border border-border bg-card px-2.5 py-1 font-medium hover:bg-secondary">
                     Open app
                   </a>
                   {canAuthor && app.previousVersion ? (
-                    <button type="button" disabled={busy} onClick={() => void rollbackApp(app.slug)} className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 font-medium hover:bg-secondary">
+                    <button type="button" disabled={busy} onClick={() => setPendingConfirm({ kind: 'rollback', slug: app.slug })} className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 font-medium hover:bg-secondary">
                       <RotateCcw size={12} /> Rollback
                     </button>
                   ) : null}
                   {canInstantiate && app.status === 'ACTIVE' && (
-                    <button type="button" disabled={busy} onClick={() => void revokeApp(app.slug)} className="inline-flex items-center gap-1 rounded-md border border-danger-border bg-danger-bg px-2.5 py-1 font-medium text-danger-text hover:opacity-90">
+                    <button type="button" disabled={busy} onClick={() => setPendingConfirm({ kind: 'revoke', slug: app.slug })} className="inline-flex items-center gap-1 rounded-md border border-danger-border bg-danger-bg px-2.5 py-1 font-medium text-danger-text hover:opacity-90">
                       <Ban size={12} /> Revoke
                     </button>
                   )}
                 </div>
+                {inspectedApp?.slug === app.slug && (
+                  <div className="w-full mt-2 rounded-md border border-border bg-muted/30 p-3 space-y-2">
+                    <div className="font-semibold text-foreground">Release history &amp; exposure policy</div>
+                    {inspectedApp.releases.length === 0 ? (
+                      <p className="text-muted-foreground">No release records found.</p>
+                    ) : (
+                      <ul className="space-y-1.5">
+                        {inspectedApp.releases.map((rel) => (
+                          <li key={rel.releaseVersion} className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-muted-foreground">
+                            <span className="font-semibold text-foreground">v{rel.releaseVersion}</span>
+                            <span>{rel.templateId}@v{rel.templateVersion}</span>
+                            <span>artifacts: {rel.allowArtifacts ? 'allowed' : 'off'}</span>
+                            <span>files: {rel.allowFiles ? 'allowed' : 'off'}</span>
+                            <span>outputs: {rel.allowedOutputs?.length ? rel.allowedOutputs.join(', ') : 'default allowlist'}</span>
+                            {canAuthor && rel.releaseVersion === app.activeVersion && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const matchInst = instances.find((i) => i.workflowId === rel.workflowId && i.pinned);
+                                  setAppSlug(app.slug);
+                                  setAppTitle(app.title);
+                                  setAppMode(app.mode);
+                                  if (matchInst) setAppInstId(matchInst.id);
+                                  setAppOutputs((rel.allowedOutputs ?? []).join(', '));
+                                  setAppAllowArtifacts(Boolean(rel.allowArtifacts));
+                                  setAppAllowFiles(Boolean(rel.allowFiles));
+                                  setAppRotateToken(false);
+                                }}
+                                className="ml-auto font-sans text-[11px] text-primary hover:underline font-medium"
+                              >
+                                Pre-fill new release
+                              </button>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
               </div>
             ))}
           </div>
         )}
         {canAuthor && instances.some((i) => i.pinned) && (
-          <form onSubmit={publishApp} className="rounded-xl border border-border bg-card p-5 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-            <input required pattern="[a-z0-9][a-z0-9-]{1,63}" placeholder="App slug (e.g. weekly-brief)" aria-label="App slug" value={appSlug} onChange={(e) => setAppSlug(e.target.value)} className={field} />
-            <input required placeholder="App title" aria-label="App title" value={appTitle} onChange={(e) => setAppTitle(e.target.value)} className={field} />
-            <select required value={appInstId} onChange={(e) => setAppInstId(e.target.value)} aria-label="Pinned template instance" className={field}>
-              <option value="">Select pinned template instance…</option>
-              {instances.filter((i) => i.pinned).map((i) => (
-                <option key={i.id} value={i.id}>{i.workflowId} ({i.templateId}@v{i.templateVersion})</option>
-              ))}
-            </select>
-            <select value={appMode} onChange={(e) => setAppMode(e.target.value as 'form' | 'chat' | 'report')} aria-label="App view mode" className={field}>
-              <option value="form">Form view</option>
-              <option value="chat">Chat view</option>
-              <option value="report">Report view</option>
-            </select>
-            <input placeholder="Allowed output fields (comma-separated, optional)" aria-label="Allowed outputs" value={appOutputs} onChange={(e) => setAppOutputs(e.target.value)} className={`${field} md:col-span-2`} />
-            <div className="md:col-span-2">
+          <form onSubmit={publishApp} className="rounded-xl border border-border bg-card p-5 space-y-4 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <label className="block space-y-1">
+                <span className="font-medium text-foreground">App slug</span>
+                <input required pattern="[a-z0-9][a-z0-9-]{1,63}" placeholder="weekly-brief" aria-label="App slug" value={appSlug} onChange={(e) => setAppSlug(e.target.value)} className={`${field} w-full`} />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-medium text-foreground">App title</span>
+                <input required placeholder="Weekly Brief" aria-label="App title" value={appTitle} onChange={(e) => setAppTitle(e.target.value)} className={`${field} w-full`} />
+              </label>
+              <label className="block space-y-1">
+                <span className="font-medium text-foreground">Pinned template instance</span>
+                <select required value={appInstId} onChange={(e) => setAppInstId(e.target.value)} aria-label="Pinned template instance" className={`${field} w-full`}>
+                  <option value="">Select pinned template instance…</option>
+                  {instances.filter((i) => i.pinned).map((i) => (
+                    <option key={i.id} value={i.id}>{i.workflowId} ({i.templateId}@v{i.templateVersion})</option>
+                  ))}
+                </select>
+              </label>
+              <label className="block space-y-1">
+                <span className="font-medium text-foreground">App view mode</span>
+                <select value={appMode} onChange={(e) => setAppMode(e.target.value as 'form' | 'chat' | 'report')} aria-label="App view mode" className={`${field} w-full`}>
+                  <option value="form">Form view</option>
+                  <option value="chat">Chat view</option>
+                  <option value="report">Report view</option>
+                </select>
+              </label>
+              <label className="block space-y-1 md:col-span-2">
+                <span className="font-medium text-foreground">Allowed output fields (comma-separated, optional)</span>
+                <input placeholder="Leave blank for server default output allowlist" aria-label="Allowed outputs" value={appOutputs} onChange={(e) => setAppOutputs(e.target.value)} className={`${field} w-full`} />
+              </label>
+            </div>
+
+            <div className="rounded-lg border border-border bg-muted/25 p-3.5 space-y-2.5">
+              <div className="font-semibold text-foreground flex items-center gap-1.5">
+                <ShieldAlert size={13} className="text-warning-text" /> Release policy &amp; exposure review
+              </div>
+              <div className="flex flex-wrap gap-x-5 gap-y-2">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={appAllowArtifacts} onChange={(e) => setAppAllowArtifacts(e.target.checked)} className="accent-primary" />
+                  <span>Allow JSON artifact downloads</span>
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={appAllowFiles} onChange={(e) => setAppAllowFiles(e.target.checked)} className="accent-primary" />
+                  <span>Allow generated file downloads</span>
+                </label>
+                {existingAppMatch && (
+                  <label className="inline-flex items-center gap-2 cursor-pointer text-warning-text">
+                    <input type="checkbox" checked={appRotateToken} onChange={(e) => setAppRotateToken(e.target.checked)} className="accent-primary" />
+                    <span>Rotate access key (invalidates existing key)</span>
+                  </label>
+                )}
+              </div>
+              <p className="text-[11px] text-muted-foreground">
+                Downloads default to <strong>off</strong> in this form for explicit least-privilege review.{' '}
+                {selectedTemplateVer ? (
+                  <>
+                    Pinned <span className="font-mono">{selectedTemplateVer.id}@v{selectedTemplateVer.version}</span>
+                    {selectedTemplateVer.spec.inputSchema
+                      ? ` exposes inputs: ${Object.keys(selectedTemplateVer.spec.inputSchema).join(', ') || 'none'}.`
+                      : ' declares no explicit input schema.'}
+                    {(selectedTemplateVer.spec.requiredConnections ?? []).length > 0 &&
+                      ` Requires connectors: ${(selectedTemplateVer.spec.requiredConnections ?? []).map((c) => c.alias).join(', ')}.`}
+                  </>
+                ) : (
+                  'Select a pinned instance to review its inputs and connector dependencies.'
+                )}
+              </p>
+            </div>
+
+            <div>
               <button type="submit" disabled={busy} className="rounded-md bg-primary px-4 py-2 text-xs font-medium text-primary-foreground hover:bg-primary-hover">
                 Publish app release
               </button>
@@ -544,6 +706,20 @@ export default function TemplatesPage() {
           </form>
         )}
       </section>
+
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        onOpenChange={(open) => { if (!open) setPendingConfirm(null); }}
+        title={pendingConfirm?.kind === 'revoke' ? 'Revoke published app?' : 'Rollback app release?'}
+        description={
+          pendingConfirm?.kind === 'revoke'
+            ? `Revoking "${pendingConfirm.slug}" immediately invalidates its scoped access key.`
+            : `Rolling back "${pendingConfirm?.slug ?? ''}" switches active traffic to its previous release version.`
+        }
+        confirmLabel={pendingConfirm?.kind === 'revoke' ? 'Revoke app' : 'Rollback release'}
+        tone={pendingConfirm?.kind === 'revoke' ? 'danger' : 'primary'}
+        onConfirm={executeConfirmedAppAction}
+      />
     </div>
   );
 }

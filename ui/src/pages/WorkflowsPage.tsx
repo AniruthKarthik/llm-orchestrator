@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { formatDistanceToNow } from 'date-fns';
 import {
   Plus,
@@ -23,6 +23,8 @@ import {
 import { usePagedResource } from '@/hooks/usePagedResource';
 import { Pagination } from '@/components/Pagination';
 import { useWsContext } from '@/context/WsContext';
+import { useSession } from '@/context/SessionContext';
+import { getCapabilities } from '@/lib/permissions';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { PageHeader, StatusBadge, ErrorAlert, EmptyState } from '@/components/ui/primitives';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
@@ -160,10 +162,44 @@ const STATUS_FILTERS = ['ALL', 'RUNNING', 'COMPLETED', 'FAILED', 'PENDING'] as c
 
 export default function WorkflowsPage() {
   const { deleteWorkflow, executeWorkflow } = useWorkflowStore();
+  const { role } = useSession();
+  const caps = getCapabilities(role);
+  const canAuthor = !role || caps.canAuthor;
+  const canOperate = !role || caps.canOperate;
+
   const navigate = useNavigate();
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<(typeof STATUS_FILTERS)[number]>('ALL');
-  const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const search = searchParams.get('q') ?? '';
+  const rawStatus = (searchParams.get('status') ?? 'ALL').toUpperCase();
+  const statusFilter: (typeof STATUS_FILTERS)[number] =
+    (STATUS_FILTERS as readonly string[]).includes(rawStatus) ? (rawStatus as (typeof STATUS_FILTERS)[number]) : 'ALL';
+  const viewMode: 'list' | 'grid' = searchParams.get('view') === 'grid' ? 'grid' : 'list';
+
+  const setSearch = (val: string) => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (val) next.set('q', val);
+      else next.delete('q');
+      return next;
+    }, { replace: true });
+  };
+  const setStatusFilter = (st: (typeof STATUS_FILTERS)[number]) => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (st === 'ALL') next.delete('status');
+      else next.set('status', st);
+      return next;
+    }, { replace: true });
+  };
+  const setViewMode = (mode: 'list' | 'grid') => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      if (mode === 'list') next.delete('view');
+      else next.set('view', mode);
+      return next;
+    }, { replace: true });
+  };
+
   const [actionInProgress, setActionInProgress] = useState<string | null>(null);
   const [expandedResults, setExpandedResults] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
@@ -185,10 +221,10 @@ export default function WorkflowsPage() {
     setActionInProgress(null);
   }, [executeWorkflow, refresh]);
 
-  const requestDelete = useCallback((id: string, name: string, e: React.MouseEvent) => {
+  const requestDelete = (id: string, name: string, e: React.MouseEvent) => {
     e.stopPropagation();
     setPendingDelete({ id, name });
-  }, []);
+  };
 
   const confirmDelete = useCallback(async () => {
     if (!pendingDelete) return;
@@ -207,54 +243,62 @@ export default function WorkflowsPage() {
   const visibleWorkflows = statusFilter === 'ALL'
     ? workflows.data
     : workflows.data.filter((w) => (w.status || 'PENDING').toUpperCase() === statusFilter);
+  const hasMorePages = workflows.hasNext;
 
   if (workflows.error) {
     return (
-      <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto">
+      <div className="px-4 sm:px-8 py-7 max-w-[1440px] w-full mx-auto">
         <ErrorAlert title="Failed to Load Workflows" message={workflows.error} onRetry={refresh} />
       </div>
     );
   }
 
   return (
-    <div className="px-6 sm:px-8 py-7 max-w-[1440px] w-full mx-auto space-y-6 animate-rise">
+    <div className="px-4 sm:px-8 py-7 max-w-[1440px] w-full mx-auto space-y-6 animate-rise min-w-0">
       <PageHeader
         eyebrow="LIBRARY / DAG DEFINITIONS"
         title="Workflows"
         description="Author, launch, and inspect structured multi-step workflows across your workspace."
         actions={
-          <button
-            type="button"
-            onClick={() => navigate('/workflows/new')}
-            className="btn-primary inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all"
-          >
-            <Plus size={14} />
-            New Workflow
-          </button>
+          canAuthor ? (
+            <button
+              type="button"
+              onClick={() => navigate('/workflows/new')}
+              className="btn-primary inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all"
+            >
+              <Plus size={14} />
+              New Workflow
+            </button>
+          ) : undefined
         }
       />
 
-      {/* Elevated Filter & View Bar */}
-      <div className="editorial-card-static px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
+      {/* Elevated Filter & View Bar (responsive wrap, honest per-page counts — UI-07, UI-13, UI-15, UI-16) */}
+      <div className="editorial-card-static px-3.5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground mr-1">
+            On this page:
+          </span>
           {STATUS_FILTERS.map((st) => {
             const count = st === 'ALL'
               ? workflows.data.length
               : workflows.data.filter((w) => (w.status || 'PENDING').toUpperCase() === st).length;
+            const active = statusFilter === st;
             return (
               <button
                 key={st}
                 type="button"
+                aria-pressed={active}
                 onClick={() => setStatusFilter(st)}
                 className={cn(
                   'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm font-mono text-[10px] uppercase tracking-[0.08em] border transition-all',
-                  statusFilter === st
-                    ? 'bg-primary text-primary-foreground border-primary shadow-xs'
-                    : 'bg-background/70 border-border text-muted-foreground hover:text-foreground hover:bg-secondary'
+                  active
+                    ? 'bg-primary text-primary-foreground border-primary shadow-xs font-semibold'
+                    : 'bg-background border-border text-foreground/80 hover:text-foreground hover:bg-secondary',
                 )}
               >
                 <span>{st}</span>
-                <span className={cn('tabular-nums text-[9.5px]', statusFilter === st ? 'opacity-85' : 'opacity-65')}>
+                <span className={cn('tabular-nums text-[10px]', active ? 'text-primary-foreground' : 'text-muted-foreground')}>
                   {count}
                 </span>
               </button>
@@ -262,20 +306,23 @@ export default function WorkflowsPage() {
           })}
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="relative">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <div className="relative flex-1 sm:flex-initial min-w-[160px]">
             <Search className="absolute left-2.5 top-2 text-muted-foreground" size={13} />
+            <label htmlFor="workflow-search-input" className="sr-only">Search workflows</label>
             <input
+              id="workflow-search-input"
               type="text"
               placeholder="Search workflows…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="h-8 w-56 bg-background border border-input rounded-md pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:bg-card focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all"
+              className="h-8 w-full sm:w-56 bg-background border border-input rounded-md pl-8 pr-3 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:bg-card focus:border-primary focus:ring-2 focus:ring-primary/20 transition-all"
             />
           </div>
-          <div className="inline-flex rounded-md border border-border bg-background overflow-hidden">
+          <div className="inline-flex rounded-md border border-border bg-background overflow-hidden shrink-0">
             <button
               type="button"
+              aria-pressed={viewMode === 'list'}
               onClick={() => setViewMode('list')}
               aria-label="List view"
               className={cn('p-1.5 transition-colors', viewMode === 'list' ? 'bg-accent text-primary' : 'text-muted-foreground hover:text-foreground')}
@@ -284,6 +331,7 @@ export default function WorkflowsPage() {
             </button>
             <button
               type="button"
+              aria-pressed={viewMode === 'grid'}
               onClick={() => setViewMode('grid')}
               aria-label="Grid view"
               className={cn('p-1.5 border-l border-border transition-colors', viewMode === 'grid' ? 'bg-accent text-primary' : 'text-muted-foreground hover:text-foreground')}
@@ -295,7 +343,7 @@ export default function WorkflowsPage() {
             type="button"
             onClick={refresh}
             disabled={workflows.isLoading}
-            className="inline-flex items-center gap-1.5 h-8 text-xs font-medium text-muted-foreground hover:text-foreground border border-border bg-background px-2.5 rounded-md hover:bg-secondary transition-colors disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 h-8 text-xs font-medium text-muted-foreground hover:text-foreground border border-border bg-background px-2.5 rounded-md hover:bg-secondary transition-colors disabled:opacity-50 shrink-0"
           >
             <RefreshCw size={12} className={cn(workflows.isLoading && 'animate-spin')} />
             Refresh
@@ -310,17 +358,39 @@ export default function WorkflowsPage() {
         <div className="border border-dashed border-border rounded-md bg-card/50">
           <EmptyState
             icon={<GitBranch size={20} />}
-            title={search || statusFilter !== 'ALL' ? 'No matching workflows' : 'No workflows yet'}
-            description={search || statusFilter !== 'ALL' ? 'Adjust your search or status filter.' : 'Create your first workflow to orchestrate agents, tools, and approvals.'}
-            action={!search && statusFilter === 'ALL' && (
-              <button
-                type="button"
-                onClick={() => navigate('/workflows/new')}
-                className="btn-primary inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all"
-              >
-                <Plus size={13} /> Create workflow
-              </button>
-            )}
+            title={
+              statusFilter !== 'ALL' && hasMorePages
+                ? `No ${statusFilter.toLowerCase()} workflows on this page`
+                : search || statusFilter !== 'ALL'
+                  ? 'No matching workflows'
+                  : 'No workflows yet'
+            }
+            description={
+              statusFilter !== 'ALL' && hasMorePages
+                ? 'Status filtering applies to the currently loaded page only. Use Next below to check additional pages.'
+                : search || statusFilter !== 'ALL'
+                  ? 'Adjust your search or status filter.'
+                  : 'Create your first workflow to orchestrate agents, tools, and approvals.'
+            }
+            action={
+              statusFilter !== 'ALL' && hasMorePages ? (
+                <button
+                  type="button"
+                  onClick={workflows.next}
+                  className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md border border-primary/40 bg-primary-soft text-primary text-xs font-medium hover:opacity-90"
+                >
+                  Check next page →
+                </button>
+              ) : !search && statusFilter === 'ALL' && canAuthor ? (
+                <button
+                  type="button"
+                  onClick={() => navigate('/workflows/new')}
+                  className="btn-primary inline-flex items-center gap-1.5 h-8 px-3 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all"
+                >
+                  <Plus size={13} /> Create workflow
+                </button>
+              ) : undefined
+            }
           />
         </div>
       ) : viewMode === 'grid' ? (
@@ -366,26 +436,30 @@ export default function WorkflowsPage() {
                       onClick={() => navigate(`/workflows/${workflow.id}`)}
                       className="px-2.5 py-1 rounded-sm border border-border bg-card hover:bg-secondary text-foreground font-sans text-[11px] font-medium transition-colors"
                     >
-                      Open
+                      {canAuthor ? 'Open' : 'View'}
                     </button>
-                    <button
-                      type="button"
-                      onClick={(e) => void handleRun(workflow.id, e)}
-                      disabled={actionInProgress === workflow.id + '-run' || workflow.status === 'RUNNING'}
-                      className="p-1.5 rounded-sm border border-border bg-card hover:bg-success-bg hover:text-success-text hover:border-success-border disabled:opacity-40 transition-colors"
-                      aria-label={`Run ${workflow.name}`}
-                    >
-                      <Play size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => requestDelete(workflow.id, workflow.name, e)}
-                      disabled={actionInProgress === workflow.id + '-delete' || workflow.status === 'RUNNING'}
-                      className="p-1.5 rounded-sm border border-border bg-card hover:bg-danger-bg hover:text-danger-text hover:border-danger-border disabled:opacity-40 transition-colors"
-                      aria-label={`Delete ${workflow.name}`}
-                    >
-                      <Trash2 size={12} />
-                    </button>
+                    {canOperate && (
+                      <button
+                        type="button"
+                        onClick={(e) => void handleRun(workflow.id, e)}
+                        disabled={actionInProgress === workflow.id + '-run' || workflow.status === 'RUNNING'}
+                        className="p-1.5 rounded-sm border border-border bg-card hover:bg-success-bg hover:text-success-text hover:border-success-border disabled:opacity-40 transition-colors"
+                        aria-label={`Run ${workflow.name}`}
+                      >
+                        <Play size={12} />
+                      </button>
+                    )}
+                    {canAuthor && (
+                      <button
+                        type="button"
+                        onClick={(e) => requestDelete(workflow.id, workflow.name, e)}
+                        disabled={actionInProgress === workflow.id + '-delete' || workflow.status === 'RUNNING'}
+                        className="p-1.5 rounded-sm border border-border bg-card hover:bg-danger-bg hover:text-danger-text hover:border-danger-border disabled:opacity-40 transition-colors"
+                        aria-label={`Delete ${workflow.name}`}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
@@ -456,36 +530,40 @@ export default function WorkflowsPage() {
                     <button
                       type="button"
                       onClick={() => navigate(`/workflows/${workflow.id}`)}
-                      className="p-1.5 text-muted-foreground hover:text-foreground hover:bg-secondary rounded-md border border-transparent hover:border-border transition-colors"
-                      title="Edit Workflow"
-                      aria-label={`Edit ${workflow.name}`}
+                      className="p-2 text-muted-foreground hover:text-foreground hover:bg-secondary rounded-md border border-transparent hover:border-border transition-colors"
+                      title={canAuthor ? 'Edit Workflow' : 'View Workflow'}
+                      aria-label={`${canAuthor ? 'Edit' : 'View'} ${workflow.name}`}
                     >
                       <Edit2 size={14} />
                     </button>
-                    <button
-                      type="button"
-                      onClick={(e) => void handleRun(workflow.id, e)}
-                      disabled={actionInProgress === workflow.id + '-run' || workflow.status === 'RUNNING'}
-                      className="p-1.5 text-muted-foreground hover:text-success-text hover:bg-success-bg rounded-md transition-colors disabled:opacity-40"
-                      title="Run Workflow"
-                      aria-label={`Run ${workflow.name}`}
-                    >
-                      {actionInProgress === workflow.id + '-run'
-                        ? <Loader2 size={14} className="animate-spin" />
-                        : <Play size={14} />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => requestDelete(workflow.id, workflow.name, e)}
-                      disabled={actionInProgress === workflow.id + '-delete' || workflow.status === 'RUNNING'}
-                      className="p-1.5 text-muted-foreground hover:text-danger-text hover:bg-danger-bg rounded-md transition-colors disabled:opacity-40"
-                      title="Delete Workflow"
-                      aria-label={`Delete ${workflow.name}`}
-                    >
-                      {actionInProgress === workflow.id + '-delete'
-                        ? <Loader2 size={14} className="animate-spin" />
-                        : <Trash2 size={14} />}
-                    </button>
+                    {canOperate && (
+                      <button
+                        type="button"
+                        onClick={(e) => void handleRun(workflow.id, e)}
+                        disabled={actionInProgress === workflow.id + '-run' || workflow.status === 'RUNNING'}
+                        className="p-2 text-muted-foreground hover:text-success-text hover:bg-success-bg rounded-md transition-colors disabled:opacity-40"
+                        title="Run Workflow"
+                        aria-label={`Run ${workflow.name}`}
+                      >
+                        {actionInProgress === workflow.id + '-run'
+                          ? <Loader2 size={14} className="animate-spin" />
+                          : <Play size={14} />}
+                      </button>
+                    )}
+                    {canAuthor && (
+                      <button
+                        type="button"
+                        onClick={(e) => requestDelete(workflow.id, workflow.name, e)}
+                        disabled={actionInProgress === workflow.id + '-delete' || workflow.status === 'RUNNING'}
+                        className="p-2 text-muted-foreground hover:text-danger-text hover:bg-danger-bg rounded-md transition-colors disabled:opacity-40"
+                        title="Delete Workflow"
+                        aria-label={`Delete ${workflow.name}`}
+                      >
+                        {actionInProgress === workflow.id + '-delete'
+                          ? <Loader2 size={14} className="animate-spin" />
+                          : <Trash2 size={14} />}
+                      </button>
+                    )}
                   </div>
                 </div>
                 {isExpanded && <WorkflowResultsRow workflowId={workflow.id} />}

@@ -32,8 +32,13 @@ import {
 } from 'lucide-react';
 import { useTheme } from '@/hooks/useTheme';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
+import { useDirtyGuard } from '@/context/DirtyGuardContext';
+import { useSession } from '@/context/SessionContext';
+import { getCapabilities } from '@/lib/permissions';
+import api from '@/api/client';
 import { toast } from '@/store/useToastStore';
 import { ENV_VARS, HELP_TOPICS, rankSearchItems, type SearchableItem } from '@/lib/searchCatalog';
+import type { Workflow } from '@/types';
 import { cn } from '@/lib/utils';
 
 type Category = 'All' | SearchableItem['group'];
@@ -75,11 +80,20 @@ export function CommandPalette({
 }) {
   const navigate = useNavigate();
   const { theme, toggleTheme } = useTheme();
+  const { confirmLeave } = useDirtyGuard();
+  const { role } = useSession();
+  const caps = getCapabilities(role);
+  const canAuthor = !role || caps.canAuthor;
+  const isOwner = !role || caps.isOwner;
+
   const { workflows, agents, providers, fetchWorkflows, fetchAgents, fetchProviders } = useWorkflowStore();
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<Category>('All');
   const [activeIndex, setActiveIndex] = useState(0);
   const [recentIds, setRecentIds] = useState<string[]>(loadRecents);
+  const [remoteWorkflows, setRemoteWorkflows] = useState<Workflow[]>([]);
+  const [remoteLoading, setRemoteLoading] = useState(false);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -90,6 +104,8 @@ export function CommandPalette({
       setCategory('All');
       setActiveIndex(0);
       setRecentIds(loadRecents());
+      setRemoteWorkflows([]);
+      setRemoteError(null);
       inputRef.current?.focus();
     });
     void fetchWorkflows();
@@ -97,10 +113,50 @@ export function CommandPalette({
     void fetchProviders();
   }, [open, fetchWorkflows, fetchAgents, fetchProviders]);
 
+  // Debounced, cancellable server-side workflow search (UI-19)
+  useEffect(() => {
+    if (!open) return;
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      queueMicrotask(() => {
+        setRemoteWorkflows([]);
+        setRemoteLoading(false);
+        setRemoteError(null);
+      });
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setRemoteLoading(true);
+      setRemoteError(null);
+      try {
+        const clauses = trimmed.split(',').map((c) => c.trim()).filter((c) => c.length >= 2);
+        const searchTerm = clauses[0] ?? trimmed;
+        const { data } = await api.get<{ items: Workflow[] }>('/workflows', {
+          params: { search: searchTerm, limit: 25 },
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted) {
+          setRemoteWorkflows(Array.isArray(data?.items) ? data.items : []);
+          setRemoteLoading(false);
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setRemoteLoading(false);
+          setRemoteError(err instanceof Error ? err.message : 'Workspace search unavailable');
+        }
+      }
+    }, 180);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, query]);
+
   const items = useMemo<CommandItem[]>(() => {
     const go = (to: string) => {
-      navigate(to);
       onClose();
+      confirmLeave(() => navigate(to));
     };
     const openHelp = (topicId?: string) => {
       onClose();
@@ -118,42 +174,44 @@ export function CommandPalette({
     };
 
     const actions: CommandItem[] = [
-      {
-        id: 'act-new-wf',
-        label: 'Create new workflow',
-        description: 'Open the DAG builder canvas to draft a multi-step pipeline',
-        group: 'Actions',
-        keywords: ['new', 'create', 'workflow', 'dag', 'builder', 'pipeline', 'add'],
-        icon: <Plus size={14} />,
-        action: () => go('/workflows/new'),
-      },
-      {
-        id: 'act-add-agent',
-        label: 'Add an agent',
-        description: 'Open the Agent Registry create form to configure & publish a new specialist',
-        group: 'Actions',
-        keywords: ['add', 'new', 'create', 'agent', 'specialist', 'configure', 'publish', 'llm'],
-        icon: <UserPlus size={14} />,
-        action: () => go('/agents?new=1'),
-      },
-      {
-        id: 'act-cfg-agent',
-        label: 'Configure agents & tools',
-        description: 'Edit existing agents, assign providers, models, prompts, and capabilities',
-        group: 'Actions',
-        keywords: ['configure', 'config', 'edit', 'agent', 'tools', 'prompt', 'role', 'model', 'settings'],
-        icon: <Wrench size={14} />,
-        action: () => go('/agents'),
-      },
-      {
+      ...(canAuthor ? [
+        {
+          id: 'act-new-wf',
+          label: 'Create new workflow',
+          description: 'Open the DAG builder canvas to draft a multi-step pipeline',
+          group: 'Actions' as const,
+          keywords: ['new', 'create', 'workflow', 'dag', 'builder', 'pipeline', 'add'],
+          icon: <Plus size={14} />,
+          action: () => go('/workflows/new'),
+        },
+        {
+          id: 'act-add-agent',
+          label: 'Add an agent',
+          description: 'Open the Agent Registry create form to configure & publish a new specialist',
+          group: 'Actions' as const,
+          keywords: ['add', 'new', 'create', 'agent', 'specialist', 'configure', 'publish', 'llm'],
+          icon: <UserPlus size={14} />,
+          action: () => go('/agents?new=1'),
+        },
+        {
+          id: 'act-cfg-agent',
+          label: 'Configure agents & tools',
+          description: 'Edit existing agents, assign providers, models, prompts, and capabilities',
+          group: 'Actions' as const,
+          keywords: ['configure', 'config', 'edit', 'agent', 'tools', 'prompt', 'role', 'model', 'settings'],
+          icon: <Wrench size={14} />,
+          action: () => go('/agents'),
+        },
+      ] : []),
+      ...(isOwner ? [{
         id: 'act-members',
         label: 'Manage members & RBAC',
         description: 'Issue API keys, assign roles, and configure SSO access',
-        group: 'Actions',
+        group: 'Actions' as const,
         keywords: ['members', 'rbac', 'roles', 'api key', 'users', 'permissions', 'sso', 'settings', 'config'],
         icon: <Users size={14} />,
         action: () => go('/config#settings-members'),
-      },
+      }] : []),
       {
         id: 'act-connectors',
         label: 'Connected accounts & OAuth',
@@ -258,8 +316,12 @@ export function CommandPalette({
       { id: 'pg-cfg', label: 'Settings', description: 'Members, OAuth connectors, schedules, triggers, knowledge & voice', group: 'Pages', keywords: ['config', 'configuration', 'settings', 'env', 'admin'], icon: <Settings size={14} />, action: () => go('/config') },
     ];
 
+    const mergedWorkflows = new Map<string, Workflow>();
+    for (const wf of workflows.data) mergedWorkflows.set(wf.id, wf);
+    for (const wf of remoteWorkflows) mergedWorkflows.set(wf.id, wf);
+
     const liveItems: CommandItem[] = [
-      ...workflows.data.slice(0, 15).map((wf): CommandItem => ({
+      ...Array.from(mergedWorkflows.values()).map((wf): CommandItem => ({
         id: `live-wf-${wf.id}`,
         label: wf.name,
         description: wf.description || `Workflow · ${wf.id}`,
@@ -314,7 +376,7 @@ export function CommandPalette({
     }));
 
     return [...actions, ...pages, ...liveItems, ...envItems, ...helpItems];
-  }, [navigate, onClose, onOpenHelp, theme, toggleTheme, workflows.data, agents.data, providers.data]);
+  }, [navigate, onClose, onOpenHelp, theme, toggleTheme, workflows.data, remoteWorkflows, agents.data, providers.data, canAuthor, isOwner, confirmLeave]);
 
   const rankedAll = useMemo(() => rankSearchItems(items, query), [items, query]);
 
@@ -407,6 +469,7 @@ export function CommandPalette({
             e.preventDefault();
             inputRef.current?.focus();
           }}
+          onCloseAutoFocus={(e) => e.preventDefault()}
           className="fixed left-1/2 top-[10vh] z-[101] -translate-x-1/2 w-[calc(100%-2rem)] max-w-2xl rounded-md border border-border-strong bg-popover shadow-[var(--shadow-elevated)] overflow-hidden flex flex-col max-h-[76vh] animate-rise focus:outline-none"
         >
           <Dialog.Title className="sr-only">Global search</Dialog.Title>
@@ -454,7 +517,7 @@ export function CommandPalette({
                 )}
               >
                 <span>{cat}</span>
-                <span className={cn('tabular-nums text-[9.5px]', active ? 'opacity-85' : 'opacity-65')}>
+                <span className={cn('tabular-nums text-[10px]', active ? 'text-primary-foreground' : 'text-muted-foreground')}>
                   {counts[cat]}
                 </span>
               </button>
@@ -464,14 +527,20 @@ export function CommandPalette({
 
         {/* Grouped Multi-Item Results */}
         <div ref={listRef} className="flex-1 overflow-y-auto py-2">
+          {(remoteLoading || remoteError) && (
+            <div className="px-4 py-1.5 text-[11px] flex items-center justify-between gap-2 border-b border-border/60 mb-1">
+              {remoteLoading && <span className="text-muted-foreground" role="status">Searching workspace workflows…</span>}
+              {remoteError && !remoteLoading && <span className="text-warning-text" role="alert">Workspace search unavailable: {remoteError}</span>}
+            </div>
+          )}
           {recentItems.length > 0 && (
             <div className="mb-2 border-b border-border/70 pb-2">
-              <div className="px-4 py-1.5 flex items-center justify-between font-mono text-[9.5px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">
+              <div className="px-4 py-1.5 flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">
                 <span className="inline-flex items-center gap-1.5">
                   <History size={11} className="text-gold" />
                   Recent
                 </span>
-                <span className="tabular-nums opacity-70">{recentItems.length}</span>
+                <span className="tabular-nums text-muted-foreground">{recentItems.length}</span>
               </div>
               {recentItems.map((item) => (
                 <button
@@ -501,12 +570,12 @@ export function CommandPalette({
           ) : (
             Array.from(groupedVisible.entries()).map(([group, entries]) => (
               <div key={group} className="mb-2 last:mb-0">
-                <div className="px-4 py-1.5 flex items-center justify-between font-mono text-[9.5px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">
+                <div className="px-4 py-1.5 flex items-center justify-between font-mono text-[10px] uppercase tracking-[0.14em] text-muted-foreground font-semibold">
                   <span className="inline-flex items-center gap-1.5">
                     <span className="w-2 h-px bg-gold inline-block" aria-hidden="true" />
                     {group}
                   </span>
-                  <span className="tabular-nums opacity-70">{entries.length}</span>
+                  <span className="tabular-nums text-muted-foreground">{entries.length}</span>
                 </div>
                 {entries.map(({ item, flatIdx }) => {
                   const isActive = flatIdx === clampedIndex;

@@ -92,6 +92,7 @@ async function runU03(browser, base) {
   await page.getByLabel('App title').fill('Weekly Brief App');
   await page.getByLabel('Pinned template instance').selectOption({ index: 1 });
   await page.getByLabel('App view mode').selectOption('form');
+  await page.getByLabel('Allow JSON artifact downloads').check();
   await page.getByRole('button', { name: 'Publish app release' }).click();
   await page.getByText(/Save the access key for/i).waitFor();
   const appToken = (await page.locator('div.font-mono.break-all.select-all').innerText()).trim();
@@ -132,8 +133,9 @@ async function runU03(browser, base) {
     assert.equal(r.status(), 403, `Expected 403 for app token on ${opPath}, got ${r.status()}`);
   }
 
-  // Owner revokes the app; end user loses access immediately.
+  // Owner revokes the app via Radix ConfirmDialog; end user loses access immediately.
   await page.getByRole('button', { name: 'Revoke' }).click();
+  await page.getByRole('button', { name: 'Revoke app' }).click();
   await page.getByText(/Revoked app "weekly-brief"/).waitFor();
   await uPage.reload();
   await uPage.getByText('this app has been revoked').waitFor();
