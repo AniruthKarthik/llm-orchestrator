@@ -32,6 +32,8 @@ type Executor struct {
 	providerResolver       agents.ProviderResolver
 	modelSecretResolver    ModelSecretResolver
 	modelPool              *ModelPool
+	decisionBackendDefault DecisionBackend
+	decisionBackends       map[string]DecisionBackend
 	toolSecretResolver     ToolSecretResolver
 	connectorTokenResolver ConnectorTokenResolver
 	registry               *WorkerRegistry

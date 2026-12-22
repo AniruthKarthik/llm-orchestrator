@@ -128,6 +128,22 @@ func openRuntime(cfg *config.Config, spec config.Workspace, shared bool) (_ *wor
 	if err := exec.SetOverlapPolicies(spec.OverlapPolicies); err != nil {
 		return nil, err
 	}
+	if cfg.Decision.BackendURL != "" {
+		backend, err := executor.NewHTTPDecisionBackend(executor.HTTPDecisionBackendConfig{
+			Name:          cfg.Decision.BackendName,
+			Endpoint:      cfg.Decision.BackendURL,
+			AllowedHosts:  cfg.Decision.AllowedHosts,
+			Timeout:       cfg.Decision.Timeout,
+			CredentialID:  cfg.Decision.CredentialID,
+			Model:         cfg.Decision.Model,
+			LocalOnly:     cfg.Decision.LocalOnly,
+			FallbackToLLM: cfg.Decision.FallbackToLLM,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("configure decision backend: %w", err)
+		}
+		exec.SetDecisionBackend(backend)
+	}
 	exec.UseTaskMiddleware(executor.PanicRecoveryMiddleware)
 	exec.UseTaskMiddleware(executor.OutputValidationMiddleware)
 

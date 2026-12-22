@@ -593,21 +593,130 @@ func (e *Executor) emitDecisionEvent(ctx context.Context, workflowID, runID, tas
 	e.publishEvent(ctx, ev)
 }
 
+func hasLLMDecisionTarget(task *core.Task) bool {
+	if task == nil {
+		return false
+	}
+	if task.Options != nil && task.Options.ModelPolicy != nil {
+		return true
+	}
+	return task.AgentID != "" || task.Provider != ""
+}
+
+func (e *Executor) runBackendDecision(ctx context.Context, task *core.Task, backend DecisionBackend, spec core.DecisionSpec, payload map[string]any) (DecisionVote, error) {
+	vote := DecisionVote{
+		Reviewer: "primary",
+		Provider: backend.Name(),
+		Model:    task.Model,
+	}
+	requiredPrivacy := ""
+	if task.Options != nil && task.Options.ModelPolicy != nil {
+		requiredPrivacy = task.Options.ModelPolicy.Privacy
+	}
+	if requiredPrivacy == store.PrivacyLocalOnly && !backend.IsLocal() {
+		err := fmt.Errorf("%w: decision backend %q violates local_only privacy policy", ErrPrivacyViolation, backend.Name())
+		vote.Outcome = DecisionOutcomeInvalid
+		vote.Error = err.Error()
+		return vote, err
+	}
+	req := DecisionBackendRequest{
+		Spec:    spec,
+		Payload: payload,
+		Model:   task.Model,
+	}
+	var (
+		resp DecisionBackendResponse
+		err  error
+	)
+	if hb, ok := backend.(*HTTPDecisionBackend); ok {
+		resp, err = hb.classifyWithResolver(ctx, req, e.modelSecretResolver)
+	} else {
+		resp, err = backend.Classify(ctx, req)
+	}
+	if err != nil {
+		vote.Outcome = DecisionOutcomeInvalid
+		vote.Error = observer.RedactString(err.Error())
+		return vote, err
+	}
+	if resp.Provider != "" {
+		vote.Provider = resp.Provider
+	}
+	if resp.Model != "" {
+		vote.Model = resp.Model
+	}
+	vote.Version = resp.Version
+	parsed, err := validateBackendResponse(resp, spec)
+	if err != nil {
+		vote.Outcome = DecisionOutcomeInvalid
+		vote.Error = err.Error()
+		return vote, nil
+	}
+	vote.Confidence = parsed.confidence
+	vote.Rationale = parsed.rationale
+	if parsed.abstain || (spec.MinConfidence > 0 && parsed.confidence < spec.MinConfidence) {
+		if spec.AllowAbstain {
+			vote.Outcome = DecisionOutcomeAbstain
+		} else {
+			vote.Outcome = DecisionOutcomeReview
+		}
+		return vote, nil
+	}
+	vote.Outcome = DecisionOutcomeDecided
+	vote.Decision = parsed.decision
+	return vote, nil
+}
+
 // ExecuteDecision classifies input with a strict typed schema, handles invalid/abstain/review
 // outcomes, optionally cross-checks reviewers for disagreement, and records DECISION_RECORDED.
 func (e *Executor) ExecuteDecision(ctx context.Context, execCtx *ExecutionContext, task *core.Task, spec core.DecisionSpec, payload map[string]any) (DecisionResult, error) {
 	if err := spec.Validate(); err != nil {
 		return DecisionResult{}, fmt.Errorf("%w: %v", store.ErrInvalid, err)
 	}
-	target, err := e.resolveDecisionTarget(ctx, execCtx, task, nil)
-	if err != nil {
-		return DecisionResult{}, err
-	}
 	actor := ActorFrom(ctx)
 	if execCtx != nil && execCtx.requestedBy != "" {
 		actor = execCtx.requestedBy
 	}
-	primary, err := e.runSingleDecision(ctx, task, actor, target, spec, payload, "primary")
+
+	var (
+		primary      DecisionVote
+		err          error
+		usedBackend  string
+		fallbackUsed bool
+	)
+	useBackend := spec.Backend != "" && spec.Backend != "llm"
+	if !useBackend && spec.Backend == "" && !hasLLMDecisionTarget(task) && e.lookupDecisionBackend("") != nil {
+		useBackend = true
+	}
+	if useBackend {
+		backend := e.lookupDecisionBackend(spec.Backend)
+		if backend == nil {
+			return DecisionResult{}, fmt.Errorf("%w: decision backend %q is not configured", store.ErrInvalid, spec.Backend)
+		}
+		usedBackend = backend.Name()
+		primary, err = e.runBackendDecision(ctx, task, backend, spec, payload)
+		if err != nil {
+			allowsFallback := false
+			if fb, ok := backend.(decisionFallbackCapable); ok {
+				allowsFallback = fb.AllowsLLMFallback()
+			}
+			if allowsFallback && !isDecisionPrivacyError(err) && hasLLMDecisionTarget(task) {
+				target, tErr := e.resolveDecisionTarget(ctx, execCtx, task, nil)
+				if tErr != nil {
+					err = tErr
+				} else {
+					fallbackUsed = true
+					primary, err = e.runSingleDecision(ctx, task, actor, target, spec, payload, "primary")
+				}
+			}
+		}
+	} else {
+		target, tErr := e.resolveDecisionTarget(ctx, execCtx, task, nil)
+		if tErr != nil {
+			return DecisionResult{}, tErr
+		}
+		primary, err = e.runSingleDecision(ctx, task, actor, target, spec, payload, "primary")
+	}
+
 	res := DecisionResult{
 		Outcome:      primary.Outcome,
 		Decision:     primary.Decision,
@@ -624,10 +733,17 @@ func (e *Executor) ExecuteDecision(ctx context.Context, execCtx *ExecutionContex
 	if err != nil {
 		res.Outcome = DecisionOutcomeInvalid
 		res.Invalid = true
-		e.emitDecisionEvent(ctx, task.WorkflowID, task.RunID, task.ID, actor, map[string]any{
+		evPayload := map[string]any{
 			"provider": res.Provider, "model": res.Model, "version": res.Version,
 			"connection_id": res.ConnectionID, "outcome": res.Outcome, "error": res.Error,
-		})
+		}
+		if usedBackend != "" {
+			evPayload["backend"] = usedBackend
+		}
+		if fallbackUsed {
+			evPayload["fallback_used"] = true
+		}
+		e.emitDecisionEvent(ctx, task.WorkflowID, task.RunID, task.ID, actor, evPayload)
 		return res, err
 	}
 
@@ -699,7 +815,7 @@ func (e *Executor) ExecuteDecision(ctx context.Context, execCtx *ExecutionContex
 		}
 	}
 
-	e.emitDecisionEvent(ctx, task.WorkflowID, task.RunID, task.ID, actor, map[string]any{
+	evPayload := map[string]any{
 		"provider":      res.Provider,
 		"model":         res.Model,
 		"version":       res.Version,
@@ -712,7 +828,14 @@ func (e *Executor) ExecuteDecision(ctx context.Context, execCtx *ExecutionContex
 		"disagreed":     res.Disagreed,
 		"invalid":       res.Invalid,
 		"error":         res.Error,
-	})
+	}
+	if usedBackend != "" {
+		evPayload["backend"] = usedBackend
+	}
+	if fallbackUsed {
+		evPayload["fallback_used"] = true
+	}
+	e.emitDecisionEvent(ctx, task.WorkflowID, task.RunID, task.ID, actor, evPayload)
 	return res, retErr
 }
 

@@ -86,6 +86,7 @@ type DecisionSpec struct {
 	Kind          string             `json:"kind" yaml:"kind"`
 	Labels        []string           `json:"labels,omitempty" yaml:"labels,omitempty"`
 	Question      string             `json:"question,omitempty" yaml:"question,omitempty"`
+	Backend       string             `json:"backend,omitempty" yaml:"backend,omitempty"`
 	MinConfidence float64            `json:"minConfidence,omitempty" yaml:"min_confidence,omitempty"`
 	AllowAbstain  bool               `json:"allowAbstain,omitempty" yaml:"allow_abstain,omitempty"`
 	OnInvalid     string             `json:"onInvalid,omitempty" yaml:"on_invalid,omitempty"`
@@ -96,6 +97,17 @@ type DecisionSpec struct {
 func (d *DecisionSpec) Validate() error {
 	if d == nil {
 		return nil
+	}
+	if d.Backend != "" {
+		if len(d.Backend) > 64 {
+			return fmt.Errorf("decision backend name must be at most 64 characters")
+		}
+		for i, r := range d.Backend {
+			ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || (i > 0 && (r == '_' || r == '-' || r == '.'))
+			if !ok {
+				return fmt.Errorf("invalid decision backend name %q", d.Backend)
+			}
+		}
 	}
 	switch d.Kind {
 	case "bool":

@@ -72,7 +72,7 @@ func allowed(role, route string) bool {
 	case executeWorkflowRoute, "POST /api/v1/executions/{runID}/resume", "POST /api/v1/executions/{runID}/cancel",
 		"POST /api/v1/a2a/tasks", "POST /api/v1/a2a/tasks/{runID}/cancel", "POST /api/v1/a2a/tasks/{runID}/resume",
 		"POST /api/v1/goals", "POST /api/v1/goals/{runID}/cancel",
-		"POST /api/v1/decisions/evaluate",
+		"POST /api/v1/decisions/classify", "POST /api/v1/decisions/evaluate",
 		"POST /api/v1/connectors", "DELETE /api/v1/connectors/{id}",
 		"POST /api/v1/connectors/{id}/connect", "POST /api/v1/connectors/{id}/refresh", "POST /api/v1/connectors/{id}/revoke",
 		"POST /api/v1/memories/prune",
