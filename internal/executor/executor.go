@@ -34,6 +34,7 @@ type Executor struct {
 	modelPool              *ModelPool
 	decisionBackendDefault DecisionBackend
 	decisionBackends       map[string]DecisionBackend
+	goalPlanner            GoalPlanner
 	toolSecretResolver     ToolSecretResolver
 	connectorTokenResolver ConnectorTokenResolver
 	registry               *WorkerRegistry

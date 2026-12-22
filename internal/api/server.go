@@ -239,6 +239,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/a2a/tasks/{runID}", s.handleA2AGetTask)
 	mux.HandleFunc("POST /api/v1/a2a/tasks/{runID}/cancel", s.handleA2ACancelTask)
 	mux.HandleFunc("POST /api/v1/a2a/tasks/{runID}/resume", s.handleA2AResumeTask)
+	mux.HandleFunc("GET /api/v1/goals", s.handleListGoals)
 	mux.HandleFunc("POST /api/v1/goals", s.handleStartGoal)
 	mux.HandleFunc("GET /api/v1/goals/{runID}", s.handleGetGoal)
 	mux.HandleFunc("POST /api/v1/goals/{runID}/cancel", s.handleCancelGoal)

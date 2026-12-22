@@ -126,6 +126,13 @@ func copyRun(run RunRecord) RunRecord {
 	if def.GoalPlan != nil {
 		plan := *def.GoalPlan
 		plan.Selections = append([]GoalSelection(nil), plan.Selections...)
+		for i := range plan.Selections {
+			plan.Selections[i].DependsOn = append([]string(nil), plan.Selections[i].DependsOn...)
+		}
+		plan.PlanSteps = append([]GoalSelection(nil), plan.PlanSteps...)
+		for i := range plan.PlanSteps {
+			plan.PlanSteps[i].DependsOn = append([]string(nil), plan.PlanSteps[i].DependsOn...)
+		}
 		plan.RequiredCapabilities = append([]string(nil), plan.RequiredCapabilities...)
 		plan.MissingCapabilities = append([]string(nil), plan.MissingCapabilities...)
 		def.GoalPlan = &plan

@@ -15,14 +15,20 @@ var (
 )
 
 type GoalSelection struct {
-	Capability string `json:"capability"`
-	AgentID    string `json:"agentId"`
-	Version    int    `json:"version"`
-	Reason     string `json:"reason"`
+	StepID           string   `json:"stepId,omitempty"`
+	DependsOn        []string `json:"dependsOn,omitempty"`
+	Capability       string   `json:"capability"`
+	AgentID          string   `json:"agentId"`
+	Version          int      `json:"version"`
+	Prompt           string   `json:"prompt,omitempty"`
+	RequiresApproval bool     `json:"requiresApproval,omitempty"`
+	Reason           string   `json:"reason"`
 }
 
 type GoalPlanSnapshot struct {
+	Planner              string             `json:"planner,omitempty"`
 	Selections           []GoalSelection    `json:"selections"`
+	PlanSteps            []GoalSelection    `json:"planSteps,omitempty"`
 	RequiredCapabilities []string           `json:"requiredCapabilities,omitempty"`
 	MissingCapabilities  []string           `json:"missingCapabilities,omitempty"`
 	MaxDepth             int                `json:"maxDepth"`

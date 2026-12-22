@@ -16,6 +16,7 @@ const ExecutionsPage = lazy(() => import('@/pages/ExecutionsPage'));
 const ConfigPage = lazy(() => import('@/pages/ConfigPage'));
 const ProvidersPage = lazy(() => import('@/pages/ProvidersPage'));
 const AgentsPage = lazy(() => import('@/pages/AgentsPage'));
+const GoalsPage = lazy(() => import('@/pages/GoalsPage'));
 const ArtifactsPage = lazy(() => import('@/pages/ArtifactsPage'));
 const QueuesPage = lazy(() => import('@/pages/QueuesPage'));
 const NotFoundPage = lazy(() => import('@/pages/NotFoundPage'));
@@ -57,6 +58,7 @@ const router = createBrowserRouter([
       { path: '/executions', element: <ExecutionsPage /> },
       { path: '/queues', element: <QueuesPage /> },
       { path: '/agents', element: <AgentsPage /> },
+      { path: '/goals', element: <GoalsPage /> },
       { path: '/providers', element: <ProvidersPage /> },
       { path: '/artifacts', element: <ArtifactsPage /> },
       { path: '/config', element: <ConfigPage /> },

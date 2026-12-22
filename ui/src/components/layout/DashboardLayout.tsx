@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
   GitBranch,
+  GitFork,
   Package,
   Settings,
   Activity,
@@ -162,6 +163,7 @@ const navItems = [
   { icon: <Activity size={13} />, label: 'Executions', to: '/executions' },
   { icon: <ListTodo size={13} />, label: 'Queues & Tasks', to: '/queues' },
   { icon: <Users size={13} />, label: 'Agents', to: '/agents' },
+  { icon: <GitFork size={13} />, label: 'Goals', to: '/goals' },
   { icon: <HardDrive size={13} />, label: 'Providers', to: '/providers' },
   { icon: <Database size={13} />, label: 'Artifacts & Memory', to: '/artifacts' },
   { icon: <Settings size={13} />, label: 'Settings', to: '/config' },

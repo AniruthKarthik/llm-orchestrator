@@ -53,7 +53,7 @@ func allowed(role, route string) bool {
 		"GET /api/v1/published-apps", "GET /api/v1/published-apps/{slug}",
 		"GET /api/v1/tools", "GET /api/v1/tools/{name}",
 		"GET /api/v1/mcp/servers", "GET /api/v1/mcp/servers/{id}",
-		mcpRoute, "GET /api/v1/a2a/agent", "GET /api/v1/a2a/tasks/{runID}", "GET /api/v1/goals/{runID}":
+		mcpRoute, "GET /api/v1/a2a/agent", "GET /api/v1/a2a/tasks/{runID}", "GET /api/v1/goals", "GET /api/v1/goals/{runID}":
 		return validRole(role)
 	case "POST /api/v1/workflows/validate":
 		return role == "builder" || role == "operator"

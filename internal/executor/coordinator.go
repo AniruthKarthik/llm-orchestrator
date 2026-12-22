@@ -15,12 +15,13 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
 const (
 	MaxGoalDepth   = 5
-	MaxGoalTasks   = 16
+	MaxGoalTasks   = 64
 	MaxGoalTimeout = 300_000 // 5 min
 )
 
@@ -42,6 +43,9 @@ type GoalRequest struct {
 	FailurePolicy        core.FailurePolicy `json:"failurePolicy,omitempty"`
 	Depth                int                `json:"depth,omitempty"`
 	ParentRunID          string             `json:"parentRunId,omitempty"`
+	UsePlanner           bool               `json:"usePlanner,omitempty"`
+	PlannerProvider      string             `json:"plannerProvider,omitempty"`
+	PlannerModel         string             `json:"plannerModel,omitempty"`
 }
 
 type SpecialistSelection = store.GoalSelection
@@ -55,6 +59,7 @@ type GoalPlan struct {
 	RunID       string                `json:"runId"`
 	WorkflowID  string                `json:"workflowId"`
 	Status      string                `json:"status"`
+	Planner     string                `json:"planner,omitempty"`
 	Selections  []SpecialistSelection `json:"selections"`
 	MissingCaps []string              `json:"missingCapabilities,omitempty"`
 }
@@ -264,9 +269,63 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 		}
 	}
 
-	selections, missing, err := e.discoverSpecialists(ctx, req)
-	if err != nil {
-		return GoalPlan{}, err
+	var goalBudget *goalTokenBudget
+	if req.MaxTokens > 0 {
+		goalBudget = &goalTokenBudget{limit: req.MaxTokens}
+	}
+
+	var (
+		plannerName string
+		selections  []SpecialistSelection
+		waves       [][]int
+		missing     []string
+		err         error
+	)
+	planner := e.activeGoalPlanner()
+	if planner == nil && req.PlannerProvider != "" {
+		if prov, pErr := providers.Get(req.PlannerProvider); pErr == nil {
+			planner = LLMGoalPlanner{Provider: prov, Model: req.PlannerModel}
+		} else {
+			return GoalPlan{}, pErr
+		}
+	}
+	if planner != nil && (req.UsePlanner || len(req.RequiredCapabilities) == 0) {
+		published, lErr := e.store.ListAgentVersions(ctx, "")
+		if lErr != nil {
+			return GoalPlan{}, lErr
+		}
+		if len(published) == 0 {
+			return GoalPlan{}, fmt.Errorf("%w: no published specialists available for planner", store.ErrNotFound)
+		}
+		sort.Slice(published, func(i, j int) bool { return published[i].ID < published[j].ID })
+		steps, pErr := planner.Plan(ctx, GoalPlannerRequest{
+			Goal:        req.Goal,
+			MaxTasks:    req.MaxTasks,
+			Specialists: published,
+			Input:       req.Input,
+			Budget:      goalBudget,
+		})
+		if pErr != nil {
+			return GoalPlan{}, pErr
+		}
+		selections, waves, err = ValidateAndWaveGoalPlan(steps, published, req.MaxTasks)
+		if err != nil {
+			return GoalPlan{}, err
+		}
+		plannerName = "llm"
+	} else {
+		selections, missing, err = e.discoverSpecialists(ctx, req)
+		if err != nil {
+			return GoalPlan{}, err
+		}
+		plannerName = "capability"
+		if len(selections) > 0 {
+			wave := make([]int, len(selections))
+			for i := range selections {
+				wave[i] = i
+			}
+			waves = [][]int{wave}
+		}
 	}
 	if len(selections) == 0 {
 		return GoalPlan{}, fmt.Errorf("%w: no authorized specialist available for %s", store.ErrNotFound, strings.Join(missing, ", "))
@@ -298,7 +357,8 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 		Tasks:       []store.TaskRecord{parentTask},
 	}
 	parentDef.GoalPlan = &store.GoalPlanSnapshot{
-		Selections: selections, RequiredCapabilities: req.RequiredCapabilities, MissingCapabilities: missing,
+		Planner: plannerName, Selections: selections, PlanSteps: append([]SpecialistSelection(nil), selections...),
+		RequiredCapabilities: req.RequiredCapabilities, MissingCapabilities: missing,
 		MaxDepth: req.MaxDepth, MaxTasks: req.MaxTasks, TimeoutMs: req.TimeoutMs, MaxTokens: req.MaxTokens,
 		Depth: req.Depth, ParentRunID: req.ParentRunID, FailurePolicy: req.FailurePolicy,
 	}
@@ -316,6 +376,7 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 		RunID:       parentRunID,
 		WorkflowID:  wfID,
 		Status:      store.RunRunning,
+		Planner:     plannerName,
 		Selections:  append([]SpecialistSelection(nil), selections...),
 		MissingCaps: append([]string(nil), missing...),
 	}
@@ -368,7 +429,7 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 			}
 			e.mu.Unlock()
 		}()
-		e.runGoal(goalCtx, cancel, parentRunID, wfID, actor, now, req, runInput, selections, specialists, missing)
+		e.runGoal(goalCtx, cancel, parentRunID, wfID, actor, now, req, runInput, selections, waves, goalBudget, specialists, missing)
 	}()
 
 	return plan, nil
@@ -405,158 +466,262 @@ func (e *Executor) runGoal(
 	ctx context.Context, cancel context.CancelCauseFunc,
 	parentRunID, wfID, actor string, parentStartedAt time.Time,
 	req GoalRequest, runInput *core.RunInput,
-	selections []SpecialistSelection, specialists map[string]goalSpecialistSnapshot, missing []string,
+	selections []SpecialistSelection, waves [][]int, goalBudget *goalTokenBudget,
+	specialists map[string]goalSpecialistSnapshot, missing []string,
 ) {
 	defer cancel(nil)
 
 	type childOutcome struct {
-		capName string
-		output  map[string]any
-		err     error
+		key             string
+		stepID          string
+		capName         string
+		output          map[string]any
+		waitingApproval bool
+		err             error
 	}
 	outcomes := make([]childOutcome, len(selections))
-	var wg sync.WaitGroup
 	var partialFail bool
 	var firstErr error
-	var goalBudget *goalTokenBudget
-	if req.MaxTokens > 0 {
-		goalBudget = &goalTokenBudget{limit: req.MaxTokens}
-	}
+	var stepMu sync.Mutex
+	stepOutputs := make(map[string]map[string]any, len(selections))
+	stepBlocked := make(map[string]string, len(selections))
 
-	for i, sel := range selections {
-		wg.Add(1)
-		go func(idx int, sel SpecialistSelection) {
-			defer wg.Done()
-			childRunID := core.NewID()
-			now := time.Now().UTC()
-			handoff := store.HandoffRecord{
-				ID:                   core.NewID(),
-				ParentRunID:          parentRunID,
-				ChildRunID:           childRunID,
-				Depth:                req.Depth + 1,
-				Capability:           sel.Capability,
-				SelectedAgentID:      sel.AgentID,
-				SelectedAgentVersion: sel.Version,
-				Goal:                 req.Goal,
-				Reason:               sel.Reason,
-				Status:               store.HandoffDelegated,
-				CreatedAt:            now,
-			}
-			persist, stop := persistenceContext(ctx)
-			hRecErr := e.store.RecordHandoff(persist, handoff)
-			stop()
-			if hRecErr != nil {
-				slog.Error("record coordination handoff", "parent_run_id", parentRunID, "child_run_id", childRunID, "error", hRecErr)
-				if req.FailurePolicy == core.FailurePolicyFailFast {
-					cancel(errGoalFailFast)
+	for _, wave := range waves {
+		var wg sync.WaitGroup
+		for _, idx := range wave {
+			sel := selections[idx]
+			wg.Add(1)
+			go func(idx int, sel SpecialistSelection) {
+				defer wg.Done()
+				resultKey := sel.Capability
+				if sel.StepID != "" {
+					resultKey = sel.StepID
 				}
-				outcomes[idx] = childOutcome{capName: sel.Capability, err: hRecErr}
-				return
-			}
-			ev := events.NewEvent(events.HandoffRecorded, wfID, "", map[string]any{
-				"workspace_id":           e.store.WorkspaceID(),
-				"actor":                  actor,
-				"parent_run_id":          parentRunID,
-				"child_run_id":           childRunID,
-				"capability":             sel.Capability,
-				"selected_agent_id":      sel.AgentID,
-				"selected_agent_version": sel.Version,
-				"depth":                  req.Depth + 1,
-			})
-			ev.ID, ev.RunID = core.NewID(), parentRunID
-			e.publishEvent(ctx, ev)
+				childRunID := core.NewID()
+				now := time.Now().UTC()
 
-			specialist := specialists[sel.AgentID]
-			agent, pinnedSkills := specialist.agent, specialist.skills
-			var out map[string]any
-			var err error
-			childWfRec := store.WorkflowRecord{ID: wfID, Name: agent.Name, Status: "RUNNING", RunID: childRunID, CreatedAt: now, StartedAt: &now}
-			childTask := core.NewTask("task", wfID, agent.Name, agent.Description, map[string]any{"prompt": req.Goal, "capability": sel.Capability}, nil).WithAgentID(agent.ID)
-			childTask.RunID = childRunID
-			childTaskRec := store.TaskToRecord(wfID, childTask)
-			childDef := store.Definition{
-				RequestedBy: actor,
-				RunInput:    runInput,
-				Skills:      pinnedSkills,
-				Workflow:    childWfRec,
-				Tasks:       []store.TaskRecord{childTaskRec},
-				Agents:      []store.AgentRecord{agent},
-			}
-			if cErr := e.store.CreateRun(ctx, store.RunRecord{
-				ID: childRunID, WorkflowID: wfID, ParentID: parentRunID, Status: store.RunQueued, CreatedAt: now, Definition: childDef,
-			}, []store.TaskRecord{childTaskRec}, nil); cErr != nil {
-				err = cErr
-			} else if finalized, claimErr := e.claimRun(ctx, childWfRec, []store.TaskRecord{childTaskRec}, actor); claimErr != nil {
-				err = claimErr
-				if !finalized {
-					err = e.finishCoordinatedRun(ctx, childWfRec, claimErr)
+				// Collect context handoff from upstream completed steps.
+				priorOutputs := make(map[string]any)
+				var blockedReason string
+				stepMu.Lock()
+				for _, depID := range sel.DependsOn {
+					if r, isBlocked := stepBlocked[depID]; isBlocked {
+						blockedReason = fmt.Sprintf("upstream step %q %s", depID, r)
+						break
+					}
+					if out, ok := stepOutputs[depID]; ok {
+						priorOutputs[depID] = out
+					}
 				}
-			} else {
-				childExecCtx := NewExecutionContext(wfID, core.NewArtifactRegistry(), e.memoryRegistry, e.toolRegistry, e.toolPolicy)
-				childExecCtx.requestedBy = actor
-				childExecCtx.rootRunID = parentRunID
-				childExecCtx.runInput = runInput
-				childExecCtx.goalBudget = goalBudget
-				if len(pinnedSkills) > 0 {
-					childExecCtx.pinnedSkills = make(map[string]store.SkillVersion, len(pinnedSkills))
-					for _, sv := range pinnedSkills {
-						childExecCtx.pinnedSkills[fmt.Sprintf("%s@%d", sv.ID, sv.Version)] = sv
-						if _, exists := childExecCtx.pinnedSkills[sv.ID]; !exists {
-							childExecCtx.pinnedSkills[sv.ID] = sv
+				stepMu.Unlock()
+
+				stepPrompt := req.Goal
+				if sel.Prompt != "" {
+					stepPrompt = sel.Prompt
+				}
+				if len(priorOutputs) > 0 {
+					rawPrior, _ := json.Marshal(priorOutputs)
+					stepPrompt = fmt.Sprintf("%s\n\nUpstream context:\n%s", stepPrompt, string(rawPrior))
+				}
+
+				handoff := store.HandoffRecord{
+					ID:                   core.NewID(),
+					ParentRunID:          parentRunID,
+					ChildRunID:           childRunID,
+					Depth:                req.Depth + 1,
+					Capability:           sel.Capability,
+					SelectedAgentID:      sel.AgentID,
+					SelectedAgentVersion: sel.Version,
+					Goal:                 stepPrompt,
+					Reason:               sel.Reason,
+					Status:               store.HandoffDelegated,
+					CreatedAt:            now,
+				}
+				persist, stop := persistenceContext(ctx)
+				hRecErr := e.store.RecordHandoff(persist, handoff)
+				stop()
+				if hRecErr != nil {
+					slog.Error("record coordination handoff", "parent_run_id", parentRunID, "child_run_id", childRunID, "error", hRecErr)
+					if req.FailurePolicy == core.FailurePolicyFailFast {
+						cancel(errGoalFailFast)
+					}
+					stepMu.Lock()
+					if sel.StepID != "" {
+						stepBlocked[sel.StepID] = "failed"
+					}
+					stepMu.Unlock()
+					outcomes[idx] = childOutcome{key: resultKey, stepID: sel.StepID, capName: sel.Capability, err: hRecErr}
+					return
+				}
+
+				if blockedReason != "" {
+					pCtx, pStop := persistenceContext(ctx)
+					_ = e.store.UpdateHandoff(pCtx, handoff.ID, store.HandoffCanceled, nil, blockedReason)
+					pStop()
+					stepMu.Lock()
+					if sel.StepID != "" {
+						stepBlocked[sel.StepID] = "skipped (" + blockedReason + ")"
+					}
+					stepMu.Unlock()
+					outcomes[idx] = childOutcome{key: resultKey, stepID: sel.StepID, capName: sel.Capability, err: errors.New(blockedReason)}
+					return
+				}
+
+				// Approval-gated step pauses cleanly without canceling unrelated siblings.
+				if sel.RequiresApproval {
+					ev := events.NewEvent(events.TaskWaitingForApproval, wfID, "task", map[string]any{
+						"workspace_id":           e.store.WorkspaceID(),
+						"actor":                  actor,
+						"parent_run_id":          parentRunID,
+						"child_run_id":           childRunID,
+						"step_id":                sel.StepID,
+						"capability":             sel.Capability,
+						"selected_agent_id":      sel.AgentID,
+						"selected_agent_version": sel.Version,
+					})
+					ev.ID, ev.RunID = core.NewID(), parentRunID
+					e.publishEvent(ctx, ev)
+					stepMu.Lock()
+					if sel.StepID != "" {
+						stepBlocked[sel.StepID] = "waiting for approval"
+					}
+					stepMu.Unlock()
+					outcomes[idx] = childOutcome{
+						key:             resultKey,
+						stepID:          sel.StepID,
+						capName:         sel.Capability,
+						waitingApproval: true,
+						output:          map[string]any{"status": string(core.TaskWaitingForApproval), "childRunId": childRunID},
+					}
+					return
+				}
+
+				ev := events.NewEvent(events.HandoffRecorded, wfID, "", map[string]any{
+					"workspace_id":           e.store.WorkspaceID(),
+					"actor":                  actor,
+					"parent_run_id":          parentRunID,
+					"child_run_id":           childRunID,
+					"capability":             sel.Capability,
+					"selected_agent_id":      sel.AgentID,
+					"selected_agent_version": sel.Version,
+					"depth":                  req.Depth + 1,
+				})
+				ev.ID, ev.RunID = core.NewID(), parentRunID
+				e.publishEvent(ctx, ev)
+
+				specialist := specialists[sel.AgentID]
+				agent, pinnedSkills := specialist.agent, specialist.skills
+				var out map[string]any
+				var err error
+				childWfRec := store.WorkflowRecord{ID: wfID, Name: agent.Name, Status: "RUNNING", RunID: childRunID, CreatedAt: now, StartedAt: &now}
+				taskInput := map[string]any{"prompt": stepPrompt, "capability": sel.Capability}
+				if len(priorOutputs) > 0 {
+					taskInput["priorOutputs"] = priorOutputs
+				}
+				childTask := core.NewTask("task", wfID, agent.Name, agent.Description, taskInput, nil).WithAgentID(agent.ID)
+				childTask.RunID = childRunID
+				childTaskRec := store.TaskToRecord(wfID, childTask)
+				childDef := store.Definition{
+					RequestedBy: actor,
+					RunInput:    runInput,
+					Skills:      pinnedSkills,
+					Workflow:    childWfRec,
+					Tasks:       []store.TaskRecord{childTaskRec},
+					Agents:      []store.AgentRecord{agent},
+				}
+				if cErr := e.store.CreateRun(ctx, store.RunRecord{
+					ID: childRunID, WorkflowID: wfID, ParentID: parentRunID, Status: store.RunQueued, CreatedAt: now, Definition: childDef,
+				}, []store.TaskRecord{childTaskRec}, nil); cErr != nil {
+					err = cErr
+				} else if finalized, claimErr := e.claimRun(ctx, childWfRec, []store.TaskRecord{childTaskRec}, actor); claimErr != nil {
+					err = claimErr
+					if !finalized {
+						err = e.finishCoordinatedRun(ctx, childWfRec, claimErr)
+					}
+				} else {
+					childExecCtx := NewExecutionContext(wfID, core.NewArtifactRegistry(), e.memoryRegistry, e.toolRegistry, e.toolPolicy)
+					childExecCtx.requestedBy = actor
+					childExecCtx.rootRunID = parentRunID
+					childExecCtx.runInput = runInput
+					childExecCtx.goalBudget = goalBudget
+					if len(pinnedSkills) > 0 {
+						childExecCtx.pinnedSkills = make(map[string]store.SkillVersion, len(pinnedSkills))
+						for _, sv := range pinnedSkills {
+							childExecCtx.pinnedSkills[fmt.Sprintf("%s@%d", sv.ID, sv.Version)] = sv
+							if _, exists := childExecCtx.pinnedSkills[sv.ID]; !exists {
+								childExecCtx.pinnedSkills[sv.ID] = sv
+							}
 						}
 					}
+					if err = configureRunAgents(childExecCtx, childDef); err == nil {
+						childWf := store.RecordToWorkflow(childWfRec, []store.TaskRecord{childTaskRec})
+						childWf.RunID = childRunID
+						loadedTask, _ := childWf.GetTask("task")
+						loadedTask.RunID = childRunID
+						err = e.runTask(ctx, childExecCtx, childExecCtx.Artifacts.View(wfID, childRunID), childWf, loadedTask)
+						if err == nil {
+							out = loadedTask.GetOutput()
+						}
+					}
+					err = e.finishCoordinatedRun(ctx, childWfRec, err)
 				}
-				if err = configureRunAgents(childExecCtx, childDef); err == nil {
-					childWf := store.RecordToWorkflow(childWfRec, []store.TaskRecord{childTaskRec})
-					childWf.RunID = childRunID
-					loadedTask, _ := childWf.GetTask("task")
-					loadedTask.RunID = childRunID
-					err = e.runTask(ctx, childExecCtx, childExecCtx.Artifacts.View(wfID, childRunID), childWf, loadedTask)
-					if err == nil {
-						out = loadedTask.GetOutput()
+
+				hStatus, hErr := store.HandoffCompleted, ""
+				if err != nil {
+					hErr = observer.RedactString(err.Error())
+					if errors.Is(err, context.Canceled) {
+						hStatus = store.HandoffCanceled
+					} else {
+						hStatus = store.HandoffFailed
+					}
+					stepMu.Lock()
+					if sel.StepID != "" {
+						stepBlocked[sel.StepID] = "failed"
+					}
+					stepMu.Unlock()
+					if req.FailurePolicy == core.FailurePolicyFailFast {
+						cancel(errGoalFailFast)
+					}
+				} else {
+					stepMu.Lock()
+					if sel.StepID != "" {
+						stepOutputs[sel.StepID] = out
+					}
+					stepMu.Unlock()
+				}
+				pCtx, pStop := persistenceContext(ctx)
+				if uErr := e.store.UpdateHandoff(pCtx, handoff.ID, hStatus, out, hErr); uErr != nil {
+					slog.Error("update coordination handoff", "handoff_id", handoff.ID, "error", uErr)
+					err = errors.Join(err, fmt.Errorf("persist coordination handoff: %w", uErr))
+					if req.FailurePolicy == core.FailurePolicyFailFast {
+						cancel(errGoalFailFast)
 					}
 				}
-				err = e.finishCoordinatedRun(ctx, childWfRec, err)
-			}
-
-			hStatus, hErr := store.HandoffCompleted, ""
-			if err != nil {
-				hErr = observer.RedactString(err.Error())
-				if errors.Is(err, context.Canceled) {
-					hStatus = store.HandoffCanceled
-				} else {
-					hStatus = store.HandoffFailed
-				}
-				if req.FailurePolicy == core.FailurePolicyFailFast {
-					cancel(errGoalFailFast)
-				}
-			}
-			pCtx, pStop := persistenceContext(ctx)
-			if uErr := e.store.UpdateHandoff(pCtx, handoff.ID, hStatus, out, hErr); uErr != nil {
-				slog.Error("update coordination handoff", "handoff_id", handoff.ID, "error", uErr)
-				err = errors.Join(err, fmt.Errorf("persist coordination handoff: %w", uErr))
-				if req.FailurePolicy == core.FailurePolicyFailFast {
-					cancel(errGoalFailFast)
-				}
-			}
-			pStop()
-			outcomes[idx] = childOutcome{capName: sel.Capability, output: out, err: err}
-		}(i, sel)
+				pStop()
+				outcomes[idx] = childOutcome{key: resultKey, stepID: sel.StepID, capName: sel.Capability, output: out, err: err}
+			}(idx, sel)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	merged := make(map[string]any, len(outcomes))
+	var pendingApprovals []string
 	successCount := 0
 	for _, o := range outcomes {
+		if o.waitingApproval {
+			pendingApprovals = append(pendingApprovals, o.key)
+			merged[o.key] = o.output
+			continue
+		}
 		if o.err == nil {
-			merged[o.capName] = o.output
+			merged[o.key] = o.output
 			successCount++
 		} else {
 			partialFail = true
 			if firstErr == nil {
 				firstErr = o.err
 			}
-			merged[o.capName] = map[string]any{"error": observer.RedactString(o.err.Error())}
+			merged[o.key] = map[string]any{"error": observer.RedactString(o.err.Error())}
 		}
 	}
 	if len(missing) > 0 {
@@ -580,14 +745,21 @@ func (e *Executor) runGoal(
 		parentStatus, wfStatus, parentMsg = store.RunFailed, "FAILED", context.DeadlineExceeded.Error()
 	case firstErr != nil && req.FailurePolicy == core.FailurePolicyFailFast:
 		parentStatus, wfStatus, parentMsg = store.RunFailed, "FAILED", observer.RedactString(firstErr.Error())
-	case successCount == 0:
+	case len(pendingApprovals) > 0 && successCount == 0 && firstErr == nil:
+		parentStatus, wfStatus = store.RunCompleted, "COMPLETED"
+	case successCount == 0 && len(pendingApprovals) == 0:
 		parentStatus, wfStatus, parentMsg = store.RunFailed, "FAILED", "all delegated specialists failed"
 		if firstErr != nil {
 			parentMsg += ": " + observer.RedactString(firstErr.Error())
 		}
 	}
 
-	rawMerged, _ := json.Marshal(map[string]any{"merged": merged, "partialFailure": partialFail, "missingCapabilities": missing})
+	rawMerged, _ := json.Marshal(map[string]any{
+		"merged":              merged,
+		"partialFailure":      partialFail,
+		"missingCapabilities": missing,
+		"pendingApprovals":    pendingApprovals,
+	})
 	var artifactData map[string]any
 	_ = json.Unmarshal(rawMerged, &artifactData)
 	pCtx, pStop := persistenceContext(ctx)
