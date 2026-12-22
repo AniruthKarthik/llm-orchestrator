@@ -11,6 +11,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -20,7 +21,38 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-const MaxFileBytes = 8 << 20
+const (
+	DefaultMaxFileBytes = 8 << 20  // 8 MiB default
+	HardMaxFileBytes    = 64 << 20 // 64 MiB safety ceiling
+)
+
+var configuredMaxFileBytes atomic.Int64
+
+func init() {
+	configuredMaxFileBytes.Store(DefaultMaxFileBytes)
+}
+
+// MaxFileBytes returns the active per-file byte limit (defaults to 8 MiB).
+func MaxFileBytes() int {
+	n := int(configuredMaxFileBytes.Load())
+	if n <= 0 {
+		return DefaultMaxFileBytes
+	}
+	return n
+}
+
+// SetMaxFileBytes updates the runtime per-file byte limit (0 resets to default 8 MiB).
+func SetMaxFileBytes(n int) error {
+	if n == 0 {
+		configuredMaxFileBytes.Store(DefaultMaxFileBytes)
+		return nil
+	}
+	if n < 1 || n > HardMaxFileBytes {
+		return fmt.Errorf("%w: MAX_FILE_BYTES must be between 1 and %d", ErrInvalid, HardMaxFileBytes)
+	}
+	configuredMaxFileBytes.Store(int64(n))
+	return nil
+}
 
 type FileRecord struct {
 	Handle         core.FileHandle  `json:"handle"`
@@ -72,7 +104,7 @@ type FileStore interface {
 
 func prepareFile(f FileRecord, workspace string, expected int) (FileRecord, error) {
 	media, params, err := mime.ParseMediaType(f.MediaType)
-	if err != nil || !strings.Contains(media, "/") || strings.IndexFunc(f.Name, unicode.IsControl) >= 0 || strings.ContainsAny(f.MediaType, "\r\n") || len(params) > 1 || (params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8")) || f.Handle.ID == "" || f.Handle.WorkspaceID != workspace || expected < 0 || expected > 10000 || len(f.Data) > MaxFileBytes || len(f.Name) > 255 || f.Name == "" || path.Base(f.Name) != f.Name || strings.ContainsAny(f.Name, "\\\x00\r\n") || f.CreatedBy == "" || !f.ExpiresAt.After(time.Now()) || f.ExpiresAt.After(time.Now().Add(366*24*time.Hour)) {
+	if err != nil || !strings.Contains(media, "/") || strings.IndexFunc(f.Name, unicode.IsControl) >= 0 || strings.ContainsAny(f.MediaType, "\r\n") || len(params) > 1 || (params["charset"] != "" && !strings.EqualFold(params["charset"], "utf-8")) || f.Handle.ID == "" || f.Handle.WorkspaceID != workspace || expected < 0 || expected > 10000 || len(f.Data) > MaxFileBytes() || len(f.Name) > 255 || f.Name == "" || path.Base(f.Name) != f.Name || strings.ContainsAny(f.Name, "\\\x00\r\n") || f.CreatedBy == "" || !f.ExpiresAt.After(time.Now()) || f.ExpiresAt.After(time.Now().Add(366*24*time.Hour)) {
 		return FileRecord{}, fmt.Errorf("%w: invalid file metadata, size or retention", ErrInvalid)
 	}
 	if strings.HasPrefix(media, "text/") && (!utf8.Valid(f.Data) || bytes.IndexByte(f.Data, 0) >= 0) {

@@ -35,8 +35,8 @@ type videoFrameInfo struct {
 }
 
 func validateVideoMagic(mediaType string, data []byte) (string, error) {
-	if len(data) < 12 || len(data) > store.MaxFileBytes {
-		return "", fmt.Errorf("video size must be between 12 and %d bytes (received %d)", store.MaxFileBytes, len(data))
+	if len(data) < 12 || len(data) > store.MaxFileBytes() {
+		return "", fmt.Errorf("video size must be between 12 and %d bytes (received %d)", store.MaxFileBytes(), len(data))
 	}
 	mt := strings.ToLower(strings.TrimSpace(mediaType))
 	switch mt {
@@ -196,7 +196,7 @@ func (w videoProcessWorker) Execute(ctx context.Context, execCtx *ExecutionConte
 
 	var audioWAV []byte
 	if extractAudio && hasAudio {
-		const audioLimit = min(store.MaxFileBytes, providers.MaxAudioBytes)
+		audioLimit := min(store.MaxFileBytes(), providers.MaxAudioBytes)
 		const wavName = "audio.wav"
 		if _, err := runMediaCommand(mediaCtx, scratch, 4096, "ffmpeg",
 			"-y", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",

@@ -402,7 +402,7 @@ func (s *Server) bodyLimitMiddleware(h http.Handler) http.Handler {
 		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch {
 			limit := int64(maxBodyBytes)
 			if r.URL.Path == "/api/v1/files" || strings.HasPrefix(r.URL.Path, "/api/v1/files/") {
-				limit = store.MaxFileBytes
+				limit = int64(store.MaxFileBytes())
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}

@@ -10,8 +10,29 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
+
+// SetEmbeddingProvider attaches an optional embedding provider for hybrid vector + BM25 RAG.
+func (e *Executor) SetEmbeddingProvider(p providers.EmbeddingProvider) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.embeddingProvider = p
+}
+
+func (e *Executor) activeEmbeddingProvider() providers.EmbeddingProvider {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.embeddingProvider
+}
+
+func taskPrivacyTier(task *core.Task) string {
+	if task != nil && task.Options != nil && task.Options.ModelPolicy != nil {
+		return task.Options.ModelPolicy.Privacy
+	}
+	return ""
+}
 
 func buildKnowledgeChunks(input map[string]any, ws string, readFile func(core.FileHandle) (store.FileRecord, error)) ([]store.KnowledgeChunk, error) {
 	locPrefix, _ := input["locationPrefix"].(string)
@@ -145,6 +166,24 @@ func (w knowledgeWorker) Execute(ctx context.Context, execCtx *ExecutionContext,
 			w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "knowledge", w.operation, "", observer.RedactString(pErr.Error()))
 			return nil, pErr
 		}
+		if emb := w.executor.activeEmbeddingProvider(); emb != nil && len(chunks) > 0 {
+			if pErr := providers.CheckEmbeddingPrivacy(emb, taskPrivacyTier(task)); pErr != nil {
+				return nil, fmt.Errorf("%w: %v", ErrPrivacyViolation, pErr)
+			}
+			texts := make([]string, len(chunks))
+			for i, ch := range chunks {
+				if emb.IsLocal() {
+					texts[i] = ch.Text
+				} else {
+					texts[i] = providers.RedactEmbeddingText(ch.Text)
+				}
+			}
+			if vecs, eErr := emb.Embed(ctx, texts); eErr == nil && len(vecs) == len(chunks) {
+				for i := range chunks {
+					chunks[i].Embedding = vecs[i]
+				}
+			}
+		}
 		doc, err := w.executor.store.PutKnowledgeDocument(ctx, store.KnowledgeDocument{
 			SourceType:     sourceType,
 			SourceID:       sourceID,
@@ -181,8 +220,22 @@ func (w knowledgeWorker) Execute(ctx context.Context, execCtx *ExecutionContext,
 				limit = v
 			}
 		}
+		var queryVec []float32
+		if emb := w.executor.activeEmbeddingProvider(); emb != nil && strings.TrimSpace(query) != "" {
+			if pErr := providers.CheckEmbeddingPrivacy(emb, taskPrivacyTier(task)); pErr != nil {
+				return nil, fmt.Errorf("%w: %v", ErrPrivacyViolation, pErr)
+			}
+			qText := query
+			if !emb.IsLocal() {
+				qText = providers.RedactEmbeddingText(query)
+			}
+			if vecs, eErr := emb.Embed(ctx, []string{qText}); eErr == nil && len(vecs) == 1 {
+				queryVec = vecs[0]
+			}
+		}
 		hits, err := w.executor.store.SearchKnowledge(ctx, store.KnowledgeQuery{
 			Query:        query,
+			QueryVector:  queryVec,
 			MemberID:     strings.TrimSpace(memberID),
 			Role:         strings.TrimSpace(role),
 			SourceTypes:  parseStringSliceInput(task.Input["sourceTypes"]),

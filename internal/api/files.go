@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -27,9 +28,10 @@ func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) saveFile(w http.ResponseWriter, r *http.Request, id string, expected int) {
-	data, err := io.ReadAll(io.LimitReader(r.Body, store.MaxFileBytes+1))
-	if err != nil || len(data) > store.MaxFileBytes {
-		writeError(w, 413, "file exceeds 8 MiB or upload failed")
+	maxBytes := store.MaxFileBytes()
+	data, err := io.ReadAll(io.LimitReader(r.Body, int64(maxBytes)+1))
+	if err != nil || len(data) > maxBytes {
+		writeError(w, 413, fmt.Sprintf("file exceeds %d bytes or upload failed", maxBytes))
 		return
 	}
 	expiry := time.Now().Add(30 * 24 * time.Hour)

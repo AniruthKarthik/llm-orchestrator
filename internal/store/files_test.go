@@ -96,7 +96,7 @@ func TestFileValidationAndIntegrity(t *testing.T) {
 	db := NewMemoryStore()
 	f := FileRecord{Handle: core.FileHandle{ID: "safe", WorkspaceID: db.WorkspaceID()}, Name: "x.txt", MediaType: "text/plain", CreatedBy: "owner", ExpiresAt: time.Now().Add(time.Hour), Data: []byte("safe")}
 	for _, alter := range []func(*FileRecord){
-		func(f *FileRecord) { f.Data = make([]byte, MaxFileBytes+1) },
+		func(f *FileRecord) { f.Data = make([]byte, MaxFileBytes()+1) },
 		func(f *FileRecord) { f.Name = "../outside" },
 		func(f *FileRecord) { f.Name = "bad\\name" },
 		func(f *FileRecord) { f.Data = []byte{255} },

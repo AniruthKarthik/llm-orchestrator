@@ -419,7 +419,7 @@ func (w docsWorker) execExport(ctx context.Context, execCtx *ExecutionContext, t
 	defer func() {
 		_ = resp.Body.Close()
 	}()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, store.MaxFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(store.MaxFileBytes())+1))
 	if err != nil {
 		return nil, fmt.Errorf("docs export partial transfer: %w", err)
 	}
@@ -428,8 +428,8 @@ func (w docsWorker) execExport(ctx context.Context, execCtx *ExecutionContext, t
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "google_docs", dest, "", herr.Error())
 		return nil, herr
 	}
-	if len(data) > store.MaxFileBytes {
-		return nil, fmt.Errorf("%w: exported document exceeds max %d bytes", ErrNotApplied, store.MaxFileBytes)
+	if len(data) > store.MaxFileBytes() {
+		return nil, fmt.Errorf("%w: exported document exceeds max %d bytes", ErrNotApplied, store.MaxFileBytes())
 	}
 	if resp.ContentLength >= 0 && int64(len(data)) != resp.ContentLength {
 		return nil, fmt.Errorf("docs export partial transfer: received %d bytes, expected %d", len(data), resp.ContentLength)

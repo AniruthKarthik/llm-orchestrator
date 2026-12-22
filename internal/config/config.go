@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 	"github.com/joho/godotenv"
 )
 
@@ -39,12 +41,25 @@ type DecisionConfig struct {
 	timeoutErr    error
 }
 
+// EmbeddingConfig holds optional settings for hybrid vector RAG embeddings.
+type EmbeddingConfig struct {
+	URL        string
+	APIKey     string
+	Model      string
+	LocalOnly  bool
+	Timeout    time.Duration
+	timeoutErr error
+}
+
 // Config is the top-level configuration structure.
 type Config struct {
-	WorkspaceID string
-	Server      ServerConfig
-	Database    DatabaseConfig
-	Decision    DecisionConfig
+	WorkspaceID     string
+	MaxFileBytes    int
+	maxFileBytesErr error
+	Server          ServerConfig
+	Database        DatabaseConfig
+	Decision        DecisionConfig
+	Embedding       EmbeddingConfig
 }
 
 func parseCommaList(raw string) []string {
@@ -106,8 +121,31 @@ func Load() *Config {
 		}
 	}
 
+	embTimeout := 15 * time.Second
+	var embTimeoutErr error
+	if rawTimeout := strings.TrimSpace(os.Getenv("EMBEDDING_TIMEOUT_MS")); rawTimeout != "" {
+		ms, err := strconv.Atoi(rawTimeout)
+		if err != nil || ms <= 0 {
+			embTimeoutErr = errors.New("EMBEDDING_TIMEOUT_MS must be a positive integer")
+		} else {
+			embTimeout = time.Duration(ms) * time.Millisecond
+		}
+	}
+	maxFileBytes := store.DefaultMaxFileBytes
+	var maxFileBytesErr error
+	if rawMax := strings.TrimSpace(os.Getenv("MAX_FILE_BYTES")); rawMax != "" {
+		n, err := strconv.Atoi(rawMax)
+		if err != nil || n < 1 || n > store.HardMaxFileBytes {
+			maxFileBytesErr = errors.New("MAX_FILE_BYTES must be between 1 and 67108864")
+		} else {
+			maxFileBytes = n
+		}
+	}
+
 	return &Config{
-		WorkspaceID: workspace,
+		WorkspaceID:     workspace,
+		MaxFileBytes:    maxFileBytes,
+		maxFileBytesErr: maxFileBytesErr,
 		Server: ServerConfig{
 			Port: port,
 			Host: host,
@@ -128,11 +166,36 @@ func Load() *Config {
 			FallbackToLLM: os.Getenv("DECISION_BACKEND_FALLBACK_LLM") == "true",
 			timeoutErr:    decTimeoutErr,
 		},
+		Embedding: EmbeddingConfig{
+			URL:        strings.TrimSpace(os.Getenv("EMBEDDING_URL")),
+			APIKey:     strings.TrimSpace(os.Getenv("EMBEDDING_API_KEY")),
+			Model:      strings.TrimSpace(os.Getenv("EMBEDDING_MODEL")),
+			LocalOnly:  os.Getenv("EMBEDDING_LOCAL_ONLY") == "true",
+			Timeout:    embTimeout,
+			timeoutErr: embTimeoutErr,
+		},
 	}
 }
 
 // Validate runs before opening storage or registering provider credentials.
 func (c *Config) Validate() error {
+	if c.maxFileBytesErr != nil {
+		return c.maxFileBytesErr
+	}
+	if c.Embedding.timeoutErr != nil {
+		return c.Embedding.timeoutErr
+	}
+	if c.Embedding.URL != "" {
+		if _, err := providers.NewHTTPEmbeddingProvider(providers.HTTPEmbeddingConfig{
+			BaseURL:   c.Embedding.URL,
+			APIKey:    c.Embedding.APIKey,
+			Model:     c.Embedding.Model,
+			LocalOnly: c.Embedding.LocalOnly,
+			Timeout:   c.Embedding.Timeout,
+		}); err != nil {
+			return err
+		}
+	}
 	if c.Decision.timeoutErr != nil {
 		return c.Decision.timeoutErr
 	}

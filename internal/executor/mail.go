@@ -32,13 +32,16 @@ import (
 const (
 	imapReadScope   = "imap.read"
 	smtpSendScope   = "smtp.send"
-	maxIMAPMsgBytes = store.MaxFileBytes + (512 << 10)
 	maxSMTPBody     = 256 << 10
 	maxIMAPBatch    = 100
 	defaultIMAPPort = 993
 	defaultSMTPPort = 465
 	mailIOTimeout   = 15 * time.Second
 )
+
+func maxIMAPMsgBytes() int {
+	return store.MaxFileBytes() + (512 << 10)
+}
 
 func hasMailScope(scopes []string, operation string) bool {
 	want := imapReadScope
@@ -399,13 +402,14 @@ type parsedAttachment struct {
 }
 
 func decodeTransferBody(r io.Reader, enc string) ([]byte, error) {
+	limit := int64(store.MaxFileBytes()) + 1
 	switch strings.ToLower(strings.TrimSpace(enc)) {
 	case "base64":
-		return io.ReadAll(io.LimitReader(base64.NewDecoder(base64.StdEncoding, r), store.MaxFileBytes+1))
+		return io.ReadAll(io.LimitReader(base64.NewDecoder(base64.StdEncoding, r), limit))
 	case "quoted-printable":
-		return io.ReadAll(io.LimitReader(quotedprintable.NewReader(r), store.MaxFileBytes+1))
+		return io.ReadAll(io.LimitReader(quotedprintable.NewReader(r), limit))
 	default:
-		return io.ReadAll(io.LimitReader(r, store.MaxFileBytes+1))
+		return io.ReadAll(io.LimitReader(r, limit))
 	}
 }
 
@@ -447,8 +451,8 @@ func extractMIMEParts(mediaType string, params map[string]string, body io.Reader
 	if err != nil {
 		return err
 	}
-	if len(data) > store.MaxFileBytes {
-		return fmt.Errorf("%w: attachment exceeds max %d bytes", ErrNotApplied, store.MaxFileBytes)
+	if len(data) > store.MaxFileBytes() {
+		return fmt.Errorf("%w: attachment exceeds max %d bytes", ErrNotApplied, store.MaxFileBytes())
 	}
 	if isAtt {
 		name := path.Base(strings.ReplaceAll(filename, "\\", "/"))
@@ -513,7 +517,7 @@ func readIMAPCommand(br *bufio.Reader, conn net.Conn, tag, cmd string, secret st
 		}
 		line = strings.TrimRight(line, "\r\n")
 		if size, ok := parseLiteralSize(line); ok {
-			if size > maxIMAPMsgBytes {
+			if size > maxIMAPMsgBytes() {
 				return lines, literals, fmt.Errorf("%w: IMAP literal (%d bytes) exceeds limit", ErrNotApplied, size)
 			}
 			buf := make([]byte, size)

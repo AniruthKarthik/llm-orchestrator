@@ -35,6 +35,7 @@ type Executor struct {
 	decisionBackendDefault DecisionBackend
 	decisionBackends       map[string]DecisionBackend
 	goalPlanner            GoalPlanner
+	embeddingProvider      providers.EmbeddingProvider
 	toolSecretResolver     ToolSecretResolver
 	connectorTokenResolver ConnectorTokenResolver
 	registry               *WorkerRegistry

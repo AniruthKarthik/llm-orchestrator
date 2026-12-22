@@ -423,8 +423,8 @@ func (w driveWorker) execDownload(ctx context.Context, execCtx *ExecutionContext
 	if sStr, ok := meta["size"].(string); ok && sStr != "" {
 		if n, parseErr := strconv.ParseInt(sStr, 10, 64); parseErr == nil {
 			declaredSize = n
-			if n > store.MaxFileBytes {
-				return nil, fmt.Errorf("%w: drive file exceeds max %d bytes", ErrNotApplied, store.MaxFileBytes)
+			if n > int64(store.MaxFileBytes()) {
+				return nil, fmt.Errorf("%w: drive file exceeds max %d bytes", ErrNotApplied, store.MaxFileBytes())
 			}
 		}
 	}
@@ -460,12 +460,12 @@ func (w driveWorker) execDownload(ctx context.Context, execCtx *ExecutionContext
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, driveHTTPError(resp.StatusCode, false)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, store.MaxFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(store.MaxFileBytes())+1))
 	if err != nil {
 		return nil, fmt.Errorf("drive partial transfer: %w", err)
 	}
-	if len(data) > store.MaxFileBytes {
-		return nil, fmt.Errorf("%w: downloaded drive file exceeds max %d bytes", ErrNotApplied, store.MaxFileBytes)
+	if len(data) > store.MaxFileBytes() {
+		return nil, fmt.Errorf("%w: downloaded drive file exceeds max %d bytes", ErrNotApplied, store.MaxFileBytes())
 	}
 	if resp.ContentLength >= 0 && int64(len(data)) != resp.ContentLength {
 		return nil, fmt.Errorf("drive partial transfer: received %d bytes, expected %d", len(data), resp.ContentLength)

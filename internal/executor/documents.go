@@ -271,7 +271,7 @@ func readZipEntryBounded(f *zip.File, total *int64) ([]byte, error) {
 }
 
 func readXLSXSheets(data []byte) ([]extractedSheet, error) {
-	if len(data) == 0 || len(data) > store.MaxFileBytes {
+	if len(data) == 0 || len(data) > store.MaxFileBytes() {
 		return nil, fmt.Errorf("%w: invalid xlsx size", ErrNotApplied)
 	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
@@ -1201,8 +1201,8 @@ func (w documentConvertWorker) Execute(ctx context.Context, execCtx *ExecutionCo
 	if err != nil {
 		return nil, fmt.Errorf("%w: convert document to %s: %v", ErrNotApplied, targetFormat, err)
 	}
-	if len(outBytes) > store.MaxFileBytes {
-		return nil, fmt.Errorf("%w: converted output exceeds %d bytes", ErrNotApplied, store.MaxFileBytes)
+	if len(outBytes) > store.MaxFileBytes() {
+		return nil, fmt.Errorf("%w: converted output exceeds %d bytes", ErrNotApplied, store.MaxFileBytes())
 	}
 	actor := ActorFrom(ctx)
 	if execCtx != nil && execCtx.requestedBy != "" {

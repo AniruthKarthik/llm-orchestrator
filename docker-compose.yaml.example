@@ -1,6 +1,10 @@
 services:
   # ─── PostgreSQL ─────────────────────────────────────────────────────────────
   postgres:
+    # Default image works out of the box (BM25 + real[] cosine fallback).
+    # For native pgvector indexing, switch to: pgvector/pgvector:pg17
+    # (pg_dump / pg_restore remains compatible because embedding is stored as real[]
+    # unless you add a dedicated vector index.)
     image: postgres:17-alpine
     restart: unless-stopped
     environment:

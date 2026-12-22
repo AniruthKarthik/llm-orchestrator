@@ -440,8 +440,8 @@ func (w gmailWorker) execFetch(ctx context.Context, execCtx *ExecutionContext, t
 							}
 						}
 					}
-					if len(attData) > store.MaxFileBytes {
-						return nil, fmt.Errorf("%w: attachment %q exceeds max %d bytes", ErrNotApplied, filename, store.MaxFileBytes)
+					if len(attData) > store.MaxFileBytes() {
+						return nil, fmt.Errorf("%w: attachment %q exceeds max %d bytes", ErrNotApplied, filename, store.MaxFileBytes())
 					}
 					if mimeType == "" {
 						mimeType = "application/octet-stream"

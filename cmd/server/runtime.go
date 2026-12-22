@@ -16,6 +16,7 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
@@ -125,6 +126,24 @@ func openRuntime(cfg *config.Config, spec config.Workspace, shared bool) (_ *wor
 	tp := core.NewToolPolicy()
 
 	exec := executor.NewExecutor(wr, ar, mem, tr, tp, eb, s)
+	if cfg.MaxFileBytes > 0 {
+		if err := store.SetMaxFileBytes(cfg.MaxFileBytes); err != nil {
+			return nil, fmt.Errorf("configure MAX_FILE_BYTES: %w", err)
+		}
+	}
+	if cfg.Embedding.URL != "" {
+		emb, err := providers.NewHTTPEmbeddingProvider(providers.HTTPEmbeddingConfig{
+			BaseURL:   cfg.Embedding.URL,
+			APIKey:    cfg.Embedding.APIKey,
+			Model:     cfg.Embedding.Model,
+			LocalOnly: cfg.Embedding.LocalOnly,
+			Timeout:   cfg.Embedding.Timeout,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("configure embedding provider: %w", err)
+		}
+		exec.SetEmbeddingProvider(emb)
+	}
 	if err := exec.SetOverlapPolicies(spec.OverlapPolicies); err != nil {
 		return nil, err
 	}
