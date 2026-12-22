@@ -141,6 +141,7 @@ type mcpWorker struct{ executor *Executor }
 
 func (w mcpWorker) Execute(ctx context.Context, execCtx *ExecutionContext, task *core.Task) (map[string]any, error) {
 	var in struct {
+		ServerID        string         `json:"serverId"`
 		Endpoint        string         `json:"endpoint"`
 		Tool            string         `json:"tool"`
 		Arguments       map[string]any `json:"arguments"`
@@ -150,8 +151,53 @@ func (w mcpWorker) Execute(ctx context.Context, execCtx *ExecutionContext, task 
 		TimeoutMs       int            `json:"timeoutMs"`
 	}
 	raw, err := json.Marshal(task.Input)
-	if err != nil || json.Unmarshal(raw, &in) != nil || in.Endpoint == "" || in.Tool == "" {
-		return nil, fmt.Errorf("%w: endpoint and tool are required for mcp.call", ErrNotApplied)
+	if err != nil || json.Unmarshal(raw, &in) != nil || in.Tool == "" || (in.Endpoint == "" && in.ServerID == "") {
+		return nil, fmt.Errorf("%w: tool and either serverId or endpoint are required for mcp.call", ErrNotApplied)
+	}
+	if in.ServerID != "" {
+		server, sErr := w.executor.store.GetMCPServer(ctx, strings.TrimSpace(in.ServerID))
+		if sErr != nil {
+			w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "mcp", "server:"+in.ServerID, "", sErr.Error())
+			return nil, fmt.Errorf("%w: %v", ErrNotApplied, sErr)
+		}
+		if in.TimeoutMs > 0 && in.TimeoutMs <= store.MaxMCPTimeoutMs {
+			server.TimeoutMs = in.TimeoutMs
+		}
+		secret := ""
+		if server.CredentialID != "" {
+			secret, err = w.executor.resolveInteropSecret(ctx, server.CredentialID, task.ID, "mcp:"+in.Tool, server.Endpoint, server.ProtocolVersion)
+			if err != nil {
+				w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "mcp", "server:"+server.ID, "", err.Error())
+				return nil, err
+			}
+		}
+		client, cErr := NewMCPClient(ctx, server, secret)
+		if cErr != nil {
+			w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "mcp", "server:"+server.ID, "", cErr.Error())
+			return nil, cErr
+		}
+		defer func() {
+			_ = client.Close()
+		}()
+		if _, err := client.Initialize(ctx); err != nil {
+			w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "mcp", "server:"+server.ID, "", err.Error())
+			return nil, err
+		}
+		if isMCPToolSideEffect(server, in.Tool, nil) && !hasMCPToolApproval(ctx) {
+			approved := task.RequiresApproval && task.Status == core.TaskRunning
+			if !approved {
+				err := fmt.Errorf("%w: MCP write tool %q on server %q requires explicit approval", core.ErrToolApprovalBlocked, in.Tool, server.ID)
+				w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "mcp", "server:"+server.ID, "", err.Error())
+				return nil, err
+			}
+		}
+		result, err := client.CallTool(ctx, in.Tool, in.Arguments)
+		if err != nil {
+			w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "mcp", "server:"+server.ID, "", err.Error())
+			return nil, err
+		}
+		w.executor.emitInteropEvent(ctx, execCtx, events.ToolInvoked, task, "mcp", "server:"+server.ID, "", "")
+		return result, nil
 	}
 	if in.ProtocolVersion == "" {
 		in.ProtocolVersion = supportedMCPProtocol

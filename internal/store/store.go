@@ -17,6 +17,7 @@ type Store interface {
 	WorkerStore
 	CatalogStore
 	ToolStore
+	MCPServerStore
 	HandoffStore
 	ModelConnectionStore
 	ConnectorStore

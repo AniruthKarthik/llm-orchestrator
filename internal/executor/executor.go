@@ -109,6 +109,7 @@ func NewExecutor(
 	}
 	registerBuiltin("tool.invoke", toolStepWorker{executor: exec})
 	registerBuiltin("mcp.call", mcpWorker{executor: exec})
+	registerBuiltin("mcp.list_tools", mcpListToolsWorker{executor: exec})
 	registerBuiltin("a2a.invoke", a2aWorker{executor: exec})
 	registerBuiltin("decision.classify", decisionWorker{executor: exec})
 	registerBuiltin("decision.evaluate", decisionEvalWorker{executor: exec})

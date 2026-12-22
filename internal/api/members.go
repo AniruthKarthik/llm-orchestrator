@@ -52,6 +52,7 @@ func allowed(role, route string) bool {
 		"GET /api/v1/template-instances",
 		"GET /api/v1/published-apps", "GET /api/v1/published-apps/{slug}",
 		"GET /api/v1/tools", "GET /api/v1/tools/{name}",
+		"GET /api/v1/mcp/servers", "GET /api/v1/mcp/servers/{id}",
 		mcpRoute, "GET /api/v1/a2a/agent", "GET /api/v1/a2a/tasks/{runID}", "GET /api/v1/goals/{runID}":
 		return validRole(role)
 	case "POST /api/v1/workflows/validate":
@@ -73,6 +74,7 @@ func allowed(role, route string) bool {
 		"POST /api/v1/a2a/tasks", "POST /api/v1/a2a/tasks/{runID}/cancel", "POST /api/v1/a2a/tasks/{runID}/resume",
 		"POST /api/v1/goals", "POST /api/v1/goals/{runID}/cancel",
 		"POST /api/v1/decisions/classify", "POST /api/v1/decisions/evaluate",
+		"POST /api/v1/mcp/servers/{id}/tools",
 		"POST /api/v1/connectors", "DELETE /api/v1/connectors/{id}",
 		"POST /api/v1/connectors/{id}/connect", "POST /api/v1/connectors/{id}/refresh", "POST /api/v1/connectors/{id}/revoke",
 		"POST /api/v1/memories/prune",

@@ -23,6 +23,7 @@ type MemoryStore struct {
 	agentVersions map[string][]AgentVersion
 	agentHeads    map[string]int
 	tools         map[string]ToolAction
+	mcpServers    map[string]MCPServer
 	handoffs      map[string]HandoffRecord
 	modelConns    map[string]ModelConnection
 	connectors        map[string]ConnectorGrant
@@ -77,6 +78,7 @@ func NewMemoryStore() *MemoryStore {
 		agentVersions: make(map[string][]AgentVersion),
 		agentHeads:    make(map[string]int),
 		tools:         make(map[string]ToolAction),
+		mcpServers:    make(map[string]MCPServer),
 		handoffs:      make(map[string]HandoffRecord),
 		modelConns:    make(map[string]ModelConnection),
 		connectors:        make(map[string]ConnectorGrant),
