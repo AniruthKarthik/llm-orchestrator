@@ -250,8 +250,8 @@ func TestPostgresArtifactMigrations(t *testing.T) {
 			}
 			mustMigrate(t, m.Up())
 			version, dirty, err := m.Version()
-			if err != nil || version != 42 || dirty {
-				t.Fatalf("expected clean version 42, got %d, dirty=%v, err=%v", version, dirty, err)
+			if err != nil || version != 45 || dirty {
+				t.Fatalf("expected clean version 45, got %d, dirty=%v, err=%v", version, dirty, err)
 			}
 			if scenario.upgrade == nil {
 				seedLegacyTask(t, db)
@@ -726,6 +726,7 @@ func TestPostgresKnowledgeProvenanceMigration(t *testing.T) {
 		if hits, err := db.SearchKnowledge(ctx, owner); err != nil || len(hits) != 0 {
 			t.Fatalf("legacy chunks were exposed: %+v (%v)", hits, err)
 		}
+		mustMigrate(t, migration.Up())
 		doc, err := db.PutKnowledgeDocument(ctx, KnowledgeDocument{SourceType: "manual", SourceID: "source"}, ChunkKnowledgeText("Re-enrolled data", "section", 100))
 		if err != nil || doc.RequiresReindex || doc.ID != "legacy" {
 			t.Fatalf("re-enrolled publication = %+v (%v)", doc, err)
