@@ -23,13 +23,27 @@ import {
 import '@xyflow/react/dist/style.css';
 
 import TaskNode from '@/components/builder/TaskNode';
+import { TaskInspector, type InspectorTab } from '@/components/builder/TaskInspector';
 import {
-  Save, Play, Plus, ArrowLeft, Settings2, Loader2, AlertCircle, Terminal, GitBranch,
+  Save, Play, Plus, ArrowLeft, Loader2, AlertCircle, Terminal, GitBranch,
   CheckCircle2, ShieldCheck, Package, Undo2, Redo2, LayoutGrid, Map as MapIcon,
-  ChevronRight, ChevronDown, Copy, Trash2, Unlink,
+  ChevronRight, ChevronDown, Copy, Trash2, Unlink, Eye,
 } from 'lucide-react';
 import { useWorkflowStore } from '@/store/useWorkflowStore';
 import { toast } from '@/store/useToastStore';
+import { useDirtyGuard } from '@/context/DirtyGuardContext';
+import { useSession } from '@/context/SessionContext';
+import { getCapabilities } from '@/lib/permissions';
+import {
+  canConnect,
+  cloneHistoryEntry,
+  computeAutoLayout,
+  isBoundAgentId,
+  newTaskData,
+  normalizeGraphSnapshot,
+  workflowPayload,
+  type WorkflowSettings,
+} from '@/lib/workflowGraph';
 import api from '@/api/client';
 import { cn } from '@/lib/utils';
 import { useWsContext } from '@/context/WsContext';
@@ -89,7 +103,6 @@ function nodeIdAtPoint(x: number, y: number): string | null {
     const nodeId = nodeEl?.getAttribute('data-id');
     if (nodeId) return nodeId;
   }
-  // Fallback for points right on a node's border or invalid opposite handle
   const PAD = 8;
   const nodeEls = document.querySelectorAll('.react-flow__node[data-id]');
   for (let i = nodeEls.length - 1; i >= 0; i -= 1) {
@@ -102,89 +115,11 @@ function nodeIdAtPoint(x: number, y: number): string | null {
   return null;
 }
 
-function canConnect(source: string, target: string, edges: Edge[]) {
-  if (source === target || edges.some((edge) => edge.source === source && edge.target === target)) return false;
-  const visited = new Set<string>();
-  const pending = [target];
-  while (pending.length) {
-    const id = pending.pop()!;
-    if (id === source) return false;
-    if (visited.has(id)) continue;
-    visited.add(id);
-    for (const edge of edges) {
-      if (edge.source === id) pending.push(edge.target);
-    }
-  }
-  return true;
-}
-
-function executionOptions(data: Node['data']) {
-  if (typeof data.optionsText !== 'string') return data.options;
-  if (!data.optionsText.trim()) return undefined;
-  try {
-    const value: unknown = JSON.parse(data.optionsText);
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
-    return value;
-  } catch {
-    throw new Error(`Execution options for ${String(data.label)} must be a JSON object.`);
-  }
-}
-
-function workflowPayload(
-  id: string | undefined, name: string, description: string,
-  settings: { timeoutMs: number; failurePolicy?: string }, nodes: Node[], edges: Edge[],
-) {
-  const dependencies = new Map<string, string[]>();
-  for (const { source, target } of edges) {
-    const parents = dependencies.get(target) ?? [];
-    parents.push(source);
-    dependencies.set(target, parents);
-  }
-  return {
-    id,
-    name: name.trim(),
-    description,
-    ...settings,
-    tasks: nodes.map(({ id, data }) => ({
-      id,
-      name: data.label as string,
-      description: (data.description as string) ?? '',
-      input: (data.config as Record<string, unknown>) ?? {},
-      dependencies: dependencies.get(id) ?? [],
-      agentId: typeof data.agentId === 'string' && data.agentId && !data.agentId.startsWith('generated-') ? data.agentId : undefined,
-      provider: (data.provider as string) ?? '',
-      model: (data.model as string) ?? '',
-      systemPrompt: (data.systemPrompt as string) ?? '',
-      requiresApproval: Boolean(data.requiresApproval),
-      outputSchema: data.outputSchema,
-      options: executionOptions(data),
-      failurePolicy: data.failurePolicy,
-      maxRetries: (data.maxRetries as number) ?? 0,
-      timeoutMs: (data.timeoutMs as number) ?? 0,
-    })),
-  };
-}
-
-function newTaskData() {
-  return {
-    label: 'New Task',
-    status: 'PENDING',
-    config: {},
-    agentId: '',
-    provider: '',
-    model: '',
-    systemPrompt: '',
-    maxRetries: 3,
-    timeoutMs: 30000,
-    requiresApproval: false,
-  };
-}
-
 export default function WorkflowBuilderPage() {
   const { id } = useParams();
   return (
     <ReactFlowProvider>
-      <WorkflowBuilderPageInner key={id ?? "new"} />
+      <WorkflowBuilderPageInner key={id ?? 'new'} />
     </ReactFlowProvider>
   );
 }
@@ -192,6 +127,13 @@ export default function WorkflowBuilderPage() {
 function WorkflowBuilderPageInner() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const { role } = useSession();
+  const caps = getCapabilities(role);
+  const canEdit = !role || caps.canAuthor;
+  const canExecute = !role || caps.canOperate;
+  const canValidate = !role || caps.canValidate;
+
+  const { registerGuard, confirmLeave } = useDirtyGuard();
   const { providers, fetchProviders, agents, fetchAgents } = useWorkflowStore();
   const { addListener } = useWsContext();
 
@@ -202,7 +144,9 @@ function WorkflowBuilderPageInner() {
   const [isExecuting, setIsExecuting] = useState(false);
   const [isValidating, setIsValidating] = useState(false);
   const [validationBanner, setValidationBanner] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [lastRunId, setLastRunId] = useState<string | null>(null);
+  const [lastRunStatus, setLastRunStatus] = useState<string | null>(null);
   const [showPackageModal, setShowPackageModal] = useState(false);
   const [pkgId, setPkgId] = useState('');
   const [pkgName, setPkgName] = useState('');
@@ -212,35 +156,66 @@ function WorkflowBuilderPageInner() {
   const [pkgError, setPkgError] = useState('');
   const [workflowName, setWorkflowName] = useState('Untitled Workflow');
   const [workflowDesc, setWorkflowDesc] = useState('');
-  const [activeTab, setActiveTab] = useState<'config' | 'prompt' | 'result' | 'advanced'>('config');
+  const [activeTab, setActiveTab] = useState<InspectorTab>('config');
   const [saveError, setSaveError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const savedWorkflowId = id ?? null;
-  const savedDefinition = useRef<string | null>(null);
-  const workflowRequest = useRef<AbortController | null>(null);
-  const planRequest = useRef<AbortController | null>(null);
-  const resultRequest = useRef<AbortController | null>(null);
-  const [executionPlan, setExecutionPlan] = useState<ExecutionPlan | null>(null);
-  const [planError, setPlanError] = useState<string | null>(null);
-  const [planOpen, setPlanOpen] = useState(true);
+
+  const [isCompact, setIsCompact] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false,
+  );
+  const [planOpen, setPlanOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  );
   const [showMiniMap, setShowMiniMap] = useState(false);
-  const [savedSnapshot, setSavedSnapshot] = useState<string | null>(null);
+
+  const initialEmptySnapshot = useMemo(
+    () => normalizeGraphSnapshot(undefined, 'Untitled Workflow', '', { timeoutMs: 0 }, [], []),
+    [],
+  );
+  const [savedSnapshot, setSavedSnapshot] = useState<string>(
+    () => (savedWorkflowId ? '' : initialEmptySnapshot),
+  );
+  const savedLoadedRef = useRef(!savedWorkflowId);
+  const bypassGuardRef = useRef(false);
+
   const [contextMenu, setContextMenu] = useState<
     | { kind: 'node'; id: string; x: number; y: number }
     | { kind: 'edge'; id: string; x: number; y: number }
     | null
   >(null);
+
   const undoStack = useRef<Array<{ nodes: Node[]; edges: Edge[] }>>([]);
   const redoStack = useRef<Array<{ nodes: Node[]; edges: Edge[] }>>([]);
+  const pendingEditBaselineRef = useRef<{ snapshot: string; entry: { nodes: Node[]; edges: Edge[] } } | null>(null);
+  const dragStartRef = useRef<{ positions: string; entry: { nodes: Node[]; edges: Edge[] } } | null>(null);
   const [historyMeta, setHistoryMeta] = useState({ canUndo: false, canRedo: false });
+
   const [selectedTaskResult, setSelectedTaskResult] = useState<unknown>(null);
-  const [workflowSettings, setWorkflowSettings] = useState({ timeoutMs: 0, failurePolicy: undefined as string | undefined });
+  const [workflowSettings, setWorkflowSettings] = useState<WorkflowSettings>({ timeoutMs: 0, failurePolicy: undefined });
+
+  const workflowRequest = useRef<AbortController | null>(null);
+  const planRequest = useRef<AbortController | null>(null);
+  const resultRequest = useRef<AbortController | null>(null);
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
+  const [executionPlan, setExecutionPlan] = useState<ExecutionPlan | null>(null);
+  const [planError, setPlanError] = useState<string | null>(null);
 
   // Live execution log
-  interface ExecLog { type: string; taskId?: string; msg: string; time: string }
+  interface ExecLog { type: string; taskId?: string; runId?: string; msg: string; time: string }
   const [execLogs, setExecLogs] = useState<ExecLog[]>([]);
   const [showExecPanel, setShowExecPanel] = useState(false);
   const logsEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const onChange = () => {
+      setIsCompact(mq.matches);
+      if (mq.matches) setPlanOpen(false);
+    };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   const loadExecutionPlan = useCallback(async (wfId: string) => {
     planRequest.current?.abort();
@@ -258,13 +233,18 @@ function WorkflowBuilderPageInner() {
     }
   }, []);
 
-  // Subscribe to WS events for this workflow
+  const lastRunIdRef = useRef<string | null>(lastRunId);
+  useEffect(() => { lastRunIdRef.current = lastRunId; }, [lastRunId]);
+
+  // Subscribe to WS events for this workflow (scoped to lastRunId when launched from this view)
   useEffect(() => {
     const currentWfId = savedWorkflowId;
     if (!currentWfId) return;
 
     const unsubscribe = addListener((e: WsEvent) => {
       if (e.workflowId !== currentWfId) return;
+      const activeRun = lastRunIdRef.current;
+      if (activeRun && e.runId && e.runId !== activeRun) return;
 
       const time = new Date().toLocaleTimeString();
       let msg = '';
@@ -273,20 +253,23 @@ function WorkflowBuilderPageInner() {
         case 'WORKFLOW_STARTED':
           resultRequest.current?.abort();
           setSelectedTaskResult(null);
+          setLastRunStatus('RUNNING');
           msg = 'Workflow execution started';
           break;
         case 'WORKFLOW_COMPLETED':
+          setLastRunStatus('COMPLETED');
           void loadExecutionPlan(currentWfId);
           msg = '✓ Workflow completed successfully';
           break;
         case 'WORKFLOW_FAILED':
+          setLastRunStatus('FAILED');
           void loadExecutionPlan(currentWfId);
           msg = `✗ Workflow failed: ${(e.payload?.error as string) ?? 'unknown error'}`;
           break;
-        case 'TASK_STARTED':       msg = `Task started: ${e.taskId}`; break;
-        case 'TASK_COMPLETED':     msg = `✓ Task completed: ${e.taskId}`; break;
-        case 'TASK_SKIPPED':       msg = `Task skipped: ${e.taskId}`; break;
-        case 'TASK_CANCELED':      msg = `Task canceled: ${e.taskId}`; break;
+        case 'TASK_STARTED': msg = `Task started: ${e.taskId}`; break;
+        case 'TASK_COMPLETED': msg = `✓ Task completed: ${e.taskId}`; break;
+        case 'TASK_SKIPPED': msg = `Task skipped: ${e.taskId}`; break;
+        case 'TASK_CANCELED': msg = `Task canceled: ${e.taskId}`; break;
         case 'TASK_FAILED': {
           const errMsg = (e.payload?.error as string) ?? 'unknown error';
           msg = `✗ Task failed: ${e.taskId} — ${errMsg}`;
@@ -296,7 +279,7 @@ function WorkflowBuilderPageInner() {
         default: msg = `${e.type} — task: ${e.taskId ?? 'n/a'}`;
       }
 
-      setExecLogs((prev) => [...prev.slice(-199), { type: e.type, taskId: e.taskId, msg, time }]);
+      setExecLogs((prev) => [...prev.slice(-199), { type: e.type, taskId: e.taskId, runId: e.runId, msg, time }]);
 
       if (e.taskId) {
         const statusMap: Record<string, string> = {
@@ -311,15 +294,15 @@ function WorkflowBuilderPageInner() {
         if (newStatus) {
           setNodes((nds) =>
             nds.map((n) =>
-              n.id === e.taskId ? { ...n, data: { ...n.data, status: newStatus } } : n
-            )
+              n.id === e.taskId ? { ...n, data: { ...n.data, status: newStatus } } : n,
+            ),
           );
           setExecutionPlan((plan) => {
             if (!plan) return plan;
             return {
               ...plan,
               nodes: plan.nodes.map((n) =>
-                n.id === e.taskId ? { ...n, status: newStatus } : n
+                n.id === e.taskId ? { ...n, status: newStatus } : n,
               ),
             };
           });
@@ -331,13 +314,12 @@ function WorkflowBuilderPageInner() {
             return {
               ...plan,
               nodes: plan.nodes.map((n) =>
-                n.id === e.taskId ? { ...n, attempt } : n
+                n.id === e.taskId ? { ...n, attempt } : n,
               ),
             };
           });
         }
       }
-
     });
 
     return unsubscribe;
@@ -357,27 +339,113 @@ function WorkflowBuilderPageInner() {
   }, []);
 
   const pushHistory = useCallback((curNodes: Node[], curEdges: Edge[]) => {
-    undoStack.current = [...undoStack.current.slice(-29), { nodes: curNodes, edges: curEdges }];
+    undoStack.current = [...undoStack.current.slice(-29), cloneHistoryEntry(curNodes, curEdges)];
     redoStack.current = [];
     syncHistoryMeta();
   }, [syncHistoryMeta]);
 
-  const deleteTask = useCallback((id: string) => {
+  const deleteTask = useCallback((taskId: string) => {
     pushHistory(nodesRef.current, edgesRef.current);
-    setNodes((nds) => nds.filter((node) => node.id !== id));
-    setEdges((eds) => eds.filter((edge) => edge.source !== id && edge.target !== id));
-    setSelectedNode((node) => node?.id === id ? null : node);
+    setNodes((nds) => nds.filter((node) => node.id !== taskId));
+    setEdges((eds) => eds.filter((edge) => edge.source !== taskId && edge.target !== taskId));
+    setSelectedNode((node) => (node?.id === taskId ? null : node));
   }, [pushHistory, setNodes, setEdges]);
 
   const onConnect = useCallback((params: Connection) => {
-    if (!params.source || !params.target) return;
+    if (!canEdit || !params.source || !params.target) return;
     if (!canConnect(params.source, params.target, edgesRef.current)) return;
     pushHistory(nodesRef.current, edgesRef.current);
     setEdges((eds) => {
       if (!canConnect(params.source, params.target, eds)) return eds;
       return addEdge(createStyledEdge({ source: params.source, target: params.target }), eds);
     });
-  }, [pushHistory, setEdges]);
+  }, [canEdit, pushHistory, setEdges]);
+
+  const handleToggleDependency = useCallback((sourceId: string, targetId: string, connect: boolean) => {
+    if (!canEdit) return;
+    if (connect) {
+      if (!canConnect(sourceId, targetId, edgesRef.current)) return;
+      pushHistory(nodesRef.current, edgesRef.current);
+      setEdges((eds) => {
+        if (!canConnect(sourceId, targetId, eds)) return eds;
+        return addEdge(createStyledEdge({ source: sourceId, target: targetId }), eds);
+      });
+    } else {
+      pushHistory(nodesRef.current, edgesRef.current);
+      setEdges((eds) => eds.filter((e) => !(e.source === sourceId && e.target === targetId)));
+    }
+  }, [canEdit, pushHistory, setEdges]);
+
+  const handleBeforeDelete = useCallback(async ({ nodes: delNodes, edges: delEdges }: { nodes: Node[]; edges: Edge[] }) => {
+    if (!canEdit) return false;
+    if (delNodes.length > 0 || delEdges.length > 0) {
+      pushHistory(nodesRef.current, edgesRef.current);
+      if (selectedNode && delNodes.some((n) => n.id === selectedNode.id)) {
+        setSelectedNode(null);
+      }
+    }
+    return true;
+  }, [canEdit, pushHistory, selectedNode]);
+
+  const onNodeDragStart = useCallback(() => {
+    if (!canEdit) return;
+    dragStartRef.current = {
+      positions: JSON.stringify(nodesRef.current.map((n) => [n.id, Math.round(n.position.x), Math.round(n.position.y)])),
+      entry: cloneHistoryEntry(nodesRef.current, edgesRef.current),
+    };
+  }, [canEdit]);
+
+  const onNodeDragStop = useCallback(() => {
+    const start = dragStartRef.current;
+    dragStartRef.current = null;
+    if (!start || !canEdit) return;
+    const after = JSON.stringify(nodesRef.current.map((n) => [n.id, Math.round(n.position.x), Math.round(n.position.y)]));
+    if (after !== start.positions) {
+      undoStack.current = [...undoStack.current.slice(-29), start.entry];
+      redoStack.current = [];
+      syncHistoryMeta();
+    }
+  }, [canEdit, syncHistoryMeta]);
+
+  const beginInspectorEdit = useCallback(() => {
+    if (pendingEditBaselineRef.current) return;
+    pendingEditBaselineRef.current = {
+      snapshot: JSON.stringify(nodesRef.current.map((n) => ({
+        id: n.id,
+        label: n.data.label,
+        description: n.data.description,
+        config: n.data.config,
+        inputText: n.data.inputText,
+        optionsText: n.data.optionsText,
+        systemPrompt: n.data.systemPrompt,
+        maxRetries: n.data.maxRetries,
+        timeoutMs: n.data.timeoutMs,
+      }))),
+      entry: cloneHistoryEntry(nodesRef.current, edgesRef.current),
+    };
+  }, []);
+
+  const commitInspectorEdit = useCallback(() => {
+    const baseline = pendingEditBaselineRef.current;
+    pendingEditBaselineRef.current = null;
+    if (!baseline) return;
+    const current = JSON.stringify(nodesRef.current.map((n) => ({
+      id: n.id,
+      label: n.data.label,
+      description: n.data.description,
+      config: n.data.config,
+      inputText: n.data.inputText,
+      optionsText: n.data.optionsText,
+      systemPrompt: n.data.systemPrompt,
+      maxRetries: n.data.maxRetries,
+      timeoutMs: n.data.timeoutMs,
+    })));
+    if (current !== baseline.snapshot) {
+      undoStack.current = [...undoStack.current.slice(-29), baseline.entry];
+      redoStack.current = [];
+      syncHistoryMeta();
+    }
+  }, [syncHistoryMeta]);
 
   // Track active edge drag so dropping anywhere on another node rectangle connects cleanly
   const dragOriginRef = useRef<{ nodeId: string; handleType: 'source' | 'target' } | null>(null);
@@ -422,11 +490,11 @@ function WorkflowBuilderPageInner() {
   }, [handleDragPointerMove, clearHoverHighlight]);
 
   const onConnectStart: OnConnectStart = useCallback((_event, params) => {
-    if (!params.nodeId || (params.handleType !== 'source' && params.handleType !== 'target')) return;
+    if (!canEdit || !params.nodeId || (params.handleType !== 'source' && params.handleType !== 'target')) return;
     dragOriginRef.current = { nodeId: params.nodeId, handleType: params.handleType };
     window.addEventListener('pointermove', handleDragPointerMove);
     window.addEventListener('touchmove', handleDragPointerMove);
-  }, [handleDragPointerMove]);
+  }, [canEdit, handleDragPointerMove]);
 
   const onConnectEnd: OnConnectEnd = useCallback((event, connectionState) => {
     const origin = dragOriginRef.current;
@@ -435,8 +503,7 @@ function WorkflowBuilderPageInner() {
     window.removeEventListener('touchmove', handleDragPointerMove);
     clearHoverHighlight();
 
-    // If React Flow already matched a valid handle directly, onConnect handled it
-    if (connectionState.isValid || !origin) return;
+    if (!canEdit || connectionState.isValid || !origin) return;
 
     const pt = pointerClientXY(event);
     if (!pt) return;
@@ -451,27 +518,40 @@ function WorkflowBuilderPageInner() {
       if (!canConnect(source, target, eds)) return eds;
       return addEdge(createStyledEdge({ source, target }), eds);
     });
-  }, [clearHoverHighlight, handleDragPointerMove, pushHistory, setEdges]);
+  }, [canEdit, clearHoverHighlight, handleDragPointerMove, pushHistory, setEdges]);
 
   const { getViewport, screenToFlowPosition, fitView } = useReactFlow();
+
+  const computeFitPadding = useCallback((): { top: `${number}px`; right: `${number}px`; bottom: `${number}px`; left: `${number}px` } => {
+    const width = canvasWrapRef.current?.clientWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 1200);
+    if (width < 640) {
+      return { top: '64px', right: '24px', bottom: '56px', left: '24px' };
+    }
+    return {
+      top: '72px',
+      right: planOpen && width >= 1024 ? '344px' : '48px',
+      bottom: '56px',
+      left: '48px',
+    };
+  }, [planOpen]);
 
   const handleUndo = useCallback(() => {
     const prev = undoStack.current.pop();
     if (!prev) return;
-    redoStack.current.push({ nodes: nodesRef.current, edges: edgesRef.current });
+    redoStack.current.push(cloneHistoryEntry(nodesRef.current, edgesRef.current));
     setNodes(prev.nodes);
     setEdges(prev.edges);
-    setSelectedNode(null);
+    setSelectedNode((cur) => (cur ? prev.nodes.find((n) => n.id === cur.id) ?? null : null));
     syncHistoryMeta();
   }, [setEdges, setNodes, syncHistoryMeta]);
 
   const handleRedo = useCallback(() => {
     const next = redoStack.current.pop();
     if (!next) return;
-    undoStack.current.push({ nodes: nodesRef.current, edges: edgesRef.current });
+    undoStack.current.push(cloneHistoryEntry(nodesRef.current, edgesRef.current));
     setNodes(next.nodes);
     setEdges(next.edges);
-    setSelectedNode(null);
+    setSelectedNode((cur) => (cur ? next.nodes.find((n) => n.id === cur.id) ?? null : null));
     syncHistoryMeta();
   }, [setEdges, setNodes, syncHistoryMeta]);
 
@@ -495,16 +575,24 @@ function WorkflowBuilderPageInner() {
   }, [handleUndo, handleRedo]);
 
   const isDirty = useMemo(() => {
+    if (!canEdit || !savedLoadedRef.current) return false;
     try {
-      const current = JSON.stringify(
-        workflowPayload(savedWorkflowId ?? undefined, workflowName, workflowDesc, workflowSettings, nodes, edges)
+      const current = normalizeGraphSnapshot(
+        savedWorkflowId ?? undefined,
+        workflowName,
+        workflowDesc,
+        workflowSettings,
+        nodes,
+        edges,
       );
-      if (savedSnapshot === null) return nodes.length > 0;
       return current !== savedSnapshot;
     } catch {
       return true;
     }
-  }, [savedWorkflowId, workflowName, workflowDesc, workflowSettings, nodes, edges, savedSnapshot]);
+  }, [canEdit, savedWorkflowId, workflowName, workflowDesc, workflowSettings, nodes, edges, savedSnapshot]);
+
+  const isDirtyRef = useRef(isDirty);
+  useEffect(() => { isDirtyRef.current = isDirty; }, [isDirty]);
 
   useEffect(() => {
     if (!isDirty) return;
@@ -517,41 +605,12 @@ function WorkflowBuilderPageInner() {
   }, [isDirty]);
 
   const handleAutoLayout = useCallback(() => {
-    if (nodesRef.current.length === 0) return;
+    if (!canEdit || nodesRef.current.length === 0) return;
     pushHistory(nodesRef.current, edgesRef.current);
-    const idSet = new Set(nodesRef.current.map((n) => n.id));
-    const depsMap = new Map<string, string[]>();
-    for (const e of edgesRef.current) {
-      if (idSet.has(e.source) && idSet.has(e.target)) {
-        const list = depsMap.get(e.target) ?? [];
-        list.push(e.source);
-        depsMap.set(e.target, list);
-      }
-    }
-    const levelById = new Map<string, number>();
-    const visiting = new Set<string>();
-    const getLvl = (nid: string): number => {
-      if (levelById.has(nid)) return levelById.get(nid)!;
-      if (visiting.has(nid)) return 0;
-      visiting.add(nid);
-      const deps = depsMap.get(nid) ?? [];
-      const lvl = deps.length === 0 ? 0 : 1 + Math.max(...deps.map(getLvl));
-      visiting.delete(nid);
-      levelById.set(nid, lvl);
-      return lvl;
-    };
-    const rowCounts = new Map<number, number>();
-    const sorted = [...nodesRef.current].sort((a, b) => getLvl(a.id) - getLvl(b.id) || a.id.localeCompare(b.id));
-    const posMap = new Map<string, { x: number; y: number }>();
-    for (const n of sorted) {
-      const col = getLvl(n.id);
-      const row = rowCounts.get(col) ?? 0;
-      rowCounts.set(col, row + 1);
-      posMap.set(n.id, { x: col * 376 + 60, y: row * 170 + 80 });
-    }
+    const posMap = computeAutoLayout(nodesRef.current, edgesRef.current, 376, 170);
     setNodes((nds) => nds.map((n) => ({ ...n, position: posMap.get(n.id) ?? n.position })));
-    requestAnimationFrame(() => void fitView({ padding: { top: '72px', right: planOpen ? '344px' : '56px', bottom: '56px', left: '56px' }, duration: 250 }));
-  }, [fitView, planOpen, pushHistory, setNodes]);
+    requestAnimationFrame(() => void fitView({ padding: computeFitPadding(), duration: 250 }));
+  }, [canEdit, computeFitPadding, fitView, pushHistory, setNodes]);
 
   const displayEdges = useMemo(() => {
     const approvalTargets = new Set(nodes.filter((n) => Boolean(n.data.requiresApproval)).map((n) => n.id));
@@ -570,99 +629,61 @@ function WorkflowBuilderPageInner() {
     });
   }, [edges, nodes]);
 
-  /** Returns true when a candidate {x,y} position for a 260×120 node
-   *  does not overlap any existing node (with 20px padding). */
-  const isFreeSpace = useCallback(
-    (cx: number, cy: number, currentNodes: Node[]) => {
-      const W = 280, H = 140; // node width + padding
-      return currentNodes.every((n) => {
-        const dx = Math.abs(n.position.x - cx);
-        const dy = Math.abs(n.position.y - cy);
-        return dx > W || dy > H;
-      });
-    },
-    []
-  );
+  const isFreeSpace = useCallback((cx: number, cy: number, currentNodes: Node[]) => {
+    const W = 280;
+    const H = 140;
+    return currentNodes.every((n) => Math.abs(n.position.x - cx) > W || Math.abs(n.position.y - cy) > H);
+  }, []);
 
-  /** Find the best spawn position that is:
-   *  1. Inside the current visible viewport (flow-coordinates)
-   *  2. Not overlapping existing nodes
-   *  Searches a grid across the visible area; falls back to below last node. */
-  const findSpawnPosition = useCallback(
-    (currentNodes: Node[]): { x: number; y: number } => {
-      const vp = getViewport();
-      const canvasEl = document.querySelector('.react-flow__renderer') as HTMLElement | null;
-      const w = canvasEl?.clientWidth ?? 900;
-      const h = canvasEl?.clientHeight ?? 600;
+  const findSpawnPosition = useCallback((currentNodes: Node[]): { x: number; y: number } => {
+    const vp = getViewport();
+    const canvasEl = canvasWrapRef.current;
+    const w = canvasEl?.clientWidth ?? 900;
+    const h = canvasEl?.clientHeight ?? 600;
+    const left = (-vp.x) / vp.zoom;
+    const top = (-vp.y) / vp.zoom;
+    const right = left + w / vp.zoom;
+    const bottom = top + h / vp.zoom;
 
-      // Visible flow-space bounds
-      const left   = (-vp.x) / vp.zoom;
-      const top    = (-vp.y) / vp.zoom;
-      const right  = left + w / vp.zoom;
-      const bottom = top  + h / vp.zoom;
-
-      const STEP_X = 290;
-      const STEP_Y = 150;
-      const PAD    = 30;
-
-      // Search the visible grid for a free cell (top-to-bottom, left-to-right)
-      for (let cy = top + PAD; cy < bottom - PAD; cy += STEP_Y) {
-        for (let cx = left + PAD; cx < right - PAD; cx += STEP_X) {
-          if (isFreeSpace(cx, cy, currentNodes)) {
-            return { x: cx, y: cy };
-          }
-        }
+    for (let cy = top + 30; cy < bottom - 30; cy += 150) {
+      for (let cx = left + 30; cx < right - 30; cx += 290) {
+        if (isFreeSpace(cx, cy, currentNodes)) return { x: cx, y: cy };
       }
-
-      // Fallback: place below+right of the bottom-most existing node
-      if (currentNodes.length > 0) {
-        const maxY = Math.max(...currentNodes.map((n) => n.position.y));
-        const last = currentNodes.find((n) => n.position.y === maxY) ?? currentNodes[currentNodes.length - 1];
-        return { x: last.position.x, y: last.position.y + 180 };
-      }
-
-      // Empty canvas: centre of viewport
-      const centreFlow = screenToFlowPosition({ x: w / 2, y: h / 2 });
-      return { x: centreFlow.x - 130, y: centreFlow.y - 60 };
-    },
-    [getViewport, screenToFlowPosition, isFreeSpace]
-  );
+    }
+    if (currentNodes.length > 0) {
+      const maxY = Math.max(...currentNodes.map((n) => n.position.y));
+      const last = currentNodes.find((n) => n.position.y === maxY) ?? currentNodes[currentNodes.length - 1];
+      return { x: last.position.x, y: last.position.y + 180 };
+    }
+    const centreFlow = screenToFlowPosition({ x: w / 2, y: h / 2 });
+    return { x: centreFlow.x - 130, y: centreFlow.y - 60 };
+  }, [getViewport, screenToFlowPosition, isFreeSpace]);
 
   const addChildNode = useCallback(function addChild(parentId: string) {
+    if (!canEdit) return;
     pushHistory(nodesRef.current, edgesRef.current);
     setNodes((nds) => {
       const parent = nds.find((n) => n.id === parentId);
-      // Default: 376px right of parent, same Y (left-to-right flow)
       const baseX = parent ? parent.position.x + 376 : 250;
-      const baseY = parent ? parent.position.y : 200;
-
-      // Shift down until there's free space
-      const cx = baseX;
-      let cy = baseY;
-      const STEP = 170;
+      let cy = parent ? parent.position.y : 200;
       for (let attempt = 0; attempt < 8; attempt++) {
-        if (isFreeSpace(cx, cy, nds)) break;
-        cy += STEP;
+        if (isFreeSpace(baseX, cy, nds)) break;
+        cy += 170;
       }
-
       const childId = `task-${Date.now()}`;
       const newNode: Node = {
         id: childId,
         type: 'task',
-        position: { x: cx, y: cy },
+        position: { x: baseX, y: cy },
         data: { ...newTaskData(), onDelete: deleteTask, onAddChild: addChild },
       };
-
-      // Create the edge
-      setEdges((eds) =>
-        addEdge(createStyledEdge({ source: parentId, target: childId }), eds)
-      );
-
+      setEdges((eds) => addEdge(createStyledEdge({ source: parentId, target: childId }), eds));
       return nds.concat(newNode);
     });
-  }, [deleteTask, isFreeSpace, pushHistory, setEdges, setNodes]);
+  }, [canEdit, deleteTask, isFreeSpace, pushHistory, setEdges, setNodes]);
 
   const addNode = () => {
+    if (!canEdit) return;
     pushHistory(nodesRef.current, edgesRef.current);
     setNodes((nds) => {
       const pos = findSpawnPosition(nds);
@@ -677,6 +698,7 @@ function WorkflowBuilderPageInner() {
   };
 
   const duplicateNode = useCallback((nodeId: string) => {
+    if (!canEdit) return;
     const original = nodesRef.current.find((n) => n.id === nodeId);
     if (!original) return;
     pushHistory(nodesRef.current, edgesRef.current);
@@ -689,27 +711,30 @@ function WorkflowBuilderPageInner() {
     };
     setNodes((nds) => nds.concat(copyNode));
     setSelectedNode(copyNode);
-  }, [addChildNode, deleteTask, pushHistory, setNodes]);
+  }, [addChildNode, canEdit, deleteTask, pushHistory, setNodes]);
 
   const disconnectNodeEdges = useCallback((nodeId: string) => {
+    if (!canEdit) return;
     pushHistory(nodesRef.current, edgesRef.current);
     setEdges((eds) => eds.filter((e) => e.source !== nodeId && e.target !== nodeId));
-  }, [pushHistory, setEdges]);
+  }, [canEdit, pushHistory, setEdges]);
 
   const deleteEdgeById = useCallback((edgeId: string) => {
+    if (!canEdit) return;
     pushHistory(nodesRef.current, edgesRef.current);
     setEdges((eds) => eds.filter((e) => e.id !== edgeId));
-  }, [pushHistory, setEdges]);
+  }, [canEdit, pushHistory, setEdges]);
 
   const loadWorkflow = useCallback(async (wfId: string) => {
     workflowRequest.current?.abort();
     const request = new AbortController();
     workflowRequest.current = request;
     setLoadError(null);
+    savedLoadedRef.current = false;
     try {
       const { data: wf } = await api.get<Workflow>(`/workflows/${encodeURIComponent(wfId)}`, { signal: request.signal });
       if (request.signal.aborted) return;
-      const settings = { timeoutMs: (wf.timeout ?? 0) / 1_000_000, failurePolicy: wf.failurePolicy };
+      const settings: WorkflowSettings = { timeoutMs: (wf.timeout ?? 0) / 1_000_000, failurePolicy: wf.failurePolicy };
       setWorkflowSettings(settings);
       setWorkflowName(wf.name);
       setWorkflowDesc(wf.description);
@@ -717,55 +742,35 @@ function WorkflowBuilderPageInner() {
       const taskMap = wf.tasks || {};
       const taskArray = Object.values(taskMap);
 
-      // Deterministic topological layout so dependencies flow cleanly left-to-right
-      const idSet = new Set(taskArray.map((t) => String(t.id)));
-      const levelById = new Map<string, number>();
-      const visiting = new Set<string>();
-      const getLevel = (taskId: string): number => {
-        if (levelById.has(taskId)) return levelById.get(taskId)!;
-        if (visiting.has(taskId)) return 0;
-        visiting.add(taskId);
-        const task = taskMap[taskId];
-        const deps = ((task?.dependencies as string[]) || []).filter((d) => idSet.has(d));
-        const lvl = deps.length === 0 ? 0 : 1 + Math.max(...deps.map(getLevel));
-        visiting.delete(taskId);
-        levelById.set(taskId, lvl);
-        return lvl;
-      };
-      const rowCounts = new Map<number, number>();
-      const sortedTasks = [...taskArray].sort((a, b) => {
-        const diff = getLevel(String(a.id)) - getLevel(String(b.id));
-        return diff !== 0 ? diff : String(a.id).localeCompare(String(b.id));
-      });
-      const newNodes: Node[] = sortedTasks.map((task) => {
-        const col = getLevel(String(task.id));
-        const row = rowCounts.get(col) ?? 0;
-        rowCounts.set(col, row + 1);
+      const preliminaryNodes: Node[] = taskArray.map((task) => {
+        const bound = isBoundAgentId(task.agentId) ? task.agentId : '';
+        const hasLegacyAgentOverride = Boolean(bound && (task.provider || task.model));
         return {
           id: task.id as string,
           type: 'task',
-          position: { x: col * 376 + 60, y: row * 170 + 80 },
+          position: { x: 0, y: 0 },
           data: {
             label: task.name,
             description: task.description,
             status: task.status || 'PENDING',
             config: task.input ?? {},
-            agentId: task.agentId && !task.agentId.startsWith('generated-') ? task.agentId : '',
+            agentId: bound,
             provider: task.provider || '',
             model: task.model || '',
+            hasLegacyAgentOverride,
             systemPrompt: ((task.input as Record<string, unknown>)?.system_prompt as string) || '',
             maxRetries: Number(
               (task.retryPolicy as Record<string, unknown> | undefined)?.maxRetries ??
               (task.retryPolicy as Record<string, unknown> | undefined)?.MaxRetries ??
-              0
+              0,
             ),
             timeoutMs: (task.timeout ?? 0) / 1_000_000,
             failurePolicy: task.failurePolicy,
             outputSchema: task.outputSchema,
             options: task.options,
             requiresApproval: Boolean(task.requiresApproval),
-            onDelete: deleteTask,
-            onAddChild: addChildNode,
+            onDelete: canEdit ? deleteTask : undefined,
+            onAddChild: canEdit ? addChildNode : undefined,
           },
         };
       });
@@ -778,27 +783,33 @@ function WorkflowBuilderPageInner() {
         });
       });
 
-      const serialized = JSON.stringify(workflowPayload(wf.id, wf.name, wf.description, settings, newNodes, newEdges));
-      savedDefinition.current = serialized;
-      setSavedSnapshot(serialized);
+      const posMap = computeAutoLayout(preliminaryNodes, newEdges, 376, 170);
+      const newNodes = preliminaryNodes.map((n) => ({
+        ...n,
+        position: posMap.get(n.id) ?? n.position,
+      }));
+
+      const snapshot = normalizeGraphSnapshot(wf.id, wf.name, wf.description, settings, newNodes, newEdges);
+      savedLoadedRef.current = true;
+      setSavedSnapshot(snapshot);
       undoStack.current = [];
       redoStack.current = [];
       syncHistoryMeta();
       setNodes(newNodes);
       setEdges(newEdges);
+      requestAnimationFrame(() => void fitView({ padding: computeFitPadding(), duration: 0 }));
       void loadExecutionPlan(wfId);
     } catch (error: unknown) {
       if (request.signal.aborted) return;
-      const msg =
-        error instanceof Error ? error.message : 'Failed to load workflow';
+      const msg = error instanceof Error ? error.message : 'Failed to load workflow';
       setLoadError(msg);
       console.error('Failed to load workflow:', error);
     }
-  }, [addChildNode, deleteTask, loadExecutionPlan, setEdges, setNodes, syncHistoryMeta]);
+  }, [addChildNode, canEdit, computeFitPadding, deleteTask, fitView, loadExecutionPlan, setEdges, setNodes, syncHistoryMeta]);
 
   useEffect(() => {
-    fetchProviders();
-    fetchAgents();
+    void fetchProviders();
+    void fetchAgents();
     if (savedWorkflowId) void loadWorkflow(savedWorkflowId);
     return () => {
       workflowRequest.current?.abort();
@@ -827,44 +838,62 @@ function WorkflowBuilderPageInner() {
     }
   };
 
-  const updateNodeData = (nodeId: string, newData: Record<string, unknown>) => {
+  const updateNodeData = useCallback((nodeId: string, newData: Record<string, unknown>, recordHistory = false) => {
+    if (recordHistory) {
+      pushHistory(nodesRef.current, edgesRef.current);
+    }
     setNodes((nds) =>
-      nds.map((node) => {
-        if (node.id === nodeId) {
-          return { ...node, data: { ...node.data, ...newData } };
-        }
-        return node;
-      })
+      nds.map((node) => (node.id === nodeId ? { ...node, data: { ...node.data, ...newData } } : node)),
     );
     setSelectedNode((prev) => {
       if (!prev || prev.id !== nodeId) return prev;
       return { ...prev, data: { ...prev.data, ...newData } };
     });
-  };
+  }, [pushHistory, setNodes]);
 
-  const buildPayload = () => workflowPayload(
-    savedWorkflowId ?? undefined, workflowName, workflowDesc, workflowSettings, nodes, edges
-  );
+  const buildPayload = useCallback(() => workflowPayload(
+    savedWorkflowId ?? undefined, workflowName, workflowDesc, workflowSettings, nodesRef.current, edgesRef.current,
+  ), [savedWorkflowId, workflowName, workflowDesc, workflowSettings]);
 
-  const saveWorkflow = async () => {
+  const saveWorkflow = useCallback(async (): Promise<boolean> => {
+    if (!canEdit) {
+      setSaveError('Your role is read-only for workflow authoring.');
+      return false;
+    }
     if (workflowName.trim() === '') {
       setSaveError('Workflow name is required.');
-      return;
+      return false;
     }
     setIsSaving(true);
     setSaveError(null);
     try {
       const payload = buildPayload();
+      const snapshot = normalizeGraphSnapshot(
+        savedWorkflowId ?? undefined,
+        workflowName,
+        workflowDesc,
+        workflowSettings,
+        nodesRef.current,
+        edgesRef.current,
+      );
       if (!savedWorkflowId) {
         const { data } = await api.post<Workflow>('/workflows', payload);
+        bypassGuardRef.current = true;
+        savedLoadedRef.current = true;
+        setSavedSnapshot(snapshot);
+        setLastSavedAt(new Date().toLocaleTimeString());
+        toast.success('Workflow saved.');
         navigate(`/workflows/${encodeURIComponent(data.id)}`, { replace: true });
       } else {
         await api.put(`/workflows/${encodeURIComponent(savedWorkflowId)}`, payload);
-        const serialized = JSON.stringify(payload);
-        savedDefinition.current = serialized;
-        setSavedSnapshot(serialized);
+        setSavedSnapshot(snapshot);
+        setNodes((nds) => nds.map((n) => (n.data.hasLegacyAgentOverride ? { ...n, data: { ...n.data, hasLegacyAgentOverride: false } } : n)));
+        setSelectedNode((cur) => (cur?.data.hasLegacyAgentOverride ? { ...cur, data: { ...cur.data, hasLegacyAgentOverride: false } } : cur));
+        setLastSavedAt(new Date().toLocaleTimeString());
+        toast.success('Workflow changes saved.');
         await loadExecutionPlan(savedWorkflowId);
       }
+      return true;
     } catch (error: unknown) {
       let msg = 'Failed to save workflow.';
       if (error instanceof Error) msg = error.message;
@@ -877,10 +906,23 @@ function WorkflowBuilderPageInner() {
         }
       }
       setSaveError(msg);
+      return false;
     } finally {
       setIsSaving(false);
     }
-  };
+  }, [buildPayload, canEdit, loadExecutionPlan, navigate, savedWorkflowId, setNodes, workflowDesc, workflowName, workflowSettings]);
+
+  // Register dirty-navigation guard (UI-01)
+  useEffect(() => {
+    registerGuard({
+      isDirty: () => !bypassGuardRef.current && isDirtyRef.current,
+      save: saveWorkflow,
+      discard: () => {
+        bypassGuardRef.current = true;
+      },
+    });
+    return () => registerGuard(null);
+  }, [registerGuard, saveWorkflow]);
 
   const handleValidate = async () => {
     if (workflowName.trim() === '') {
@@ -909,25 +951,28 @@ function WorkflowBuilderPageInner() {
       setSaveError('Save the workflow first before executing.');
       return;
     }
-    try {
-      if (savedDefinition.current !== JSON.stringify(buildPayload())) {
-        setSaveError('Save your changes before executing.');
-        return;
-      }
-    } catch (error) {
-      setSaveError(error instanceof Error ? error.message : 'Invalid execution options.');
+    if (isDirty) {
+      setSaveError('Save your changes before executing.');
       return;
     }
     setIsExecuting(true);
     setSaveError(null);
     setLastRunId(null);
+    setLastRunStatus(null);
     setExecLogs([]);
     setShowExecPanel(true);
 
     try {
-      const { data } = await api.post<{ runId?: string }>(`/workflows/${encodeURIComponent(savedWorkflowId)}/execute`, {});
+      const { data } = await api.post<{ runId?: string; status?: string }>(`/workflows/${encodeURIComponent(savedWorkflowId)}/execute`, {});
+      const status = data?.status ?? 'QUEUED';
       if (data?.runId) setLastRunId(data.runId);
-      toast.success('Workflow execution started.');
+      setLastRunStatus(status);
+      toast.success(
+        status === 'QUEUED'
+          ? 'Workflow execution queued.'
+          : 'Workflow execution started.',
+        data?.runId ? { label: 'Open run', to: `/executions?run=${encodeURIComponent(data.runId)}` } : undefined,
+      );
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : 'The server could not start this workflow.';
       setSaveError(msg);
@@ -939,66 +984,83 @@ function WorkflowBuilderPageInner() {
 
   return (
     <div className="flex-1 min-h-[540px] h-full w-full flex flex-col">
-      {/* Studio Sub-Toolbar (centered architectural drafting controls) */}
-      <div className="min-h-13 border-b border-border bg-card/90 backdrop-blur-md px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-3 z-10 shrink-0 shadow-[0_4px_14px_-10px_rgba(25,23,20,0.22)]">
-        <div className="flex items-center gap-2.5 min-w-0">
+      {/* Studio Sub-Toolbar */}
+      <div className="min-h-13 border-b border-border bg-card/90 backdrop-blur-md px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-3 z-10 shrink-0 shadow-[0_4px_14px_-10px_rgba(25,23,20,0.22)]">
+        <div className="flex items-center gap-2 min-w-0 max-w-full">
           <button
-            onClick={() => navigate('/workflows')}
+            type="button"
+            onClick={() => confirmLeave(() => navigate('/workflows'))}
             aria-label="Back to workflows"
-            className="p-1.5 hover:bg-secondary rounded-md border border-border-strong/80 bg-background text-muted-foreground hover:text-foreground transition-colors shadow-2xs"
+            className="p-1.5 hover:bg-secondary rounded-md border border-border-strong/80 bg-background text-muted-foreground hover:text-foreground transition-colors shadow-2xs shrink-0"
           >
             <ArrowLeft size={14} />
           </button>
+          <h1 className="sr-only">Workflow Builder: {workflowName || 'Untitled Workflow'}</h1>
+          <label htmlFor="workflow-title-input" className="sr-only">Workflow name</label>
           <input
+            id="workflow-title-input"
+            disabled={!canEdit}
             value={workflowName}
             onChange={(e) => setWorkflowName(e.target.value)}
-            className="bg-transparent font-display text-xl font-medium text-foreground focus:outline-none focus:bg-background focus:ring-1 focus:ring-primary rounded-sm px-2 py-0.5 w-[220px] sm:w-[270px]"
+            className="bg-transparent font-display text-lg sm:text-xl font-medium text-foreground focus:outline-none focus:bg-background focus:ring-1 focus:ring-primary rounded-sm px-2 py-0.5 w-[170px] sm:w-[260px] disabled:opacity-80"
             placeholder="Workflow Name"
           />
-          <span className="font-mono text-[10px] uppercase tracking-[0.1em] text-warning-text bg-gold-soft border border-gold-border px-2 py-0.5 rounded-sm">
+          <span className="hidden sm:inline-block font-mono text-[10px] uppercase tracking-[0.1em] text-warning-text bg-gold-soft border border-gold-border px-2 py-0.5 rounded-sm truncate max-w-[160px]">
             {savedWorkflowId && id !== 'new' ? savedWorkflowId : 'Draft'}
           </span>
+          {!canEdit && (
+            <span className="inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-sm border border-border bg-secondary text-muted-foreground">
+              <Eye size={11} /> Read-only
+            </span>
+          )}
           {isDirty && (
             <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-warning-text">
               <span className="w-1.5 h-1.5 rounded-full bg-gold animate-pulse" aria-hidden="true" />
               Unsaved
             </span>
           )}
+          {!isDirty && lastSavedAt && (
+            <span role="status" className="font-mono text-[10px] text-success-text hidden md:inline-flex items-center gap-1">
+              <CheckCircle2 size={11} /> Saved {lastSavedAt}
+            </span>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center rounded-md border border-border bg-background overflow-hidden">
-            <button
-              type="button"
-              onClick={handleUndo}
-              disabled={!historyMeta.canUndo}
-              title="Undo (⌘Z / Ctrl+Z)"
-              aria-label="Undo"
-              className="p-1.5 text-muted-foreground hover:text-foreground hover:bg-secondary disabled:opacity-35 transition-colors"
-            >
-              <Undo2 size={13} />
-            </button>
-            <button
-              type="button"
-              onClick={handleRedo}
-              disabled={!historyMeta.canRedo}
-              title="Redo (⌘⇧Z / Ctrl+Y)"
-              aria-label="Redo"
-              className="p-1.5 border-l border-border text-muted-foreground hover:text-foreground hover:bg-secondary disabled:opacity-35 transition-colors"
-            >
-              <Redo2 size={13} />
-            </button>
-            <button
-              type="button"
-              onClick={handleAutoLayout}
-              disabled={nodes.length === 0}
-              title="Auto-layout left to right"
-              aria-label="Auto-layout"
-              className="p-1.5 border-l border-border text-muted-foreground hover:text-foreground hover:bg-secondary disabled:opacity-35 transition-colors"
-            >
-              <LayoutGrid size={13} />
-            </button>
-          </div>
+        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 max-w-full">
+          {canEdit && (
+            <div className="inline-flex items-center rounded-md border border-border bg-background overflow-hidden">
+              <button
+                type="button"
+                onClick={handleUndo}
+                disabled={!historyMeta.canUndo}
+                title="Undo (⌘Z / Ctrl+Z)"
+                aria-label="Undo"
+                className="p-1.5 text-muted-foreground hover:text-foreground hover:bg-secondary disabled:opacity-35 transition-colors"
+              >
+                <Undo2 size={13} />
+              </button>
+              <button
+                type="button"
+                onClick={handleRedo}
+                disabled={!historyMeta.canRedo}
+                title="Redo (⌘⇧Z / Ctrl+Y)"
+                aria-label="Redo"
+                className="p-1.5 border-l border-border text-muted-foreground hover:text-foreground hover:bg-secondary disabled:opacity-35 transition-colors"
+              >
+                <Redo2 size={13} />
+              </button>
+              <button
+                type="button"
+                onClick={handleAutoLayout}
+                disabled={nodes.length === 0}
+                title="Auto-layout left to right"
+                aria-label="Auto-layout"
+                className="p-1.5 border-l border-border text-muted-foreground hover:text-foreground hover:bg-secondary disabled:opacity-35 transition-colors"
+              >
+                <LayoutGrid size={13} />
+              </button>
+            </div>
+          )}
           {saveError && (
             <div role="alert" className="flex items-center gap-1.5 text-xs text-danger-text bg-danger-bg border border-danger-border rounded-md px-2.5 py-1 max-w-[260px]">
               <AlertCircle size={12} className="shrink-0" />
@@ -1012,7 +1074,7 @@ function WorkflowBuilderPageInner() {
                 'flex items-center gap-1.5 text-xs rounded-md px-2.5 py-1 border max-w-[280px] font-medium',
                 validationBanner.ok
                   ? 'text-success-text bg-success-bg border-success-border'
-                  : 'text-danger-text bg-danger-bg border-danger-border'
+                  : 'text-danger-text bg-danger-bg border-danger-border',
               )}
             >
               {validationBanner.ok ? <CheckCircle2 size={12} className="shrink-0" /> : <AlertCircle size={12} className="shrink-0" />}
@@ -1027,16 +1089,18 @@ function WorkflowBuilderPageInner() {
               Open Run &amp; Approvals →
             </Link>
           )}
-          <button
-            type="button"
-            onClick={() => void handleValidate()}
-            disabled={isValidating || isExecuting}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border text-xs font-medium hover:bg-secondary transition-colors disabled:opacity-50"
-          >
-            {isValidating ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />}
-            Validate
-          </button>
-          {savedWorkflowId && id !== 'new' && (
+          {canValidate && (
+            <button
+              type="button"
+              onClick={() => void handleValidate()}
+              disabled={isValidating || isExecuting}
+              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md border border-border text-xs font-medium hover:bg-secondary transition-colors disabled:opacity-50"
+            >
+              {isValidating ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />}
+              Validate
+            </button>
+          )}
+          {canEdit && savedWorkflowId && id !== 'new' && (
             <button
               type="button"
               onClick={() => {
@@ -1046,39 +1110,53 @@ function WorkflowBuilderPageInner() {
                 setPkgError('');
                 setShowPackageModal(true);
               }}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border text-xs font-medium hover:bg-secondary transition-colors"
+              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border text-xs font-medium hover:bg-secondary transition-colors"
             >
               <Package size={14} />
               Package as Template
             </button>
           )}
-          <button
-            onClick={saveWorkflow}
-            disabled={isSaving || isExecuting}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border text-xs font-medium hover:bg-secondary transition-colors disabled:opacity-50"
-          >
-            {isSaving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
-            {isSaving ? 'Saving...' : 'Save Workflow'}
-          </button>
-          <div className="w-px h-4 bg-border mx-1" />
-          
-          <button
-            onClick={handleExecute}
-            disabled={isExecuting || !savedWorkflowId || id === 'new'}
-            className="btn-primary flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all disabled:opacity-50"
-            title={(!savedWorkflowId || id === 'new') ? 'Save the workflow first' : 'Execute workflow'}
-          >
-            {isExecuting ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
-            {isExecuting ? 'Executing...' : 'Execute'}
-          </button>
+          {canEdit && (
+            <button
+              type="button"
+              onClick={() => void saveWorkflow()}
+              disabled={isSaving || isExecuting}
+              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-md border border-border text-xs font-medium hover:bg-secondary transition-colors disabled:opacity-50"
+            >
+              {isSaving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+              {isSaving ? 'Saving...' : 'Save Workflow'}
+            </button>
+          )}
+          {canExecute && (
+            <>
+              <div className="hidden sm:block w-px h-4 bg-border mx-0.5" />
+              <button
+                type="button"
+                onClick={() => void handleExecute()}
+                disabled={isExecuting || !savedWorkflowId || id === 'new'}
+                className="btn-primary flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all disabled:opacity-50"
+                title={(!savedWorkflowId || id === 'new') ? 'Save the workflow first' : 'Execute workflow'}
+              >
+                {isExecuting ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+                {isExecuting ? 'Executing...' : 'Execute'}
+              </button>
+            </>
+          )}
         </div>
       </div>
 
+      {!canEdit && !savedWorkflowId && (
+        <div role="note" className="bg-muted/50 border-b border-border px-4 py-3 text-xs text-muted-foreground flex flex-wrap items-center justify-between gap-2">
+          <span>Your role ({role || 'reader'}) does not have permission to create or edit workflows.</span>
+          <Link to="/workflows" className="text-primary font-medium hover:underline">Back to workflows</Link>
+        </div>
+      )}
+
       {loadError && (
-        <div className="bg-danger-bg border-b border-danger-border px-4 py-2 flex items-center gap-2 text-danger-text text-xs">
+        <div role="alert" className="bg-danger-bg border-b border-danger-border px-4 py-2 flex items-center gap-2 text-danger-text text-xs">
           <AlertCircle size={14} />
           <span>{loadError}</span>
-          <button onClick={() => id && loadWorkflow(id)} className="ml-auto font-medium hover:underline">
+          <button type="button" onClick={() => id && void loadWorkflow(id)} className="ml-auto font-medium hover:underline">
             Retry
           </button>
         </div>
@@ -1110,9 +1188,9 @@ function WorkflowBuilderPageInner() {
               }
             }}
           >
-            <h3 className="font-semibold text-base flex items-center gap-2">
+            <h2 className="font-semibold text-base flex items-center gap-2">
               <Package size={16} className="text-primary" /> Package as Template
-            </h3>
+            </h2>
             <p className="text-xs text-muted-foreground">
               Creates a reusable, credential-free template version with this workflow and its referenced agents and skills.
             </p>
@@ -1144,41 +1222,49 @@ function WorkflowBuilderPageInner() {
       )}
 
       {/* Full-Bleed Architectural Studio Canvas */}
-      <div className="flex-1 flex overflow-hidden relative">
-        <div className="flex-1 relative drafting-canvas">
+      <div className="flex-1 flex overflow-hidden relative min-w-0">
+        <div ref={canvasWrapRef} className="flex-1 relative drafting-canvas min-w-0">
           <ReactFlow
             nodes={nodes}
             edges={displayEdges}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
+            onBeforeDelete={handleBeforeDelete}
+            onNodeDragStart={onNodeDragStart}
+            onNodeDragStop={onNodeDragStop}
             onConnect={onConnect}
             onConnectStart={onConnectStart}
             onConnectEnd={onConnectEnd}
-            isValidConnection={(connection) => canConnect(connection.source, connection.target, edges)}
+            nodesDraggable={canEdit}
+            nodesConnectable={canEdit}
+            elementsSelectable
+            isValidConnection={(connection) => canEdit && canConnect(connection.source, connection.target, edges)}
             onNodeClick={(e, node) => { setContextMenu(null); void onNodeClick(e, node); }}
             onEdgeClick={() => { setContextMenu(null); setSelectedNode(null); }}
             onPaneClick={() => { setContextMenu(null); setSelectedNode(null); }}
             onNodeContextMenu={(e, node) => {
+              if (!canEdit) return;
               e.preventDefault();
               setContextMenu({ kind: 'node', id: node.id, x: e.clientX, y: e.clientY });
             }}
             onEdgeContextMenu={(e, edge) => {
+              if (!canEdit) return;
               e.preventDefault();
               setContextMenu({ kind: 'edge', id: edge.id, x: e.clientX, y: e.clientY });
             }}
-            deleteKeyCode={['Backspace', 'Delete']}
+            deleteKeyCode={canEdit ? ['Backspace', 'Delete'] : null}
             nodeTypes={nodeTypes as never}
             defaultEdgeOptions={{
               type: 'smoothstep',
               animated: true,
               selectable: true,
-              deletable: true,
+              deletable: canEdit,
               interactionWidth: 24,
               markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--color-primary)' },
               style: { stroke: 'var(--color-primary)', strokeWidth: 2 },
             }}
             fitView
-            fitViewOptions={{ padding: { top: '72px', right: planOpen ? '344px' : '56px', bottom: '56px', left: '56px' } }}
+            fitViewOptions={{ padding: computeFitPadding() }}
             minZoom={0.2}
             maxZoom={1.5}
             connectionMode={ConnectionMode.Strict}
@@ -1186,51 +1272,58 @@ function WorkflowBuilderPageInner() {
             connectionLineStyle={{ stroke: 'var(--primary)', strokeWidth: 2 }}
           >
             <Background color="transparent" gap={32} variant={BackgroundVariant.Dots} />
-            <Controls className="!mb-5 !ml-5" />
-            {showMiniMap && (
+            <Controls className="!mb-4 !ml-3 sm:!mb-5 sm:!ml-5" />
+            {showMiniMap && !isCompact && (
               <MiniMap
                 className="!mb-5 !mr-5 !rounded-md !border !border-border-strong !bg-card/90 !shadow-[var(--shadow-card)]"
                 nodeColor="var(--primary)"
                 maskColor="color-mix(in srgb, var(--background) 68%, transparent)"
               />
             )}
-            <Panel position="top-left" className="!mt-4 !ml-4 flex items-center gap-2">
-              <button
-                onClick={addNode}
-                className="flex items-center gap-1.5 bg-card/95 backdrop-blur-md border border-border-strong shadow-[var(--shadow-card)] px-3.5 py-2 rounded-md text-xs font-medium text-foreground hover:border-primary/60 hover:shadow-[var(--shadow-card-hover)] transition-all"
-              >
-                <Plus size={14} className="text-primary" />
-                Add Task Node
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowMiniMap((v) => !v)}
-                aria-pressed={showMiniMap}
-                className={cn(
-                  'flex items-center gap-1.5 backdrop-blur-md border shadow-[var(--shadow-card)] px-2.5 py-2 rounded-md text-xs font-medium transition-all',
-                  showMiniMap
-                    ? 'bg-accent border-primary/40 text-primary'
-                    : 'bg-card/95 border-border-strong text-muted-foreground hover:text-foreground'
-                )}
-                title="Toggle minimap"
-              >
-                <MapIcon size={13} />
-                Map
-              </button>
+            <Panel position="top-left" className="!mt-3 !ml-3 sm:!mt-4 sm:!ml-4 flex items-center gap-2">
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={addNode}
+                  className="flex items-center gap-1.5 bg-card/95 backdrop-blur-md border border-border-strong shadow-[var(--shadow-card)] px-3 py-2 rounded-md text-xs font-medium text-foreground hover:border-primary/60 hover:shadow-[var(--shadow-card-hover)] transition-all"
+                >
+                  <Plus size={14} className="text-primary" />
+                  Add Task Node
+                </button>
+              )}
+              {!isCompact && (
+                <button
+                  type="button"
+                  onClick={() => setShowMiniMap((v) => !v)}
+                  aria-pressed={showMiniMap}
+                  className={cn(
+                    'flex items-center gap-1.5 backdrop-blur-md border shadow-[var(--shadow-card)] px-2.5 py-2 rounded-md text-xs font-medium transition-all',
+                    showMiniMap
+                      ? 'bg-accent border-primary/40 text-primary'
+                      : 'bg-card/95 border-border-strong text-muted-foreground hover:text-foreground',
+                  )}
+                  title="Toggle minimap"
+                >
+                  <MapIcon size={13} />
+                  Map
+                </button>
+              )}
             </Panel>
-            <Panel position="top-right" className="!mt-4 !mr-4">
+            <Panel position="top-right" className="!mt-3 !mr-3 sm:!mt-4 sm:!mr-4">
               {!planOpen ? (
                 <button
                   type="button"
                   onClick={() => setPlanOpen(true)}
-                  className="inline-flex items-center gap-2 rounded-md border border-border-strong bg-card/95 backdrop-blur-md px-3 py-2 text-xs font-mono uppercase tracking-[0.08em] font-semibold text-foreground shadow-[var(--shadow-card)] hover:border-primary/50 transition-all"
+                  aria-expanded={false}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border-strong bg-card/95 backdrop-blur-md px-2.5 sm:px-3 py-2 text-xs font-mono uppercase tracking-[0.08em] font-semibold text-foreground shadow-[var(--shadow-card)] hover:border-primary/50 transition-all"
                 >
                   <GitBranch size={13} className="text-primary" />
-                  Execution Plan
+                  <span className="hidden sm:inline">Execution Plan</span>
+                  <span className="sm:hidden">Plan</span>
                   <ChevronRight size={13} className="text-muted-foreground rotate-180" />
                 </button>
               ) : (
-                <div className="w-[306px] max-h-[440px] overflow-y-auto rounded-md border border-border-strong bg-card/95 backdrop-blur-md shadow-[var(--shadow-elevated)]">
+                <div className="w-[min(306px,calc(100vw-2rem))] max-h-[min(440px,60vh)] overflow-y-auto rounded-md border border-border-strong bg-card/95 backdrop-blur-md shadow-[var(--shadow-elevated)]">
                   <div className="flex items-center justify-between border-b border-border bg-secondary/55 px-3.5 py-2.5">
                     <div className="flex items-center gap-2 font-mono text-[10.5px] uppercase tracking-[0.1em] font-semibold text-foreground">
                       <GitBranch size={13} className="text-primary" />
@@ -1238,7 +1331,7 @@ function WorkflowBuilderPageInner() {
                     </div>
                     <div className="flex items-center gap-1.5">
                       {executionPlan && (
-                        <span className="font-mono text-[9.5px] text-muted-foreground bg-card border border-border px-1.5 py-0.5 rounded-sm tabular-nums">
+                        <span className="font-mono text-[10px] text-muted-foreground bg-card border border-border px-1.5 py-0.5 rounded-sm tabular-nums">
                           {executionPlan.nodes.length} tasks / {executionPlan.edges.length} deps
                         </span>
                       )}
@@ -1270,7 +1363,7 @@ function WorkflowBuilderPageInner() {
                       <div className="space-y-3.5">
                         {executionPlan.stages.map((stage) => (
                           <div key={stage.level} className="space-y-1.5">
-                            <div className="flex items-center gap-2 font-mono text-[9.5px] font-semibold uppercase tracking-[0.14em] text-warning-text">
+                            <div className="flex items-center gap-2 font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-warning-text">
                               <span className="w-2 h-px bg-gold inline-block" aria-hidden="true" />
                               Stage {stage.level + 1}
                             </div>
@@ -1292,19 +1385,30 @@ function WorkflowBuilderPageInner() {
                                   : status === 'WAITING_FOR_APPROVAL' ? 'border-l-warning-text'
                                   : 'border-l-border-strong';
                                 return (
-                                  <div key={taskId} className={cn('flex items-center justify-between gap-2 rounded-sm border border-l-[3px] border-border bg-background/80 px-2.5 py-2 shadow-2xs', spineClass)}>
+                                  <button
+                                    key={taskId}
+                                    type="button"
+                                    onClick={() => {
+                                      const target = nodesRef.current.find((n) => n.id === taskId);
+                                      if (target) {
+                                        setSelectedNode(target);
+                                        if (isCompact) setPlanOpen(false);
+                                      }
+                                    }}
+                                    className={cn('w-full text-left flex items-center justify-between gap-2 rounded-sm border border-l-[3px] border-border bg-background/80 hover:bg-secondary/60 px-2.5 py-2 shadow-2xs transition-colors', spineClass)}
+                                  >
                                     <div className="min-w-0">
                                       <div className="truncate text-xs font-medium text-foreground">{task?.name || taskId}</div>
-                                      <div className="truncate font-mono text-[9.5px] text-muted-foreground">
+                                      <div className="truncate font-mono text-[10px] text-muted-foreground">
                                         {taskId}
                                         {task?.maxRetries ? ` · retries ${task.attempt}/${task.maxRetries}` : ''}
                                         {task?.requiresApproval ? ' · approval' : ''}
                                       </div>
                                     </div>
-                                    <span title={status} className={cn('shrink-0 rounded-sm border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide', statusClass)}>
+                                    <span title={status} className={cn('shrink-0 rounded-sm border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase tracking-wide', statusClass)}>
                                       {shortStatus}
                                     </span>
-                                  </div>
+                                  </button>
                                 );
                               })}
                             </div>
@@ -1324,30 +1428,36 @@ function WorkflowBuilderPageInner() {
                 <div className="w-10 h-10 mx-auto rounded-md border border-border-strong bg-accent text-primary flex items-center justify-center">
                   <GitBranch size={18} />
                 </div>
-                <h2 className="font-display text-xl font-medium text-foreground">Start your workflow</h2>
+                <h2 className="font-display text-xl font-medium text-foreground">
+                  {canEdit ? 'Start your workflow' : 'Empty workflow'}
+                </h2>
                 <p className="text-xs text-muted-foreground leading-relaxed">
-                  Add a task node to begin composing a DAG, or instantiate a reusable template.
+                  {canEdit
+                    ? 'Add a task node to begin composing a DAG, or instantiate a reusable template.'
+                    : 'This workflow does not contain any tasks yet.'}
                 </p>
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={addNode}
-                    className="btn-primary inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all"
-                  >
-                    <Plus size={13} /> Add first task
-                  </button>
-                  <Link
-                    to="/templates"
-                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-border-strong bg-background text-xs font-medium text-foreground hover:bg-secondary transition-colors"
-                  >
-                    <Package size={13} /> Templates
-                  </Link>
-                </div>
+                {canEdit && (
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={addNode}
+                      className="btn-primary inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-all"
+                    >
+                      <Plus size={13} /> Add first task
+                    </button>
+                    <Link
+                      to="/templates"
+                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-md border border-border-strong bg-background text-xs font-medium text-foreground hover:bg-secondary transition-colors"
+                    >
+                      <Package size={13} /> Templates
+                    </Link>
+                  </div>
+                )}
               </div>
             </div>
           )}
 
-          {contextMenu && (
+          {contextMenu && canEdit && (
             <div
               role="menu"
               style={{ left: Math.min(contextMenu.x, window.innerWidth - 200), top: Math.min(contextMenu.y, window.innerHeight - 180) }}
@@ -1379,17 +1489,25 @@ function WorkflowBuilderPageInner() {
           )}
         </div>
 
-        {/* Execution Log Panel */}
+        {/* Execution Log Panel (overlay sheet on compact viewports) */}
         {showExecPanel && (
-          <div className="border-l border-border bg-card flex flex-col shrink-0 z-10"
-               style={{ width: '340px' }}>
+          <aside className="fixed inset-y-0 right-0 w-full max-w-[340px] lg:static lg:w-[340px] border-l border-border bg-card flex flex-col shrink-0 z-30 lg:z-10 shadow-xl lg:shadow-none">
             <div className="h-12 border-b border-border flex items-center justify-between px-4 shrink-0 bg-muted/30">
-              <h3 className="font-semibold text-sm flex items-center gap-2">
-                <Terminal size={14} className="text-muted-foreground" />
-                Execution Log
-              </h3>
-              <button onClick={() => setShowExecPanel(false)}
-                className="text-muted-foreground hover:text-foreground p-1 rounded hover:bg-secondary text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <Terminal size={14} className="text-muted-foreground shrink-0" />
+                <h2 className="font-semibold text-sm truncate">Execution Log</h2>
+                {lastRunStatus && (
+                  <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                    {lastRunStatus}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                aria-label="Close execution log"
+                onClick={() => setShowExecPanel(false)}
+                className="text-muted-foreground hover:text-foreground p-1 rounded hover:bg-secondary text-xs"
+              >
                 ✕
               </button>
             </div>
@@ -1397,7 +1515,7 @@ function WorkflowBuilderPageInner() {
               {execLogs.length === 0 ? (
                 <div className="text-muted-foreground text-center py-8 text-xs font-sans">
                   <Loader2 size={16} className="animate-spin mx-auto mb-2" />
-                  Waiting for events...
+                  {lastRunStatus === 'QUEUED' ? 'Run queued — waiting to start…' : 'Waiting for events…'}
                 </div>
               ) : (
                 execLogs.map((log, i) => {
@@ -1405,14 +1523,17 @@ function WorkflowBuilderPageInner() {
                   const isOk = log.type.includes('COMPLETED');
                   const isRunning = log.type.includes('STARTED');
                   return (
-                    <div key={i} className={cn(
-                      'flex gap-2 items-start p-2 rounded-md text-[11px] border',
-                      isError  ? 'bg-danger-bg border-danger-border text-danger-text'
-                      : isOk   ? 'bg-success-bg border-success-border text-success-text'
-                      : isRunning ? 'bg-info-bg border-info-border text-info-text'
-                      : 'bg-muted/35 border-border text-muted-foreground'
-                    )}>
-                      <span className="shrink-0 opacity-60">{log.time}</span>
+                    <div
+                      key={i}
+                      className={cn(
+                        'flex gap-2 items-start p-2 rounded-md text-[11px] border',
+                        isError ? 'bg-danger-bg border-danger-border text-danger-text'
+                        : isOk ? 'bg-success-bg border-success-border text-success-text'
+                        : isRunning ? 'bg-info-bg border-info-border text-info-text'
+                        : 'bg-muted/35 border-border text-muted-foreground',
+                      )}
+                    >
+                      <span className="shrink-0 opacity-75">{log.time}</span>
                       <span className="break-all">{log.msg}</span>
                     </div>
                   );
@@ -1420,292 +1541,29 @@ function WorkflowBuilderPageInner() {
               )}
               <div ref={logsEndRef} />
             </div>
-          </div>
+          </aside>
         )}
 
-        {/* Task Properties Inspector */}
+        {/* Task Properties Inspector (extracted component) */}
         {selectedNode && (
-          <div className="w-[380px] border-l border-border bg-card flex flex-col shadow-xl z-20 shrink-0">
-            <div className="h-12 border-b border-border flex items-center justify-between px-4 shrink-0 bg-muted/30">
-              <h3 className="font-semibold text-sm flex items-center gap-2">
-                <Settings2 size={16} className="text-muted-foreground" />
-                Task Configuration
-              </h3>
-              <button
-                onClick={() => setSelectedNode(null)}
-                className="text-muted-foreground hover:text-foreground p-1 rounded hover:bg-secondary"
-              >
-                &times;
-              </button>
-            </div>
-
-            <div className="flex border-b border-border px-2 pt-2 gap-1 bg-muted/10 shrink-0">
-              {(['config', 'prompt', 'result', 'advanced'] as const).map((tab) => (
-                <button
-                  key={tab}
-                  onClick={() => setActiveTab(tab)}
-                  className={cn(
-                    'px-3 py-1.5 text-xs font-medium border-b-2 transition-colors capitalize',
-                    activeTab === tab
-                      ? 'border-primary text-foreground'
-                      : 'border-transparent text-muted-foreground hover:text-foreground'
-                  )}
-                >
-                  {tab === 'config' ? 'General' : tab === 'prompt' ? 'Prompt' : tab === 'result' ? 'Result' : 'Advanced'}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4 space-y-5 text-sm">
-              {activeTab === 'config' && (
-                <>
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-foreground">Task Name</label>
-                    <input
-                      value={(selectedNode.data.label as string) || ''}
-                      onChange={(e) => updateNodeData(selectedNode.id, { label: e.target.value })}
-                      className="w-full bg-background border border-border rounded-md px-2.5 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-primary"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-foreground">Description</label>
-                    <textarea
-                      value={(selectedNode.data.description as string) || ''}
-                      onChange={(e) => updateNodeData(selectedNode.id, { description: e.target.value })}
-                      className="w-full bg-background border border-border rounded-md px-2.5 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-primary h-20 resize-none"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5 pt-2 border-t border-border">
-                    <label className="text-xs font-semibold text-foreground" htmlFor="task-agent-select">Agent (optional)</label>
-                    <select
-                      id="task-agent-select"
-                      value={(selectedNode.data.agentId as string) || ''}
-                      onChange={(e) => {
-                        const chosenId = e.target.value;
-                        const found = agents.data.find((a) => a.id === chosenId);
-                        if (found) {
-                          updateNodeData(selectedNode.id, {
-                            agentId: found.id,
-                            provider: found.provider || (selectedNode.data.provider as string) || '',
-                            model: found.model || (selectedNode.data.model as string) || '',
-                            systemPrompt: found.systemPrompt || (selectedNode.data.systemPrompt as string) || '',
-                          });
-                        } else {
-                          updateNodeData(selectedNode.id, { agentId: '' });
-                        }
-                      }}
-                      className="w-full bg-background border border-border rounded-md px-2.5 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-primary"
-                    >
-                      <option value="">None (use custom provider/model)</option>
-                      {agents.data
-                        .filter((a) => !a.id.startsWith('generated-'))
-                        .map((a) => (
-                          <option key={a.id} value={a.id}>
-                            {a.name || a.id}{a.provider ? ` · ${a.provider}/${a.model}` : ''}
-                          </option>
-                        ))}
-                    </select>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-foreground" htmlFor="task-provider-select">Provider</label>
-                    <select
-                      id="task-provider-select"
-                      value={(selectedNode.data.provider as string) || ''}
-                      onChange={(e) => updateNodeData(selectedNode.id, { provider: e.target.value, model: '' })}
-                      className="w-full bg-background border border-border rounded-md px-2.5 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-primary"
-                    >
-                      <option value="">Select Provider</option>
-                      {providers.data.map((p) => (
-                        <option key={p.name} value={p.name}>{p.name}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {!!selectedNode.data.provider && (
-                    <div className="space-y-1.5">
-                      <label className="text-xs font-semibold text-foreground" htmlFor="task-model-select">Model</label>
-                      <select
-                        id="task-model-select"
-                        value={(selectedNode.data.model as string) || ''}
-                        onChange={(e) => updateNodeData(selectedNode.id, { model: e.target.value })}
-                        className="w-full bg-background border border-border rounded-md px-2.5 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-primary"
-                      >
-                        <option value="">Default for Provider</option>
-                        {providers.data
-                          .find((p) => p.name === selectedNode.data.provider)
-                          ?.models.map((m) => (
-                            <option key={m} value={m}>{m}</option>
-                          ))}
-                      </select>
-                    </div>
-                  )}
-                </>
-              )}
-
-              {activeTab === 'prompt' && (
-                <div className="space-y-4">
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-foreground" htmlFor="task-prompt-input">Task Prompt</label>
-                    <p className="text-[10px] text-muted-foreground">
-                      What should this task produce? No JSON needed.
-                    </p>
-                    <textarea
-                      id="task-prompt-input"
-                      value={String(((selectedNode.data.config as Record<string, unknown> | undefined)?.prompt) ?? '')}
-                      onChange={(e) =>
-                        updateNodeData(selectedNode.id, {
-                          config: { ...((selectedNode.data.config as Record<string, unknown>) ?? {}), prompt: e.target.value },
-                        })
-                      }
-                      className="w-full bg-background text-xs border border-border rounded-md px-2.5 py-2 focus:outline-none focus:ring-1 focus:ring-primary h-32 resize-y"
-                      placeholder="Summarize the latest sales metrics and highlight risks…"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-foreground" htmlFor="task-system-prompt">System Prompt</label>
-                    <p className="text-[10px] text-muted-foreground">
-                      Optional instructions sent as the system message before task execution.
-                    </p>
-                    <textarea
-                      id="task-system-prompt"
-                      value={(selectedNode.data.systemPrompt as string) || ''}
-                      onChange={(e) => updateNodeData(selectedNode.id, { systemPrompt: e.target.value })}
-                      className="w-full bg-secondary/30 font-mono text-xs border border-border rounded-md px-2.5 py-2 focus:outline-none focus:ring-1 focus:ring-primary h-36 resize-y"
-                      placeholder="You are an expert orchestration agent tasked with..."
-                    />
-                  </div>
-                </div>
-              )}
-
-              {activeTab === 'result' && (
-                <div className="space-y-4">
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-foreground">Task Output</label>
-                    {selectedTaskResult !== null ? (
-                      <div className="bg-secondary/30 rounded-md p-3 font-mono text-xs border border-border overflow-auto max-h-[400px]">
-                        <pre>{JSON.stringify(selectedTaskResult, null, 2)}</pre>
-                      </div>
-                    ) : (
-                      <div className="text-xs text-muted-foreground italic p-4 text-center border border-dashed border-border rounded-md">
-                        No result available yet. Execute the workflow to see output.
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {activeTab === 'advanced' && (
-                <div className="space-y-4">
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-semibold text-foreground">Retry Policy</label>
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="text-[10px] text-muted-foreground block mb-1">Max Retries</label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={10}
-                          value={(selectedNode.data.maxRetries as number) ?? 3}
-                          onChange={(e) => updateNodeData(selectedNode.id, { maxRetries: parseInt(e.target.value, 10) || 0 })}
-                          className="w-full bg-background border border-border rounded-md px-2.5 py-1 text-xs"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-muted-foreground block mb-1">Timeout (ms)</label>
-                        <input
-                          type="number"
-                          min={1000}
-                          step={1000}
-                          value={(selectedNode.data.timeoutMs as number) ?? 0}
-                          onChange={(e) => updateNodeData(selectedNode.id, { timeoutMs: Number(e.target.value) })}
-                          className="w-full bg-background border border-border rounded-md px-2.5 py-1 text-xs"
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  <label className="flex items-center justify-between gap-3 rounded-md border border-border bg-background px-3 py-2">
-                    <span>
-                      <span className="block text-xs font-semibold text-foreground">Require Approval</span>
-                      <span className="block text-[10px] text-muted-foreground">Pause before executing this task.</span>
-                    </span>
-                    <input
-                      type="checkbox"
-                      checked={Boolean(selectedNode.data.requiresApproval)}
-                      onChange={(e) => updateNodeData(selectedNode.id, { requiresApproval: e.target.checked })}
-                      className="h-4 w-4 accent-primary"
-                    />
-                  </label>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <label className="space-y-1">
-                      <span className="text-xs font-semibold block">Failure Policy</span>
-                      <select
-                        value={(selectedNode.data.failurePolicy as string) || ''}
-                        onChange={(e) => updateNodeData(selectedNode.id, { failurePolicy: e.target.value || undefined })}
-                        className="w-full bg-background border border-border rounded-md px-2 py-1.5 text-xs"
-                      >
-                        <option value="">Workflow default</option>
-                        <option value="FAIL_FAST">Fail fast</option>
-                        <option value="CONTINUE_ON_FAILURE">Continue on failure</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-xs font-semibold block">Join Mode</span>
-                      <select
-                        value={String(((selectedNode.data.options as Record<string, unknown> | undefined)?.join) ?? 'all')}
-                        onChange={(e) => {
-                          const current = { ...((selectedNode.data.options as Record<string, unknown>) ?? {}) };
-                          if (e.target.value === 'all') delete current.join;
-                          else current.join = e.target.value;
-                          const next = Object.keys(current).length > 0 ? current : undefined;
-                          updateNodeData(selectedNode.id, { options: next, optionsText: undefined });
-                        }}
-                        className="w-full bg-background border border-border rounded-md px-2 py-1.5 text-xs"
-                      >
-                        <option value="all">Wait for all</option>
-                        <option value="any">Run on first</option>
-                      </select>
-                    </label>
-                  </div>
-
-                  <details className="rounded border border-border bg-muted/20 p-2">
-                    <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
-                      Raw execution options (optional)
-                    </summary>
-                    <label className="block space-y-1.5 mt-2">
-                      <textarea
-                        className="w-full rounded border border-border bg-background px-2.5 py-2 font-mono text-xs"
-                        rows={5}
-                        spellCheck={false}
-                        placeholder='{"join":"any"}'
-                        value={(selectedNode.data.optionsText as string | undefined) ??
-                          (selectedNode.data.options ? JSON.stringify(selectedNode.data.options, null, 2) : '')}
-                        onChange={(event) => updateNodeData(selectedNode.id, { optionsText: event.target.value })}
-                      />
-                      <span className="block text-[10px] text-muted-foreground">Optional overrides for branch conditions, iteration, context limits, or inline images.</span>
-                    </label>
-                  </details>
-
-                  <div className="pt-8">
-                    <button
-                      onClick={() => {
-                        setNodes((nds) => nds.filter((n) => n.id !== selectedNode.id));
-                        setEdges((eds) => eds.filter((e) => e.source !== selectedNode.id && e.target !== selectedNode.id));
-                        setSelectedNode(null);
-                      }}
-                      className="w-full flex items-center justify-center gap-1.5 text-danger-text border border-danger-border bg-danger-bg hover:opacity-90 py-1.5 rounded-md text-xs font-medium transition-opacity"
-                    >
-                      Remove Task Node
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
+          <TaskInspector
+            key={selectedNode.id}
+            selectedNode={selectedNode}
+            allNodes={nodes}
+            edges={edges}
+            agents={agents.data}
+            providers={providers.data}
+            activeTab={activeTab}
+            onTabChange={setActiveTab}
+            selectedTaskResult={selectedTaskResult}
+            canEdit={canEdit}
+            onClose={() => setSelectedNode(null)}
+            onBeginEdit={beginInspectorEdit}
+            onUpdateData={updateNodeData}
+            onCommitEdit={commitInspectorEdit}
+            onToggleDependency={handleToggleDependency}
+            onDeleteTask={deleteTask}
+          />
         )}
       </div>
     </div>

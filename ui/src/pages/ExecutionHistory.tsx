@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { Download, Clock, Loader2 } from 'lucide-react';
+import { Download, Clock, Loader2, RefreshCw } from 'lucide-react';
 import api from '@/api/client';
 import { downloadArtifact } from '@/lib/downloadArtifact';
 import { StatusBadge, ErrorAlert } from '@/components/ui/primitives';
@@ -78,7 +78,11 @@ function isActive(run: Run) {
   return run.status === 'QUEUED' || run.status === 'RUNNING';
 }
 
-export function ExecutionHistory() {
+export function ExecutionHistory({
+  onTraceEvents,
+}: {
+  onTraceEvents?: (runId: string, events: WsEvent[]) => void;
+}) {
   const [params] = useSearchParams();
   const runId = params.get('run');
   const workflowId = params.get('workflow');
@@ -86,6 +90,7 @@ export function ExecutionHistory() {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [before, setBefore] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     if (runId) return;
@@ -115,7 +120,7 @@ export function ExecutionHistory() {
       controller.abort();
       clearTimeout(next);
     };
-  }, [workflowId, before, runId]);
+  }, [workflowId, before, runId, reloadTick]);
 
   return (
     <section className="editorial-card-static overflow-hidden">
@@ -132,9 +137,11 @@ export function ExecutionHistory() {
       </div>
 
       <div className="p-5 space-y-4">
-        {error && <ErrorAlert message={error} />}
+        {!runId && error && (
+          <ErrorAlert message={error} onRetry={() => setReloadTick((t) => t + 1)} />
+        )}
         {runId ? (
-          <RunDetails key={runId} runId={runId} />
+          <RunDetails key={runId} runId={runId} onTraceEvents={onTraceEvents} />
         ) : (
           <>
             {loading && (
@@ -188,50 +195,102 @@ export function ExecutionHistory() {
   );
 }
 
-function RunDetails({ runId }: { runId: string }) {
+function RunDetails({
+  runId,
+  onTraceEvents,
+}: {
+  runId: string;
+  onTraceEvents?: (runId: string, events: WsEvent[]) => void;
+}) {
   const [run, setRun] = useState<RunDetail>();
   const [effects, setEffects] = useState<EffectSummary[]>([]);
   const [events, setEvents] = useState<WsEvent[]>([]);
   const [analytics, setAnalytics] = useState<RunAnalytics>();
   const [nextEvent, setNextEvent] = useState<string>();
   const [loadingEvents, setLoadingEvents] = useState(false);
-  const [error, setError] = useState('');
+  const [traceError, setTraceError] = useState('');
+  const [effectsError, setEffectsError] = useState('');
+  const [actionError, setActionError] = useState('');
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const [acting, setActing] = useState(false);
   const [continuation, setContinuation] = useState('');
   const [reload, setReload] = useState(0);
   const key = useRef<string | undefined>(undefined);
+  const retryCountRef = useRef(0);
+  const onTraceEventsRef = useRef(onTraceEvents);
+  useEffect(() => { onTraceEventsRef.current = onTraceEvents; }, [onTraceEvents]);
+
   const path = `/executions/${encodeURIComponent(runId)}`;
 
+  // Primary trace fetch with independent error, stale preservation, and bounded retry backoff (UI-05)
   useEffect(() => {
     const controller = new AbortController();
-    let next: ReturnType<typeof setTimeout>;
-    async function refresh() {
+    let timer: ReturnType<typeof setTimeout>;
+    async function refreshTrace() {
       try {
-        const [{ data }, effectsRes] = await Promise.all([
-          api.get<TracePage>(`${path}/trace`, { signal: controller.signal }),
-          api.get<EffectSummary[]>('/effects', { params: { runId }, signal: controller.signal }),
-        ]);
+        const { data } = await api.get<TracePage>(`${path}/trace`, { signal: controller.signal });
         if (controller.signal.aborted || !data.execution) return;
+        retryCountRef.current = 0;
         setRun(data.execution);
-        setEffects(effectsRes.data);
         setAnalytics(data.analytics);
         setEvents(data.events);
         setNextEvent(data.next);
-        if (isActive(data.execution)) next = setTimeout(refresh, 1_500);
+        setTraceError('');
+        setLastUpdated(new Date().toLocaleTimeString());
+        onTraceEventsRef.current?.(runId, data.events);
+        if (isActive(data.execution)) {
+          timer = setTimeout(() => void refreshTrace(), 1_500);
+        }
       } catch (err) {
-        if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Could not load execution');
+        if (controller.signal.aborted) return;
+        setTraceError(err instanceof Error ? err.message : 'Could not load execution trace');
+        if (retryCountRef.current < 3) {
+          const delay = Math.min(8_000, 1_500 * 2 ** retryCountRef.current);
+          retryCountRef.current += 1;
+          timer = setTimeout(() => void refreshTrace(), delay);
+        }
       }
     }
-    void refresh();
+    void refreshTrace();
     return () => {
       controller.abort();
-      clearTimeout(next);
+      clearTimeout(timer);
     };
   }, [path, reload, runId]);
 
+  // Secondary effects fetch isolated so a 503 on /effects never blocks core run details (UI-05)
+  useEffect(() => {
+    const controller = new AbortController();
+    async function refreshEffects() {
+      try {
+        const { data } = await api.get<EffectSummary[]>('/effects', {
+          params: { runId },
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted) {
+          setEffects(Array.isArray(data) ? data : []);
+          setEffectsError('');
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setEffectsError(err instanceof Error ? err.message : 'Could not load side-effect ledger');
+        }
+      }
+    }
+    void refreshEffects();
+    return () => controller.abort();
+  }, [runId, reload]);
+
+  const manualRetry = () => {
+    retryCountRef.current = 0;
+    setTraceError('');
+    setEffectsError('');
+    setReload((v) => v + 1);
+  };
+
   async function change(action: 'cancel' | 'resume') {
     setActing(true);
-    setError('');
+    setActionError('');
     try {
       if (action === 'resume') {
         key.current ??= globalThis.crypto?.randomUUID?.() ?? String(Date.now());
@@ -243,9 +302,9 @@ function RunDetails({ runId }: { runId: string }) {
         setContinuation(data.runId);
         key.current = undefined;
       }
-      setReload((version) => version + 1);
+      manualRetry();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Execution action failed');
+      setActionError(err instanceof Error ? err.message : 'Execution action failed');
     } finally {
       setActing(false);
     }
@@ -254,25 +313,31 @@ function RunDetails({ runId }: { runId: string }) {
   async function loadMoreEvents() {
     if (!nextEvent) return;
     setLoadingEvents(true);
+    setActionError('');
     try {
       const { data } = await api.get<TracePage>(`${path}/trace`, { params: { after: nextEvent } });
-      setEvents((current) => [...current, ...data.events]);
+      setEvents((current) => {
+        const seen = new Set(current.map((e) => e.id));
+        const merged = [...current, ...data.events.filter((e) => !e.id || !seen.has(e.id))];
+        onTraceEventsRef.current?.(runId, merged);
+        return merged;
+      });
       setNextEvent(data.next);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load more events');
+      setActionError(err instanceof Error ? err.message : 'Could not load more events');
     } finally {
       setLoadingEvents(false);
     }
   }
 
   if (!run) {
-    return error
-      ? <ErrorAlert message={error} />
-      : (
-        <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground py-3">
-          <Loader2 size={14} className="animate-spin text-primary" /> Loading execution…
-        </div>
-      );
+    return traceError ? (
+      <ErrorAlert title="Could not load execution trace" message={traceError} onRetry={manualRetry} />
+    ) : (
+      <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground py-3">
+        <Loader2 size={14} className="animate-spin text-primary" /> Loading execution…
+      </div>
+    );
   }
   const resumable = ['FAILED', 'INTERRUPTED', 'CANCELED'].includes(run.status);
 
@@ -281,10 +346,19 @@ function RunDetails({ runId }: { runId: string }) {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-base font-semibold text-foreground">{run.definition.workflow.name} · {run.status}</h3>
+            <h3 className="text-base font-semibold text-foreground">
+              {run.definition.workflow.name}<span className="sr-only"> · {run.status}</span>
+            </h3>
             <StatusBadge status={run.status} />
+            {traceError && (
+              <span className="font-mono text-[10px] uppercase tracking-wider px-2 py-0.5 rounded-sm bg-warning-bg border border-warning-border text-warning-text">
+                Stale
+              </span>
+            )}
           </div>
-          <div className="font-mono text-[11px] text-muted-foreground break-all">{run.id}</div>
+          <div className="font-mono text-[11px] text-muted-foreground break-all">
+            {run.id}{lastUpdated ? ` · updated ${lastUpdated}` : ''}
+          </div>
           {run.parentId && (
             <Link className="text-primary hover:underline font-medium inline-block" to={`?run=${encodeURIComponent(run.parentId)}`}>
               Parent execution
@@ -292,6 +366,14 @@ function RunDetails({ runId }: { runId: string }) {
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={manualRetry}
+            aria-label="Refresh execution trace"
+            className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1.5 font-medium text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
+          >
+            <RefreshCw size={12} /> Refresh
+          </button>
           {isActive(run) && (
             <button
               type="button"
@@ -320,12 +402,19 @@ function RunDetails({ runId }: { runId: string }) {
         </div>
       </div>
 
+      {traceError && (
+        <ErrorAlert title="Trace refresh failed — showing last loaded state" message={traceError} onRetry={manualRetry} />
+      )}
+      {effectsError && (
+        <ErrorAlert title="Side-effect ledger unavailable" message={effectsError} onRetry={manualRetry} />
+      )}
+      {actionError && <ErrorAlert title="Execution action failed" message={actionError} />}
+
       {resumable && !continuation && (
         <p className="text-muted-foreground rounded-md border border-border bg-muted/40 px-3 py-2">
           Unfinished tasks may repeat provider calls or external actions when resumed.
         </p>
       )}
-      {error && <ErrorAlert message={error} />}
       {run.error && (
         <p className="whitespace-pre-wrap break-words rounded-md border border-danger-border bg-danger-bg px-3 py-2 text-danger-text">
           {run.error}
@@ -415,23 +504,9 @@ function RunDetails({ runId }: { runId: string }) {
                   : `Item ${attempt.iteration + 1}, attempt ${attempt.itemAttempt}`}: {attempt.status}{attempt.error ? ` · ${attempt.error}` : ''}
               </div>
             ))}
+            {/* Artifact disclosure with sibling Download button (fixes nested-interactive a11y rule, UI-14) */}
             {run.artifacts.filter((artifact) => artifact.taskId === task.id).map((artifact) => (
-              <details key={artifact.id} className="pt-1">
-                <summary className="cursor-pointer text-primary font-medium inline-flex items-center gap-2">
-                  <span>{artifact.name}</span>
-                  <button
-                    type="button"
-                    onClick={(e) => { e.preventDefault(); downloadArtifact(artifact); }}
-                    className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] text-foreground hover:bg-secondary"
-                    aria-label={`Download ${artifact.name}`}
-                  >
-                    <Download size={11} /> Download
-                  </button>
-                </summary>
-                <pre className="mt-1.5 overflow-auto rounded-md border border-console-border bg-console-bg text-console-fg p-3 font-mono text-[11px]">
-                  {JSON.stringify(artifact.data, null, 2)}
-                </pre>
-              </details>
+              <ArtifactRow key={artifact.id} artifact={artifact} />
             ))}
           </li>
         ))}
@@ -461,6 +536,37 @@ function RunDetails({ runId }: { runId: string }) {
             </button>
           )}
         </details>
+      )}
+    </div>
+  );
+}
+
+function ArtifactRow({ artifact }: { artifact: Artifact }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="pt-1 space-y-1.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className="cursor-pointer text-primary font-medium hover:underline text-left"
+        >
+          {open ? '▾' : '▸'} {artifact.name}
+        </button>
+        <button
+          type="button"
+          onClick={() => downloadArtifact(artifact)}
+          className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] text-foreground hover:bg-secondary"
+          aria-label={`Download ${artifact.name}`}
+        >
+          <Download size={11} /> Download
+        </button>
+      </div>
+      {open && (
+        <pre className="overflow-auto rounded-md border border-console-border bg-console-bg text-console-fg p-3 font-mono text-[11px]">
+          {JSON.stringify(artifact.data, null, 2)}
+        </pre>
       )}
     </div>
   );

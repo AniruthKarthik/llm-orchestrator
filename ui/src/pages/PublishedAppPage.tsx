@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useParams } from 'react-router-dom';
-import { Download, Loader2, Lock, Send, FileText, Sun, Moon } from 'lucide-react';
+import { Download, Loader2, Lock, Send, FileText, Sun, Moon, RefreshCw, AlertCircle } from 'lucide-react';
 import { useTheme } from '@/hooks/useTheme';
 import { StatusBadge, ErrorAlert } from '@/components/ui/primitives';
 
@@ -51,6 +51,8 @@ interface AppRunDetail {
   files: Array<{ id: string; version: number; name: string; mediaType: string; downloadUrl: string }>;
 }
 
+type AppPhase = 'no-key' | 'loading' | 'ready' | 'denied' | 'error';
+
 const fieldClass = 'w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors';
 
 function renderOutputData(data: unknown): string {
@@ -63,19 +65,34 @@ function renderOutputData(data: unknown): string {
   return JSON.stringify(data, null, 2);
 }
 
+function errorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
+}
+
 export default function PublishedAppPage() {
   const { slug = '' } = useParams();
+  return <PublishedAppInner key={slug} slug={slug} />;
+}
+
+function PublishedAppInner({ slug }: { slug: string }) {
   const { theme, toggleTheme } = useTheme();
   const storageKey = `orch_app_token:${slug}`;
   const [tokenInput, setTokenInput] = useState('');
   const [token, setToken] = useState(() => sessionStorage.getItem(storageKey) ?? '');
+  const [phase, setPhase] = useState<AppPhase>(() => (sessionStorage.getItem(storageKey) ? 'loading' : 'no-key'));
   const [meta, setMeta] = useState<AppMeta | null>(null);
   const [runs, setRuns] = useState<AppRunSummary[]>([]);
   const [activeRun, setActiveRun] = useState<AppRunDetail | null>(null);
+  const [pendingRunId, setPendingRunId] = useState<string | null>(null);
   const [formValues, setFormValues] = useState<Record<string, string | boolean>>({});
   const [chatMessage, setChatMessage] = useState('');
   const [error, setError] = useState('');
+  const [runsError, setRunsError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const metaAbortRef = useRef<AbortController | null>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
 
   const authFetch = useCallback(
     async (path: string, init?: RequestInit) => {
@@ -86,78 +103,165 @@ export default function PublishedAppPage() {
       }
       return fetch(path, { ...init, headers });
     },
-    [token]
+    [token],
   );
 
-  const loadMetaAndRuns = useCallback(async () => {
+  const loadMetaAndRuns = useCallback(async (signal?: AbortSignal) => {
     if (!token || !slug) return;
-    setError('');
-    const [mRes, rRes] = await Promise.all([
-      authFetch(`/api/v1/apps/${encodeURIComponent(slug)}`),
-      authFetch(`/api/v1/apps/${encodeURIComponent(slug)}/runs`),
-    ]);
-    if (mRes.status === 401 || mRes.status === 403) {
-      const body = await mRes.json().catch(() => ({ error: 'Access denied' }));
-      setMeta(null);
-      setError(body.error || 'Access denied');
-      return;
-    }
-    if (!mRes.ok) {
-      setError('Unable to load app.');
-      return;
-    }
-    const m = (await mRes.json()) as AppMeta;
-    setMeta(m);
-    if (rRes.ok) {
-      const list = (await rRes.json()) as AppRunSummary[];
-      setRuns(Array.isArray(list) ? list : []);
+    try {
+      const mRes = await authFetch(`/api/v1/apps/${encodeURIComponent(slug)}`, { signal });
+      if (signal?.aborted) return;
+      if (mRes.status === 401 || mRes.status === 403) {
+        const body = await mRes.json().catch(() => ({ error: 'Access denied' }));
+        if (signal?.aborted) return;
+        setMeta(null);
+        setRuns([]);
+        setActiveRun(null);
+        setPhase('denied');
+        setError(body.error || 'Access denied. Your key may be invalid or revoked.');
+        return;
+      }
+      if (!mRes.ok) {
+        const body = await mRes.json().catch(() => ({ error: 'Unable to load app.' }));
+        if (signal?.aborted) return;
+        setError(body.error || `Unable to load app (HTTP ${mRes.status}).`);
+        setPhase((cur) => (cur === 'ready' ? 'ready' : 'error'));
+        return;
+      }
+      const m = (await mRes.json()) as AppMeta;
+      if (signal?.aborted) return;
+      setMeta(m);
+      setPhase('ready');
+      setError('');
+
+      try {
+        const rRes = await authFetch(`/api/v1/apps/${encodeURIComponent(slug)}/runs`, { signal });
+        if (signal?.aborted) return;
+        if (rRes.status === 401 || rRes.status === 403) {
+          const body = await rRes.json().catch(() => ({ error: 'Access denied' }));
+          setPhase('denied');
+          setError(body.error || 'Access denied.');
+          return;
+        }
+        if (rRes.ok) {
+          const list = (await rRes.json()) as AppRunSummary[];
+          setRuns(Array.isArray(list) ? list : []);
+          setRunsError('');
+        } else {
+          setRunsError(`Could not refresh recent runs (HTTP ${rRes.status}).`);
+        }
+      } catch (err) {
+        if (!signal?.aborted) setRunsError(errorMessage(err, 'Could not refresh recent runs.'));
+      }
+    } catch (err) {
+      if (signal?.aborted) return;
+      setError(errorMessage(err, 'Network error while reaching the app server.'));
+      setPhase((cur) => (cur === 'ready' ? 'ready' : 'error'));
     }
   }, [authFetch, slug, token]);
 
   useEffect(() => {
-    queueMicrotask(() => void loadMetaAndRuns());
-  }, [loadMetaAndRuns]);
+    if (!token) return;
+    metaAbortRef.current?.abort();
+    const controller = new AbortController();
+    metaAbortRef.current = controller;
+    queueMicrotask(() => void loadMetaAndRuns(controller.signal));
+    return () => controller.abort();
+  }, [token, loadMetaAndRuns]);
 
   const loadRunDetail = useCallback(
     async (runId: string) => {
-      const res = await authFetch(`/api/v1/apps/${encodeURIComponent(slug)}/runs/${encodeURIComponent(runId)}`);
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({ error: 'Unable to load run.' }));
-        setError(body.error || 'Unable to load run.');
-        return;
+      detailAbortRef.current?.abort();
+      const controller = new AbortController();
+      detailAbortRef.current = controller;
+      try {
+        const res = await authFetch(
+          `/api/v1/apps/${encodeURIComponent(slug)}/runs/${encodeURIComponent(runId)}`,
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+        if (res.status === 401 || res.status === 403) {
+          const body = await res.json().catch(() => ({ error: 'Access denied' }));
+          setPhase('denied');
+          setError(body.error || 'Access denied.');
+          return;
+        }
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({ error: 'Unable to load run.' }));
+          setPendingRunId(runId);
+          setError(body.error || `Unable to load run (HTTP ${res.status}).`);
+          return;
+        }
+        const detail = (await res.json()) as AppRunDetail;
+        setActiveRun(detail);
+        setPendingRunId(null);
+        setError('');
+        return detail;
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setPendingRunId(runId);
+        setError(errorMessage(err, 'Network error while loading run status.'));
+        return undefined;
       }
-      const detail = (await res.json()) as AppRunDetail;
-      setActiveRun(detail);
-      return detail;
     },
-    [authFetch, slug]
+    [authFetch, slug],
   );
 
   useEffect(() => {
-    if (!activeRun || !['QUEUED', 'RUNNING'].includes(activeRun.status)) return;
+    if (phase !== 'ready' || !activeRun || !['QUEUED', 'RUNNING'].includes(activeRun.status)) return;
     const timer = setTimeout(() => {
       void loadRunDetail(activeRun.runId);
       void loadMetaAndRuns();
     }, 1_500);
     return () => clearTimeout(timer);
-  }, [activeRun, loadMetaAndRuns, loadRunDetail]);
+  }, [phase, activeRun, loadMetaAndRuns, loadRunDetail]);
+
+  useEffect(() => {
+    return () => {
+      metaAbortRef.current?.abort();
+      detailAbortRef.current?.abort();
+    };
+  }, []);
 
   const submitToken = (e: FormEvent) => {
     e.preventDefault();
     const cleaned = tokenInput.trim();
     if (!cleaned) return;
     sessionStorage.setItem(storageKey, cleaned);
+    setMeta(null);
+    setRuns([]);
+    setActiveRun(null);
+    setPendingRunId(null);
+    setFormValues({});
+    setChatMessage('');
+    setError('');
+    setRunsError('');
+    setPhase('loading');
     setToken(cleaned);
     setTokenInput('');
   };
 
   const signOut = () => {
+    metaAbortRef.current?.abort();
+    detailAbortRef.current?.abort();
     sessionStorage.removeItem(storageKey);
     setToken('');
     setMeta(null);
     setRuns([]);
     setActiveRun(null);
+    setPendingRunId(null);
+    setFormValues({});
+    setChatMessage('');
     setError('');
+    setRunsError('');
+    setPhase('no-key');
+  };
+
+  const retryLoad = () => {
+    setError('');
+    if (!meta) setPhase('loading');
+    void loadMetaAndRuns();
+    if (pendingRunId) void loadRunDetail(pendingRunId);
   };
 
   const submitRun = async (e: FormEvent) => {
@@ -184,13 +288,23 @@ export default function PublishedAppPage() {
         body: JSON.stringify(payload),
       });
       const body = await res.json().catch(() => ({}));
+      if (res.status === 401 || res.status === 403) {
+        setPhase('denied');
+        setError(body.error || 'Access denied.');
+        return;
+      }
       if (!res.ok) {
-        setError(body.error || 'Submission failed.');
+        setError(body.error || `Submission failed (HTTP ${res.status}).`);
         return;
       }
       if (meta.mode === 'chat') setChatMessage('');
-      await loadRunDetail(body.runId);
+      if (body.runId) {
+        setPendingRunId(String(body.runId));
+        await loadRunDetail(String(body.runId));
+      }
       await loadMetaAndRuns();
+    } catch (err) {
+      setError(errorMessage(err, 'Network error while submitting request.'));
     } finally {
       setBusy(false);
     }
@@ -198,42 +312,55 @@ export default function PublishedAppPage() {
 
   const downloadProtected = async (url: string, filename: string) => {
     setError('');
-    const res = await authFetch(url);
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({ error: 'Download denied.' }));
-      setError(body.error || 'Download denied.');
-      return;
+    try {
+      const res = await authFetch(url);
+      if (res.status === 401 || res.status === 403) {
+        const body = await res.json().catch(() => ({ error: 'Download denied.' }));
+        setError(body.error || 'Download denied.');
+        return;
+      }
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({ error: 'Download failed.' }));
+        setError(body.error || `Download failed (HTTP ${res.status}).`);
+        return;
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+    } catch (err) {
+      setError(errorMessage(err, 'Network error while downloading file.'));
     }
-    const blob = await res.blob();
-    const objUrl = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = objUrl;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
   };
 
-  if (!token || (!meta && error)) {
+  const themeToggleBtn = (
+    <button
+      type="button"
+      onClick={toggleTheme}
+      aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+      className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border bg-card text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
+    >
+      {theme === 'light' ? <Moon size={14} /> : <Sun size={14} />}
+      <span className="hidden sm:inline">{theme === 'light' ? 'Dark' : 'Light'}</span>
+    </button>
+  );
+
+  if (phase === 'no-key' || phase === 'denied') {
     return (
       <div className="min-h-screen relative bg-background flex items-center justify-center p-6">
-        <button
-          type="button"
-          onClick={toggleTheme}
-          aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
-          className="absolute top-5 right-5 inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border border-border bg-card text-xs font-medium text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
-        >
-          {theme === 'light' ? <Moon size={14} /> : <Sun size={14} />}
-          <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
-        </button>
+        <div className="absolute top-5 right-5">{themeToggleBtn}</div>
 
         <form onSubmit={submitToken} className="w-full max-w-sm rounded-xl border border-border bg-card p-6 shadow-sm space-y-4">
           <div className="flex items-center gap-2 font-semibold text-base text-foreground">
             <div className="w-8 h-8 rounded-lg bg-accent border border-border flex items-center justify-center text-primary">
               <Lock size={15} />
             </div>
-            <span className="font-display text-lg font-medium">Open app: {slug}</span>
+            <h1 className="font-display text-lg font-medium">Open app: {slug}</h1>
           </div>
           <p className="text-xs text-muted-foreground leading-relaxed">
             Enter your scoped app access key. This key only grants access to this published view.
@@ -254,15 +381,52 @@ export default function PublishedAppPage() {
           <button type="submit" className="w-full h-9 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary-hover transition-colors">
             Continue
           </button>
+          {phase === 'denied' && (
+            <button type="button" onClick={signOut} className="w-full text-xs text-muted-foreground hover:text-foreground underline">
+              Clear stored key
+            </button>
+          )}
         </form>
       </div>
     );
   }
 
-  if (!meta) {
+  if (phase === 'error' && !meta) {
     return (
-      <div className="min-h-screen bg-background flex items-center justify-center p-6">
+      <div className="min-h-screen relative bg-background flex items-center justify-center p-6">
+        <div className="absolute top-5 right-5">{themeToggleBtn}</div>
+        <div className="w-full max-w-md rounded-xl border border-border bg-card p-6 shadow-sm space-y-4">
+          <div className="flex items-center gap-2.5 text-danger-text">
+            <AlertCircle size={18} />
+            <h1 className="font-display text-xl font-medium text-foreground">Unable to open {slug}</h1>
+          </div>
+          <ErrorAlert message={error || 'The app could not be reached.'} />
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={retryLoad}
+              className="inline-flex items-center gap-1.5 h-9 px-4 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary-hover transition-colors"
+            >
+              <RefreshCw size={13} /> Retry
+            </button>
+            <button
+              type="button"
+              onClick={signOut}
+              className="inline-flex items-center gap-1.5 h-9 px-4 rounded-md border border-border bg-card text-foreground text-xs font-medium hover:bg-secondary transition-colors"
+            >
+              Change key
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (phase === 'loading' || !meta) {
+    return (
+      <div className="min-h-screen bg-background flex flex-col items-center justify-center gap-3 p-6" role="status">
         <Loader2 className="animate-spin text-primary" size={24} />
+        <span className="text-xs text-muted-foreground">Loading {slug}…</span>
       </div>
     );
   }
@@ -273,32 +437,41 @@ export default function PublishedAppPage() {
     : 0;
 
   return (
-    <div className="min-h-screen bg-background p-6">
+    <div className="min-h-screen bg-background p-4 sm:p-6">
       <div className="max-w-3xl mx-auto space-y-5">
-        <header className="rounded-xl border border-border bg-card p-5 flex items-start justify-between gap-4">
+        <header className="rounded-xl border border-border bg-card p-5 flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0">
             <h1 className="font-display text-2xl font-medium tracking-tight text-foreground">{meta.title}</h1>
             {meta.description && <p className="text-sm text-muted-foreground mt-1">{meta.description}</p>}
-            <p className="font-mono text-[10px] text-muted-foreground mt-2 uppercase tracking-[0.12em]">
+            <p className="font-mono text-[10.5px] text-muted-foreground mt-2 uppercase tracking-[0.12em]">
               {meta.mode} view · release v{meta.releaseVersion} · pinned {meta.templateId}@v{meta.templateVersion}
+            </p>
+            <p className="text-[11px] text-muted-foreground mt-1">
+              Artifacts: {meta.allowArtifacts ? 'enabled' : 'disabled'} · Files: {meta.allowFiles ? 'enabled' : 'disabled'}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={toggleTheme}
-              aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
-              className="p-1.5 rounded-md border border-border bg-card text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
-            >
-              {theme === 'light' ? <Moon size={14} /> : <Sun size={14} />}
-            </button>
-            <button type="button" onClick={signOut} className="rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-secondary transition-colors">
+            {themeToggleBtn}
+            <button type="button" onClick={signOut} className="rounded-md border border-border bg-card px-3 h-8 text-xs font-medium hover:bg-secondary transition-colors">
               Sign out
             </button>
           </div>
         </header>
 
-        {error && <ErrorAlert message={error} />}
+        {error && (
+          <ErrorAlert
+            message={error}
+            onRetry={pendingRunId ? () => void loadRunDetail(pendingRunId) : retryLoad}
+          />
+        )}
+        {pendingRunId && !activeRun && (
+          <div role="status" className="rounded-lg border border-warning-border bg-warning-bg px-4 py-3 text-xs text-warning-text flex flex-wrap items-center justify-between gap-2">
+            <span>Submission accepted (run <span className="font-mono">{pendingRunId}</span>). Loading its status failed.</span>
+            <button type="button" onClick={() => void loadRunDetail(pendingRunId)} className="font-semibold underline">
+              Reopen run
+            </button>
+          </div>
+        )}
 
         <form onSubmit={submitRun} className="rounded-xl border border-border bg-card p-5 space-y-4">
           {inputEntries.map(([key, spec]) => (
@@ -350,7 +523,7 @@ export default function PublishedAppPage() {
           <section className="rounded-xl border border-border bg-card p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
               <div className="flex items-center gap-2">
-                <span className="font-semibold text-foreground">Run {activeRun.status}</span>
+                <span className="font-semibold text-foreground">Latest run<span className="sr-only"> Run {activeRun.status}</span></span>
                 <StatusBadge status={activeRun.status} />
               </div>
               <span className="text-xs text-muted-foreground tabular-nums">
@@ -398,9 +571,10 @@ export default function PublishedAppPage() {
           </section>
         )}
 
-        {runs.length > 0 && (
+        {(runs.length > 0 || runsError) && (
           <section className="rounded-xl border border-border bg-card p-4 space-y-2">
             <h2 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Recent runs</h2>
+            {runsError && <p role="alert" className="text-xs text-warning-text">{runsError}</p>}
             <ul className="divide-y divide-border text-xs">
               {runs.map((r) => (
                 <li key={r.runId} className="py-2.5 flex items-center justify-between gap-2">
