@@ -31,6 +31,26 @@ func RegisterProviders(sm secrets.SecretManager) int {
 		providers.Register(local)
 		slog.Info("local offline provider registered", "provider", local.Name())
 		count++
+	} else if ollamaURL, err := sm.Get("OLLAMA_BASE_URL"); err == nil && strings.TrimSpace(ollamaURL) != "" {
+		base := strings.TrimRight(strings.TrimSpace(ollamaURL), "/")
+		if !strings.HasSuffix(base, "/v1") {
+			base += "/v1"
+		}
+		ollamaKey, _ := sm.Get("OLLAMA_API_KEY")
+		ollama := openai.NewCompatibleProvider("local", base, ollamaKey, providers.Capabilities{}, true)
+		providers.Register(ollama)
+		slog.Info("ollama local provider registered", "provider", ollama.Name(), "endpoint", base)
+		count++
+	}
+	if orKey, err := sm.Get("OPENROUTER_API_KEY"); err == nil && strings.TrimSpace(orKey) != "" {
+		orURL, _ := sm.Get("OPENROUTER_BASE_URL")
+		if strings.TrimSpace(orURL) == "" {
+			orURL = "https://openrouter.ai/api/v1"
+		}
+		or := openai.NewCompatibleProvider("openrouter", orURL, orKey, providers.Capabilities{}, false)
+		providers.Register(or)
+		slog.Info("openrouter provider registered", "provider", or.Name())
+		count++
 	}
 	return count
 }
