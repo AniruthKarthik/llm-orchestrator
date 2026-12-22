@@ -73,64 +73,73 @@ func TestM03DocumentsSpreadsheetsOCRAndACLNarrowing(t *testing.T) {
 	}
 
 	// 2. Markdown -> PDF -> real pdftotext extraction with page:1 citation + ACL narrowing
-	mdBytes := []byte("# Q4 Review\n\nRevenue reached 42M in Q4.\n\n| Metric | Value |\n| --- | --- |\n| Margin | 28% |\n")
-	mdHandle := putTestFile(t, db, "src-md", "review.md", "text/markdown", mdBytes)
+	t.Run("pdf_extract_and_acl", func(t *testing.T) {
+		strict := os.Getenv("TEST_REQUIRE_MEDIA") == "1"
+		if _, err := exec.LookPath("pdftotext"); err != nil {
+			if strict {
+				t.Fatal(err)
+			}
+			t.Skip(err)
+		}
+		mdBytes := []byte("# Q4 Review\n\nRevenue reached 42M in Q4.\n\n| Metric | Value |\n| --- | --- |\n| Margin | 28% |\n")
+		mdHandle := putTestFile(t, db, "src-md", "review.md", "text/markdown", mdBytes)
 
-	parentDoc, err := db.PutKnowledgeDocument(ctx, store.KnowledgeDocument{
-		SourceType:     "file",
-		SourceID:       "src-md",
-		Title:          "Q4 Review Parent",
-		Revision:       "v1",
-		AllowedMembers: []string{"alice"},
-		AllowedRoles:   []string{"operator"},
-		Status:         store.KnowledgeStatusActive,
-	}, []store.KnowledgeChunk{{ChunkIndex: 0, Location: "section:1", Text: "Q4 parent source"}})
-	if err != nil {
-		t.Fatal(err)
-	}
+		parentDoc, err := db.PutKnowledgeDocument(ctx, store.KnowledgeDocument{
+			SourceType:     "file",
+			SourceID:       "src-md",
+			Title:          "Q4 Review Parent",
+			Revision:       "v1",
+			AllowedMembers: []string{"alice"},
+			AllowedRoles:   []string{"operator"},
+			Status:         store.KnowledgeStatusActive,
+		}, []store.KnowledgeChunk{{ChunkIndex: 0, Location: "section:1", Text: "Q4 parent source"}})
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	toPDF := core.NewTask("to-pdf", "wf-pdf", "document.convert", "", map[string]any{
-		"file": mdHandle, "targetFormat": "pdf", "name": "review.pdf",
-	}, nil)
-	extPDF := core.NewTask("ext-pdf", "wf-pdf", "document.extract", "", map[string]any{
-		"fileFromTask":     "to-pdf",
-		"indexToKnowledge": true,
-		"parentDocumentId": parentDoc.ID,
-	}, []string{"to-pdf"})
-	wfPDF := testWorkflow(t, "wf-pdf", toPDF, extPDF)
-	if err := e.Execute(ctx, wfPDF); err != nil {
-		t.Fatalf("PDF convert/extract failed: %v", err)
-	}
-	pdfHandle := wfPDF.Tasks["to-pdf"].GetOutput()["file"].(core.FileHandle)
-	pdfRec, _ := db.ReadFile(ctx, pdfHandle)
-	if !bytes.HasPrefix(pdfRec.Data, []byte("%PDF-1.4")) {
-		t.Fatalf("generated PDF missing %%PDF-1.4 header")
-	}
-	pdfExtText, _ := wfPDF.Tasks["ext-pdf"].GetOutput()["text"].(string)
-	if !strings.Contains(pdfExtText, "Revenue reached 42M") {
-		t.Fatalf("pdftotext did not extract expected text: %q", pdfExtText)
-	}
+		toPDF := core.NewTask("to-pdf", "wf-pdf", "document.convert", "", map[string]any{
+			"file": mdHandle, "targetFormat": "pdf", "name": "review.pdf",
+		}, nil)
+		extPDF := core.NewTask("ext-pdf", "wf-pdf", "document.extract", "", map[string]any{
+			"fileFromTask":     "to-pdf",
+			"indexToKnowledge": true,
+			"parentDocumentId": parentDoc.ID,
+		}, []string{"to-pdf"})
+		wfPDF := testWorkflow(t, "wf-pdf", toPDF, extPDF)
+		if err := e.Execute(ctx, wfPDF); err != nil {
+			t.Fatalf("PDF convert/extract failed: %v", err)
+		}
+		pdfHandle := wfPDF.Tasks["to-pdf"].GetOutput()["file"].(core.FileHandle)
+		pdfRec, _ := db.ReadFile(ctx, pdfHandle)
+		if !bytes.HasPrefix(pdfRec.Data, []byte("%PDF-1.4")) {
+			t.Fatalf("generated PDF missing %%PDF-1.4 header")
+		}
+		pdfExtText, _ := wfPDF.Tasks["ext-pdf"].GetOutput()["text"].(string)
+		if !strings.Contains(pdfExtText, "Revenue reached 42M") {
+			t.Fatalf("pdftotext did not extract expected text: %q", pdfExtText)
+		}
 
-	// Narrowed K04 policy: alice/operator can retrieve with page:1 location; bob/reader cannot.
-	aliceHits, err := db.SearchKnowledge(ctx, store.KnowledgeQuery{Query: "Revenue 42M", MemberID: "alice", Role: "operator"})
-	if err != nil || len(aliceHits) == 0 || !strings.Contains(aliceHits[0].Location, "page:1") {
-		t.Fatalf("expected alice hit with page:1 location, got %+v (%v)", aliceHits, err)
-	}
-	bobHits, err := db.SearchKnowledge(ctx, store.KnowledgeQuery{Query: "Revenue 42M", MemberID: "bob", Role: "reader"})
-	if err != nil || len(bobHits) != 0 {
-		t.Fatalf("unauthorized user saw derived knowledge hit: %+v (%v)", bobHits, err)
-	}
+		// Narrowed K04 policy: alice/operator can retrieve with page:1 location; bob/reader cannot.
+		aliceHits, err := db.SearchKnowledge(ctx, store.KnowledgeQuery{Query: "Revenue 42M", MemberID: "alice", Role: "operator"})
+		if err != nil || len(aliceHits) == 0 || !strings.Contains(aliceHits[0].Location, "page:1") {
+			t.Fatalf("expected alice hit with page:1 location, got %+v (%v)", aliceHits, err)
+		}
+		bobHits, err := db.SearchKnowledge(ctx, store.KnowledgeQuery{Query: "Revenue 42M", MemberID: "bob", Role: "reader"})
+		if err != nil || len(bobHits) != 0 {
+			t.Fatalf("unauthorized user saw derived knowledge hit: %+v (%v)", bobHits, err)
+		}
 
-	// Widening ACL beyond parent must fail visibly.
-	widenTask := core.NewTask("widen", "wf-widen", "document.extract", "", map[string]any{
-		"file":             pdfHandle,
-		"indexToKnowledge": true,
-		"parentDocumentId": parentDoc.ID,
-		"allowedMembers":   []string{"eve"},
-	}, nil)
-	if err := e.Execute(ctx, testWorkflow(t, "wf-widen", widenTask)); !errors.Is(err, ErrNotApplied) {
-		t.Fatalf("expected ErrNotApplied for ACL widening, got %v", err)
-	}
+		// Widening ACL beyond parent must fail visibly.
+		widenTask := core.NewTask("widen", "wf-widen", "document.extract", "", map[string]any{
+			"file":             pdfHandle,
+			"indexToKnowledge": true,
+			"parentDocumentId": parentDoc.ID,
+			"allowedMembers":   []string{"eve"},
+		}, nil)
+		if err := e.Execute(ctx, testWorkflow(t, "wf-widen", widenTask)); !errors.Is(err, ErrNotApplied) {
+			t.Fatalf("expected ErrNotApplied for ACL widening, got %v", err)
+		}
+	})
 
 	// 3. Google Docs JSON -> Markdown & structured table extraction
 	gdoc := map[string]any{

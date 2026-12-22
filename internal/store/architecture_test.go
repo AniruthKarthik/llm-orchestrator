@@ -84,7 +84,7 @@ func TestPostgresArchitectureProjections(t *testing.T) {
 			if _, err := storage.pool.Exec(ctx, "ANALYZE workflows, tasks"); err != nil {
 				t.Fatal(err)
 			}
-			workflowPlan := listingPlan(t, ctx, storage.pool, workflowPageQuery, "wf-0001", 3, "")
+			workflowPlan := listingPlan(t, ctx, storage.pool, workflowPageQuery, "wf-0001", 3, "", "")
 			queuePlan := listingPlan(t, ctx, storage.pool, queuePageQuery, "", "", "", 3, "")
 			if count == 1000 && (!strings.Contains(workflowPlan, "workflows_page_idx") || !strings.Contains(queuePlan, "tasks_queue_page_idx")) {
 				t.Fatalf("expected indexed pagination at %d rows", count)

@@ -56,7 +56,7 @@ jobs:
 
   deployment-drill:
     name: Forced restart and multi-schema restore
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
       postgres:
@@ -80,7 +80,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
       - run: go test -race -count=1 -run '^TestDeploymentCrashAndRestore$' ./cmd/server
 
   media:
