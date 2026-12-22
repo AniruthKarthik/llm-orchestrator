@@ -267,10 +267,6 @@ func CosineSimilarity(a, b []float32) float64 {
 	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
 }
 
-func rankKnowledgeChunks(query string, limit int, visit visitKnowledgeChunks) ([]KnowledgeHit, error) {
-	return rankKnowledgeChunksHybrid(query, nil, limit, visit)
-}
-
 func rankKnowledgeChunksHybrid(query string, queryVec []float32, limit int, visit visitKnowledgeChunks) ([]KnowledgeHit, error) {
 	terms := make([]string, 0)
 	index := make(map[string]int)
