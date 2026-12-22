@@ -204,13 +204,24 @@ export default function WorkflowsPage() {
   const [expandedResults, setExpandedResults] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string } | null>(null);
 
-  const workflows = usePagedResource<Workflow>('/workflows', search);
+  const workflows = usePagedResource<Workflow>(
+    '/workflows',
+    search,
+    undefined,
+    statusFilter === 'ALL' ? undefined : { status: statusFilter },
+  );
   const { refresh } = workflows;
   const { addListener, isConnected } = useWsContext();
+  const metrics = useWorkflowStore((s) => s.metrics);
+  const fetchMetrics = useWorkflowStore((s) => s.fetchMetrics);
 
+  useEffect(() => { void fetchMetrics(); }, [fetchMetrics]);
   useEffect(() => addListener((event) => {
-    if (event.type.startsWith('WORKFLOW_')) refresh();
-  }), [addListener, refresh]);
+    if (event.type.startsWith('WORKFLOW_')) {
+      refresh();
+      void fetchMetrics();
+    }
+  }), [addListener, refresh, fetchMetrics]);
   useEffect(() => { if (isConnected) refresh(); }, [isConnected, refresh]);
 
   const handleRun = useCallback(async (id: string, e: React.MouseEvent) => {
@@ -240,10 +251,19 @@ export default function WorkflowsPage() {
     setExpandedResults((cur) => (cur === id ? null : id));
   }, []);
 
-  const visibleWorkflows = statusFilter === 'ALL'
-    ? workflows.data
-    : workflows.data.filter((w) => (w.status || 'PENDING').toUpperCase() === statusFilter);
-  const hasMorePages = workflows.hasNext;
+  const visibleWorkflows = workflows.data;
+
+  const chipCount = (st: (typeof STATUS_FILTERS)[number]): number | undefined => {
+    if (statusFilter === st && workflows.total !== undefined) return workflows.total;
+    if (!search && metrics) {
+      if (st === 'ALL') return metrics.totalWorkflows;
+      if (st === 'RUNNING') return metrics.activeWorkflows;
+      if (st === 'COMPLETED') return metrics.completedWorkflows;
+      if (st === 'FAILED') return metrics.failedWorkflows;
+      if (st === 'PENDING') return metrics.pendingWorkflows;
+    }
+    return undefined;
+  };
 
   if (workflows.error) {
     return (
@@ -273,16 +293,11 @@ export default function WorkflowsPage() {
         }
       />
 
-      {/* Elevated Filter & View Bar (responsive wrap, honest per-page counts — UI-07, UI-13, UI-15, UI-16) */}
+      {/* Elevated Filter & View Bar (server-backed status filter + totals — UI-07, UI-13, UI-15, UI-16) */}
       <div className="editorial-card-static px-3.5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-          <span className="font-mono text-[10px] uppercase tracking-wider text-muted-foreground mr-1">
-            On this page:
-          </span>
           {STATUS_FILTERS.map((st) => {
-            const count = st === 'ALL'
-              ? workflows.data.length
-              : workflows.data.filter((w) => (w.status || 'PENDING').toUpperCase() === st).length;
+            const count = chipCount(st);
             const active = statusFilter === st;
             return (
               <button
@@ -298,12 +313,19 @@ export default function WorkflowsPage() {
                 )}
               >
                 <span>{st}</span>
-                <span className={cn('tabular-nums text-[10px]', active ? 'text-primary-foreground' : 'text-muted-foreground')}>
-                  {count}
-                </span>
+                {count !== undefined && (
+                  <span className={cn('tabular-nums text-[10px]', active ? 'text-primary-foreground' : 'text-muted-foreground')}>
+                    {count}
+                  </span>
+                )}
               </button>
             );
           })}
+          {workflows.total !== undefined && (
+            <span className="font-mono text-[10px] text-muted-foreground ml-1 tabular-nums">
+              {workflows.total} total
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -358,30 +380,14 @@ export default function WorkflowsPage() {
         <div className="border border-dashed border-border rounded-md bg-card/50">
           <EmptyState
             icon={<GitBranch size={20} />}
-            title={
-              statusFilter !== 'ALL' && hasMorePages
-                ? `No ${statusFilter.toLowerCase()} workflows on this page`
-                : search || statusFilter !== 'ALL'
-                  ? 'No matching workflows'
-                  : 'No workflows yet'
-            }
+            title={search || statusFilter !== 'ALL' ? 'No matching workflows' : 'No workflows yet'}
             description={
-              statusFilter !== 'ALL' && hasMorePages
-                ? 'Status filtering applies to the currently loaded page only. Use Next below to check additional pages.'
-                : search || statusFilter !== 'ALL'
-                  ? 'Adjust your search or status filter.'
-                  : 'Create your first workflow to orchestrate agents, tools, and approvals.'
+              search || statusFilter !== 'ALL'
+                ? 'Adjust your search or status filter.'
+                : 'Create your first workflow to orchestrate agents, tools, and approvals.'
             }
             action={
-              statusFilter !== 'ALL' && hasMorePages ? (
-                <button
-                  type="button"
-                  onClick={workflows.next}
-                  className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-md border border-primary/40 bg-primary-soft text-primary text-xs font-medium hover:opacity-90"
-                >
-                  Check next page →
-                </button>
-              ) : !search && statusFilter === 'ALL' && canAuthor ? (
+              !search && statusFilter === 'ALL' && canAuthor ? (
                 <button
                   type="button"
                   onClick={() => navigate('/workflows/new')}

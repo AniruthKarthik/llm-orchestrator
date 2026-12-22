@@ -9,6 +9,7 @@ export interface SessionInfo {
   composeEditing: boolean;
   csrfToken: string;
   ssoEnabled: boolean;
+  signOut: () => Promise<void>;
 }
 
 export const SessionContext = createContext<SessionInfo>({
@@ -20,6 +21,7 @@ export const SessionContext = createContext<SessionInfo>({
   composeEditing: false,
   csrfToken: '',
   ssoEnabled: false,
+  signOut: async () => {},
 });
 
 export function useSession(): SessionInfo {

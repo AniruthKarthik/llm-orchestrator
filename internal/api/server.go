@@ -123,6 +123,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/ready", s.handleReady)
 	mux.HandleFunc("GET /api/v1/session", s.handleGetSession)
 	mux.HandleFunc("POST /api/v1/session", s.handleCreateSession)
+	mux.HandleFunc("DELETE /api/v1/session", s.handleDeleteSession)
 
 	if s.sso != nil {
 		mux.HandleFunc("GET /api/v1/sso/start", s.startSSO)

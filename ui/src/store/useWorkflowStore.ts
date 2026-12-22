@@ -53,6 +53,7 @@ interface MetricsData {
   failedWorkflows: number;
   pendingWorkflows: number;
   totalWorkflows: number;
+  catalogAgents?: number;
   tasksInQueue: number;
   queueCounts: Record<'PENDING' | 'RUNNING' | 'WAITING_FOR_APPROVAL', number>;
   providersOnline: number;

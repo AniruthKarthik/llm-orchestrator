@@ -17,6 +17,7 @@ import {
   Search,
   Layers,
   HelpCircle,
+  LogOut,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useWebSocket } from '@/hooks/useWebSocket';
@@ -170,7 +171,7 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
   const location = useLocation();
   const navigate = useNavigate();
   const { confirmLeave } = useDirtyGuard();
-  const { role } = useSession();
+  const { role, membersEnabled, signOut } = useSession();
   const caps = getCapabilities(role);
   const canAuthor = !role || caps.canAuthor;
 
@@ -406,6 +407,19 @@ export const DashboardLayout = ({ children }: { children: React.ReactNode }) => 
               {theme === 'light' ? <Moon size={13} className="text-gold shrink-0" /> : <Sun size={13} className="text-gold shrink-0" />}
               <span className="hidden md:inline">{theme === 'light' ? 'Dark' : 'Light'}</span>
             </button>
+
+            {membersEnabled && (
+              <button
+                type="button"
+                onClick={() => confirmLeave(() => { void signOut(); })}
+                aria-label="Sign out"
+                title="Sign out"
+                className="inline-flex items-center justify-center gap-1.5 h-8 w-8 md:w-auto md:px-2.5 rounded-md text-xs font-medium text-muted-foreground hover:text-danger-text hover:bg-danger-bg hover:border-danger-border transition-all border border-border bg-card shadow-[var(--shadow-card)] shrink-0"
+              >
+                <LogOut size={13} className="shrink-0" />
+                <span className="hidden xl:inline">Sign out</span>
+              </button>
+            )}
 
             {canAuthor && !['/', '/workflows', '/workflows/new'].includes(location.pathname) && (
               <Link

@@ -43,15 +43,29 @@ func matchesSearch(search string, fields ...string) bool {
 }
 
 func (m *MemoryStore) ListWorkflowPage(ctx context.Context, after, search string, limit int) ([]WorkflowRecord, error) {
+	items, _, err := m.ListWorkflowPageFiltered(ctx, after, search, "", limit)
+	return items, err
+}
+
+func (m *MemoryStore) ListWorkflowPageFiltered(ctx context.Context, after, search, status string, limit int) ([]WorkflowRecord, int, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	ids := make([]string, 0, len(m.workflows))
 	search = strings.ToLower(search)
+	status = strings.ToUpper(strings.TrimSpace(status))
+	total := 0
 	for id, record := range m.workflows {
-		if id > after && matchesSearch(search, record.Name, record.Description) {
+		if !matchesSearch(search, record.Name, record.Description) {
+			continue
+		}
+		if status != "" && strings.ToUpper(record.Status) != status {
+			continue
+		}
+		total++
+		if id > after {
 			ids = append(ids, id)
 		}
 	}
@@ -63,7 +77,7 @@ func (m *MemoryStore) ListWorkflowPage(ctx context.Context, after, search string
 		workflow.TaskCount = len(m.tasks[id])
 		result = append(result, workflow)
 	}
-	return result, nil
+	return result, total, nil
 }
 
 func (m *MemoryStore) ListQueuePage(ctx context.Context, after QueueCursor, search string, limit int) ([]QueueEntry, error) {
@@ -95,19 +109,35 @@ const workflowPageQuery = `
 		       (SELECT count(*) FROM tasks WHERE workflow_id = w.id)
 		FROM workflows w WHERE w.id COLLATE "C" > $1
 		AND ($3 = '' OR strpos(lower(w.name), lower($3)) > 0 OR strpos(lower(w.description), lower($3)) > 0)
+		AND ($4 = '' OR upper(w.status) = $4)
 		ORDER BY w.id COLLATE "C" LIMIT $2`
 
+const workflowCountQuery = `
+		SELECT count(*) FROM workflows w
+		WHERE ($1 = '' OR strpos(lower(w.name), lower($1)) > 0 OR strpos(lower(w.description), lower($1)) > 0)
+		AND ($2 = '' OR upper(w.status) = $2)`
+
 func (s *PostgresStore) ListWorkflowPage(ctx context.Context, after, search string, limit int) (_ []WorkflowRecord, storeErr error) {
+	items, _, err := s.ListWorkflowPageFiltered(ctx, after, search, "", limit)
+	return items, err
+}
+
+func (s *PostgresStore) ListWorkflowPageFiltered(ctx context.Context, after, search, status string, limit int) (_ []WorkflowRecord, total int, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	status = strings.ToUpper(strings.TrimSpace(status))
+	if err := s.pool.QueryRow(ctx, workflowCountQuery, search, status).Scan(&total); err != nil {
+		return nil, 0, err
+	}
 	// Limit workflows before counting their tasks. The tasks primary key starts
 	// with id, and the workflow_id index supports each page's count lookup.
-	rows, err := s.pool.Query(ctx, workflowPageQuery, after, limit, search)
+	rows, err := s.pool.Query(ctx, workflowPageQuery, after, limit, search, status)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return scanWorkflowRows(rows)
+	items, err := scanWorkflowRows(rows)
+	return items, total, err
 }
 
 const queuePageQuery = `

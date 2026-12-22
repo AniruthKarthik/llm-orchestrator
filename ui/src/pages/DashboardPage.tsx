@@ -42,13 +42,11 @@ function UtilizationBar({ used, limit }: { used: number; limit: number }) {
 export default function DashboardPage() {
   const {
     workflows,
-    agents,
     metrics,
     metricsLoading,
     metricsError,
     metricsLastUpdated,
     fetchWorkflows,
-    fetchAgents,
     fetchMetrics,
   } = useWorkflowStore();
   const { events } = useWsContext();
@@ -57,9 +55,8 @@ export default function DashboardPage() {
 
   useEffect(() => {
     void fetchWorkflows();
-    void fetchAgents();
     void fetchMetrics();
-  }, [fetchWorkflows, fetchAgents, fetchMetrics]);
+  }, [fetchWorkflows, fetchMetrics]);
 
   const metricsUnavailable = !metrics && Boolean(metricsError);
   const activeWf = metrics?.activeWorkflows ?? workflows.data.filter((w) => w.status === 'RUNNING').length;
@@ -70,7 +67,7 @@ export default function DashboardPage() {
   const ledgerStats = [
     { to: '/executions', label: 'Active Workflows', value: metricsUnavailable ? '—' : activeWf, note: metricsUnavailable ? 'unavailable' : 'executing now', icon: <Activity size={13} />, accent: 'text-info-text bg-info-bg border-info-border', topBar: 'bg-info-text' },
     { to: '/queues', label: 'Tasks in Queue', value: metricsUnavailable || !metrics ? '—' : metrics.tasksInQueue, note: metricsUnavailable ? 'unavailable' : 'pending & running', icon: <Clock size={13} />, accent: 'text-warning-text bg-warning-bg border-warning-border', topBar: 'bg-gold' },
-    { to: '/agents', label: 'Registered Agents', value: agents.error ? '—' : agents.data.length, note: agents.error ? 'unavailable' : 'catalog & runtime', icon: <Package size={13} />, accent: 'text-primary bg-accent border-primary/25', topBar: 'bg-primary' },
+    { to: '/agents', label: 'Published Agents', value: metricsUnavailable || !metrics ? '—' : (metrics.catalogAgents ?? 0), note: metricsUnavailable ? 'unavailable' : 'catalog specialists', icon: <Package size={13} />, accent: 'text-primary bg-accent border-primary/25', topBar: 'bg-primary' },
     { to: '/providers', label: 'Providers Online', value: metricsUnavailable || !metrics ? '—' : metrics.providersOnline, note: metricsUnavailable ? 'unavailable' : 'configured adapters', icon: <GitBranch size={13} />, accent: 'text-success-text bg-success-bg border-success-border', topBar: 'bg-success-text' },
     { to: '/executions', label: 'Session Events', value: events.length, note: 'streamed live', icon: <AlertTriangle size={13} />, accent: 'text-foreground bg-secondary border-border-strong/60', topBar: 'bg-border-strong' },
   ];

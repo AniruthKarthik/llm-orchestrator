@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Layers, Lock, Sun, Moon, AlertCircle, Loader2, ShieldCheck } from 'lucide-react';
 import { useTheme } from '@/hooks/useTheme';
 import { SessionContext, type SessionInfo } from '@/context/SessionContext';
@@ -16,7 +16,7 @@ interface SessionResponse {
 }
 
 export function SessionGate({ children }: { children: ReactNode }) {
-  const [session, setSession] = useState<SessionInfo>({
+  const [session, setSession] = useState<Omit<SessionInfo, 'signOut'>>({
     authenticated: false,
     role: '',
     memberId: '',
@@ -26,6 +26,24 @@ export function SessionGate({ children }: { children: ReactNode }) {
     csrfToken: '',
     ssoEnabled: false,
   });
+
+  const signOut = useCallback(async () => {
+    try {
+      await api.delete('/session');
+    } finally {
+      setCSRFToken('');
+      setSession({
+        authenticated: false,
+        role: '',
+        memberId: '',
+        workspaceId: 'default',
+        membersEnabled: false,
+        composeEditing: false,
+        csrfToken: '',
+        ssoEnabled: session.ssoEnabled,
+      });
+    }
+  }, [session.ssoEnabled]);
   const [loaded, setLoaded] = useState(false);
   const [key, setKey] = useState('');
   const [error, setError] = useState('');
@@ -91,7 +109,7 @@ export function SessionGate({ children }: { children: ReactNode }) {
 
   if (session.authenticated) {
     return (
-      <SessionContext.Provider value={session}>
+      <SessionContext.Provider value={{ ...session, signOut }}>
         {children}
       </SessionContext.Provider>
     );

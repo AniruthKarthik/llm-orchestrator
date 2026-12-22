@@ -393,7 +393,7 @@ func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) handleListWorkflows(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Query().Has("limit") || r.URL.Query().Has("after") {
+	if r.URL.Query().Has("limit") || r.URL.Query().Has("after") || r.URL.Query().Has("status") {
 		s.handleWorkflowPage(w, r)
 		return
 	}

@@ -91,6 +91,11 @@ func (s *Server) handleGetMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.eb != nil {
 		droppedEvents = s.eb.Dropped()
 	}
+	catalogAgents, err := s.store.ListAgentVersions(r.Context(), "")
+	if err != nil {
+		s.writeStoreError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"workspaceId":       s.store.WorkspaceID(),
 		"droppedLiveEvents": droppedEvents,
@@ -99,6 +104,7 @@ func (s *Server) handleGetMetrics(w http.ResponseWriter, r *http.Request) {
 		"failedWorkflows":    metrics.Failed,
 		"pendingWorkflows":   metrics.Pending,
 		"totalWorkflows":     metrics.Total,
+		"catalogAgents":      len(catalogAgents),
 		"tasksInQueue":       metrics.QueueDepth,
 		"queueCounts": map[string]int{"PENDING": metrics.PendingTasks, "RUNNING": metrics.RunningTasks,
 			"WAITING_FOR_APPROVAL": metrics.WaitingTasks},

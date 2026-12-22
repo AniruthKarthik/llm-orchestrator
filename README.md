@@ -6,7 +6,6 @@ LLM Orchestrator is a local-first execution engine designed to transform declara
 
 It prioritizes reliability, modularity, and intelligence, handling complex task dependencies, multi-agent coordination, and resilient state persistence.
 
-[Click here for the Demo video](https://www.youtube.com/watch?v=nfE9GLoMmCg)
 ---
 
 ## Key Features

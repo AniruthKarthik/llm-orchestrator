@@ -298,13 +298,17 @@ async function runChecks(browser, base) {
     });
   }
   await page.goto(base + '/workflows');
-  await page.getByText('On this page:').waitFor();
+  await page.getByText('53 total').waitFor();
+  await page.getByRole('button', { name: /COMPLETED/ }).click();
+  await page.getByText('Alpha Flow').waitFor();
+  await page.getByText('1 total').waitFor();
+  await page.getByRole('button', { name: /ALL/ }).click();
   await page.getByRole('button', { name: 'Search pages, workflows, ENV' }).click();
   const paletteInput = page.getByRole('dialog', { name: 'Global search' }).locator('input');
   await paletteInput.fill('Zeta Catalog Item 052');
   await page.getByRole('dialog', { name: 'Global search' }).getByText('Zeta Catalog Item 052').waitFor();
   await page.keyboard.press('Escape');
-  console.log('✓ UI-07 on-this-page counts & UI-19 server-backed global search');
+  console.log('✓ UI-07 cross-page status filter & total, UI-19 server-backed global search');
 
   // 11. UI-10: Reader RBAC hides create workflow and guards /workflows/new
   const rCtx = await browser.newContext();
@@ -394,6 +398,13 @@ async function runChecks(browser, base) {
   assert.equal(reloadedFileWf.tasks['mk-file'].input.name, 'updated.txt');
   assert.equal(reloadedFileWf.tasks['mk-file'].input.customMeta, 'keep-me');
   console.log('✓ UI-20 file.create typed input lossless round-trip');
+
+  // 14. UI-24: Server-backed Sign out clears HttpOnly session cookie
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await page.getByRole('heading', { name: 'Sign in to Orchestrator' }).waitFor();
+  await page.reload();
+  await page.getByRole('heading', { name: 'Sign in to Orchestrator' }).waitFor();
+  console.log('✓ UI-24 server-backed sign out');
 
   assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
   await ctx.close();

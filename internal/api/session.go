@@ -215,6 +215,36 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	s.writeSession(w, member, s.issueSession(w, r, member))
 }
 
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.apiKey != "" {
+		csrf, digest := s.session(r)
+		if digest != "" {
+			if !sameOrigin(r) {
+				writeError(w, http.StatusForbidden, "invalid request origin")
+				return
+			}
+			gotCSRF := r.Header.Get("X-CSRF-Token")
+			if csrf == "" || subtle.ConstantTimeCompare([]byte(gotCSRF), []byte(csrf)) != 1 {
+				writeError(w, http.StatusForbidden, "invalid CSRF token")
+				return
+			}
+		}
+	}
+	origin, _ := url.Parse(r.Header.Get("Origin"))
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    "",
+		Path:     "/api/v1",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   r.TLS != nil || strings.HasPrefix(s.allowedOrigin, "https://") || (origin != nil && origin.Scheme == "https"),
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false, "csrfToken": ""})
+}
+
 func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, member store.Member) string {
 	csrf := rand.Text()
 	expiry := time.Now().Add(sessionLifetime)

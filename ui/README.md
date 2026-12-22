@@ -47,4 +47,6 @@ node smoke/alignment-check.mjs # Alignment regressions (UI-01..UI-21, mobile lay
 
 - All API calls use relative `/api/v1` paths (proxied by Vite in dev, or nginx `orchestrator:8080` in the standalone container).
 - Role-aware UI affordances mirror `internal/api/members.go`; backend RBAC remains the authority.
-- Workflow status chips reflect the currently loaded page (`On this page`) because `GET /api/v1/workflows` currently supports `after`, `search`, and `limit` cursor paging without a server-side `status` filter.
+- Workflow status filtering and filtered `total` counts are server-backed via `GET /api/v1/workflows?after=&search=&status=&limit=`.
+- When `API_KEY` authentication is active, the masthead exposes a server-backed **Sign out** control calling `DELETE /api/v1/session` (clearing the HttpOnly session cookie with CSRF protection).
+- The Dashboard **Published Agents** KPI is backed by `metrics.catalogAgents` (published `agent_heads`, excluding draft and runtime/generated agents).
