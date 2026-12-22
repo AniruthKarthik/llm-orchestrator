@@ -1,216 +1,195 @@
+<div align="center">
+
 # LLM Orchestrator
 
-Built for teams running multi-step AI work whose pipelines fail midway, repeat paid provider calls, or lock them into a single vendor. Stage-level checkpointing and explicit run resume reuse completed task outputs without repeating completed provider calls on restart or continuation, while human-in-the-loop approval gates let operators review or intervene before continuing. Native support for four providers (Groq, OpenAI, Anthropic, and Google Gemini) avoids vendor lock-in, and real-time token usage plus configurable cost telemetry (`MODEL_PRICING_JSON`) track spend across runs.
+**Reliable, multi-provider AI workflow automation built for production teams.**
 
-LLM Orchestrator is a local-first execution engine designed to transform declarative workflow definitions into robust, dynamic execution graphs (DAGs) for AI agents.
+Design, govern, and run multi-step AI pipelines with durable checkpointing, human approvals, budget controls, and full auditability — without locking into a single model vendor.
 
-It prioritizes reliability, modularity, and intelligence, handling complex task dependencies, multi-agent coordination, and resilient state persistence.
+[![CI](https://github.com/AniruthKarthik/llm-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/AniruthKarthik/llm-orchestrator/actions/workflows/ci.yml)
+![Go 1.25.9+](https://img.shields.io/badge/Go-1.25.9+-00ADD8?logo=go&logoColor=white)
+![React 19](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
+![PostgreSQL 16 & 17](https://img.shields.io/badge/PostgreSQL-16%20%7C%2017-4169E1?logo=postgresql&logoColor=white)
+![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
----
+[Why Teams Choose It](#why-teams-choose-it) · [Capabilities](#platform-capabilities) · [Quick Start](#quick-start) · [Enterprise Readiness](#enterprise-readiness) · [Documentation](#documentation)
 
-## Key Features
-
-- **Dynamic DAG Execution:** Automatically manages task dependencies and parallel execution stages using topological sorting.
-- **Multi-Agent Coordination:** Role-based routing with capability-aware and cost-aware logic.
-- **Advanced Context Management:** 
-    - **JSON Artifact Injection:** Automatically passes data between tasks in clean JSON format.
-    - **Template Interpolation:** Reference previous task outputs using `{{TaskName.field}}`.
-    - **Context Stitching:** Intelligently manages context window limits with token-aware truncation.
-- **Human-in-the-Loop:** Pause execution for manual approval or intervention via REST/UI.
-- **Resiliency:** Automatic retries, panic recovery, and stage-level checkpointing.
-- **Real-time Observability:** Event-driven architecture with WebSockets for live UI updates and token usage tracking.
-- **Pluggable Providers:** Native support for Groq, OpenAI, Anthropic, Gemini, and local OpenAI-compatible endpoints (`LOCAL_LLM_URL`) with policy-driven routing.
-- **Enterprise Runtime:** Multi-workspace isolation (`000015`–`000042`), RBAC/OIDC sessions, encrypted vault credentials, `owner_epoch` execution fencing, versioned binary file handles, attributable approvals and `action_effects` ledger, concurrent budgets, leased external worker assignments, versioned catalog/tools, MCP/A2A interoperability, goal-driven coordination, typed decisions, Google Workspace/messaging/IMAP-SMTP connectors, domain memory, cron/interval schedules, verified event triggers, scoped knowledge retrieval, reusable templates, published user-facing apps, and multimodal/voice/document/video workers. See the [verification guide](docs/testing.md) and [deployment guide](docs/build-and-deploy.md).
-- **Persistence:** Repository pattern with support for in-memory and PostgreSQL storage with integration coverage on versions 16 and 17 (migrations `000001`–`000042`).
+</div>
 
 ---
 
-## Architecture at a Glance
+## Executive Summary
 
-The system is composed of several decoupled layers:
+Most AI prototypes break the moment they become business-critical: pipelines fail halfway through, retry steps silently repeat billable API calls, sensitive actions run without oversight, and teams get locked into one provider.
 
-1.  **Core Domain:** Defines the `Workflow`, `Task`, and `Artifact` primitives.
-2.  **DAG Engine:** Validates graphs and computes the optimal topological execution order.
-3.  **Executor:** Manages the lifecycle of workflow runs, handling concurrency, retries, and middleware.
-4.  **Agent Layer:** Handles prompt engineering, context injection, and agent-specific execution logic.
-5.  **Provider Layer:** Unified interface for interacting with various LLM APIs.
-6.  **Persistence Layer:** Abstracts state management across different storage engines.
-7.  **API & UI:** Provides a RESTful interface and a reactive React-based workflow builder.
-
-The architecture guide traces the workflow from definition through persistence and the browser. [Architecture guide](docs/architecture.md)
+**LLM Orchestrator** is a self-hosted execution platform that turns declarative AI workflows into resilient, auditable dependency graphs (DAGs). It pairs a visual workflow builder, REST/WebSocket API, and CLI with durable PostgreSQL state, multi-workspace isolation, role-based access control, and native support for cloud and local LLM providers.
 
 ---
 
-## Getting Started
+## Why Teams Choose It
+
+| Business Challenge | How LLM Orchestrator Solves It |
+| --- | --- |
+| **Mid-run failures waste time and API spend** | Stage-level checkpointing and explicit run resume reuse completed outputs without re-running finished provider calls. |
+| **Vendor lock-in & unpredictable model costs** | Native adapters for **OpenAI, Anthropic, Google Gemini, Groq**, and **local OpenAI-compatible** endpoints — with token, latency, estimated USD cost (`MODEL_PRICING_JSON`), and pre-dispatch budget enforcement. |
+| **Unreviewed AI actions carry operational risk** | Built-in human-in-the-loop approval gates, attributable decisions, and an action-effects ledger ensure high-impact actions require explicit sign-off before executing. |
+| **Governance & multi-team scale** | Multi-workspace schema isolation, RBAC/OIDC sessions, encrypted credential vaults, immutable run snapshots, and scoped CI triggers keep teams separated and compliant. |
+
+---
+
+## Platform Capabilities
+
+### Orchestration & Automation
+- **Visual DAG Execution** — Automatic topological planning, parallel stages, failure policies (`FAIL_FAST` / `CONTINUE_ON_FAILURE`), conditional branches (`when`), joins (`any` / `all`), and bounded sequential iteration (`for_each`).
+- **Triggers & Scheduling** — Run on demand via UI/API/CLI, on cron or interval schedules, through verified event triggers, or via scoped CI credentials with idempotency keys.
+- **Reusable Templates & Apps** — Package proven workflows into pinned templates and publish scoped, user-facing internal apps separated from operator consoles.
+- **Context & Prompt Control** — JSON artifact handoffs, `{{TaskName.field}}` template interpolation, token-budgeted context assembly, and inline PNG/JPEG vision inputs.
+
+### Multi-Agent & Provider Intelligence
+- **Provider Flexibility** — Switch or route across Groq, OpenAI, Anthropic, Google Gemini, and self-hosted OpenAI-compatible endpoints (`LOCAL_LLM_URL`).
+- **Goal-Driven Coordination** — Role-, capability-, and cost-aware routing with specialist discovery, handoffs, typed closed-set decisions, and domain memory.
+- **Interoperability** — Versioned tool catalogs plus **MCP** and **A2A** support for integrating external agents and services.
+
+### Governance, Security & Reliability
+- **Human-in-the-Loop Approvals** — Pause workflows for one-time, attributable approve/reject decisions in the UI, API, or CLI.
+- **Multi-Tenant Isolation & Auth** — Per-workspace PostgreSQL isolation, optional API-key or OIDC/RBAC browser sessions with same-origin CSRF protection, and encrypted credential storage.
+- **Resilient Execution** — Automatic retries, panic recovery, FIFO run queuing, advisory-lock execution fencing, and explicit continuation for interrupted runs after restarts.
+- **Full Auditability** — Immutable per-run snapshots of workflow definitions, agent configs, task attempts, artifacts, approvals, and ordered event streams with cursor-based recovery.
+
+### Enterprise Connectors, Knowledge & Media
+- **Business Integrations** — Connectors for Google Workspace, messaging platforms, and IMAP/SMTP.
+- **Scoped Knowledge Retrieval** — Versioned, ACL-aware corpus indexing with cited search results so derived outputs never widen source permissions.
+- **Document & Multimodal Processing** — Built-in workers for spreadsheets, Markdown/PDF conversion and extraction, OCR, image handling, voice webhooks (with consent/handoff gates), and video processing (`ffmpeg`/`ffprobe`, `poppler`, `tesseract`).
+
+---
+
+## Representative Use Cases
+
+| Use Case | Workflow Pattern |
+| --- | --- |
+| **Scheduled Executive Reporting** | Pull live data from Google Sheets → generate structured Markdown → convert to PDF on a recurring schedule. |
+| **Approval-Gated Communications** | Draft customer or stakeholder updates → pause for operator review → dispatch via Slack/messaging only once approved. |
+| **Internal Triage Apps** | Classify incoming requests into typed categories (`decision.classify`) behind a pinned template and publish a scoped app token with zero access to operator endpoints. |
+| **CI-Integrated Automation** | Trigger approved workflows from GitHub Actions or internal pipelines using per-workflow `WORKFLOW_TRIGGER_KEYS_JSON` credentials and idempotent status polling. |
+
+See [examples/](examples/) for runnable YAML definitions (including [research_workflow.yaml](examples/research_workflow.yaml) and [branch_and_iteration.yaml](examples/branch_and_iteration.yaml)) and [Benchmark Evidence](docs/m04-benchmark-evidence.md) for verified end-to-end scenarios.
+
+---
+
+## Quick Start
 
 ### Prerequisites
-- **Go:** 1.25.9+
-- **Node.js:** 22.x with npm (CI and Docker use Node 22; [ui/package.json](ui/package.json) does not declare an `engines` field).
-- **PostgreSQL:** (Optional) For persistent storage.
-- **API keys:** Configure a provider key to run LLM tasks. The server can start and serve the UI without one.
+- **Go** `1.25.9+`
+- **Node.js** `22.x` with `npm`
+- **PostgreSQL** `16` or `17` *(optional for local trials — defaults to in-memory storage)*
+- **LLM API key** *(required only when executing live LLM tasks; the UI and server start without one)*
 
-### Installation
+### Run Locally in 3 Steps
 
-1.  **Clone and Enter:**
-    ```bash
-    git clone https://github.com/AniruthKarthik/llm-orchestrator.git
-    cd llm-orchestrator
-    ```
+```bash
+git clone https://github.com/AniruthKarthik/llm-orchestrator.git
+cd llm-orchestrator
 
-2.  **Configuration:**
-    ```bash
-    cp .env.example .env
-    # Add provider keys when you are ready to execute LLM tasks
-    ```
+cp .env.example .env
+# Optional: add provider keys (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GROQ_API_KEY)
+# Optional: set DATABASE_URL for persistent PostgreSQL storage
 
-3.  **Build and Run:**
-    ```bash
-    make run    # Builds the UI, server and CLI, then listens on http://localhost:8080
-    ```
+make run
+```
+
+Open **`http://localhost:8080`** to launch the visual workflow builder.
+
+### Deployment Options
+
+| Mode | Best For | Key Settings |
+| --- | --- | --- |
+| **Local / Eval (In-Memory)** | Fast demos, UI exploration, dry runs | Default when `DATABASE_URL` is unset |
+| **Production (PostgreSQL)** | Durable history, multi-workspace isolation, restart recovery | `DATABASE_URL`, `API_KEY` (or OIDC), `SERVER_HOST`, `MODEL_PRICING_JSON` |
+| **Containers & Compose** | Repeatable cloud or on-prem deployment with media workers | [Dockerfile](Dockerfile), [docker-compose.yaml.example](docker-compose.yaml.example) |
+
+For production hardening, reverse-proxy TLS configuration, backups, health/readiness probes (`/api/v1/health`, `/api/v1/ready`), and migration recovery playbooks, see [Build & Deploy](docs/build-and-deploy.md) and [Operations](docs/operations.md).
 
 ---
 
-## Storage and migration recovery
+## Interfaces at a Glance
 
-The default configuration starts with volatile memory storage. Set `DATABASE_URL` for persistence. A configured database that fails to connect or migrate stops startup by default. Development deployments of the single `default` workspace can set `ALLOW_MEMORY_FALLBACK=true` to allow volatile memory storage after an initialization error. Schema binding and execution ownership failures still stop startup. [Deployment modes](docs/build-and-deploy.md)
+### Visual Workflow Builder
+Drag-and-drop DAG editor with live WebSocket execution tracking, node-level status, pending approval queues, run history, token/latency analytics (`p50`/`p95`), and per-run artifact inspection.
 
-The original version 4 artifact migration could leave PostgreSQL at dirty version 4. For that specific failure, stop the server, take a backup, and confirm both conditions in the application schema:
+### REST & WebSocket API
+Programmatic control over definitions, runs, approvals, events, metrics, and health:
+- `POST /api/v1/workflows` & `PUT /api/v1/workflows/{id}` — Create and update definitions
+- `POST /api/v1/workflows/{id}/execute` — Start a run (supports `Idempotency-Key`, returns `202` + `runId`)
+- `GET /api/v1/executions` & `POST /api/v1/executions/{runId}/resume` — Inspect immutable history or resume unfinished work
+- `GET /api/v1/approvals` & `POST /api/v1/workflows/{id}/tasks/{taskId}/approve|reject` — Manage human approval gates
+- `GET /api/v1/events?cursor=latest` — Cursor-based audit feed and live-stream recovery
+- `GET /api/v1/metrics`, `/api/v1/health`, `/api/v1/ready` — Telemetry, liveness, and database readiness
 
-- `schema_migrations` contains `version = 4` and `dirty = true`.
-- The `artifacts` table is absent and the version 3 schema is intact.
+See the complete [API Reference](docs/api-reference.md) for pagination, error contracts, and scoped CI trigger usage.
 
-Run the following from the repository root with the same database URL the server uses.
-
-```bash
-migrate -path migrations -database "$DATABASE_URL" force 3
-migrate -path migrations -database "$DATABASE_URL" up
-```
-
-This reapplies the corrected version 4 migration and advances to the latest version. A clean database migrates automatically. Version 8 replaces a legacy single-column artifact foreign key and validates existing rows. If version 8 fails foreign-key validation on a version 7 database, its transaction rolls back. Back up the database, confirm dirty version 8 and that the version 7 schema is intact, reconcile the mismatched workflow/task records, then run `migrate … force 7` and `migrate … up` with the same options as above. Investigate other dirty states before changing the migration version.
-
-## Usage
-
-### Workflow Builder (UI)
-The primary interface for designing and monitoring workflows.
-- **Visual Design:** Drag and drop tasks and connect them to define dependencies.
-- **Live Monitoring:** Watch execution progress in real-time with node status changes.
-- **Agent Config:** Define agent roles, system prompts, and model assignments.
-
-### CLI Tool (`orch`)
-For headless execution of YAML-defined workflows, run the included example with a configured `GROQ_API_KEY`. The example specifies its provider and model in the workflow definition.
-```bash
-./orch examples/research_workflow.yaml
-```
-
-### API
-The backend exposes a full REST API for programmatic integration:
-- `POST /api/v1/workflows` saves a workflow definition. `PUT /api/v1/workflows/{id}` updates a definition.
-- `GET /api/v1/workflows?limit=50` and `GET /api/v1/queues?limit=50` return an `items` array and an optional `nextCursor`. Pass that cursor as `after` for the next page. Use `search` to filter before pagination. Requests without pagination parameters retain the original array response.
-- `POST /api/v1/workflows/{id}/execute` starts a workflow run.
-- `GET /api/v1/events` lists recent execution events. Use `GET /api/v1/workflows/{id}/events` for a single workflow. For live-stream recovery, start with `GET /api/v1/events?cursor=latest` and pass the returned `cursor` back as the next request’s `cursor`. Continue immediately while `more` is true. A page with `reset` replaces the client’s local history after the store’s position resets.
-- `GET /api/v1/metrics` reports workflow and queue counts, dropped live deliveries, and cumulative token totals from recorded executions. PostgreSQL retains the totals across restarts.
-- `GET /api/v1/health` reports liveness and the selected storage mode. `GET /api/v1/ready` checks storage readiness and returns HTTP 503 if PostgreSQL is unavailable.
-
----
-
-## Execution and access
-
-The local server binds to `127.0.0.1`. Configure `SERVER_HOST` to choose another address. When `API_KEY` is set, the browser prompts for it and then uses a same-origin session. API clients can continue to use `X-API-Key` or a Bearer token. Keep the browser and API behind the same origin and configure the reverse proxy to preserve the public host and send `X-Forwarded-Proto: https` when it terminates TLS. Compose editing is disabled by default. Enable it with `ENABLE_COMPOSE_EDITING=true` and an API key where operators need access to the Compose file.
-
-- Workflow creation rejects duplicate IDs. Updating a workflow replaces its definition. An edit or deletion receives HTTP 409 while the workflow is reserved. A second execution is also rejected unless the workflow uses the FIFO queue policy.
-- A workflow defaults to `FAIL_FAST`. With `CONTINUE_ON_FAILURE`, independent branches continue, tasks that depend on unsuccessful work are skipped, and a required task failure still fails the workflow. An explicit task policy overrides the workflow scheduling policy for that task. Marking a task `CONTINUE_ON_FAILURE` tolerates its failure while still skipping descendants that require its output.
-- The execution monitor lists pending approvals. API clients can read `GET /api/v1/approvals` and send its one-time ID as `{"approvalId":"…"}` to `POST /api/v1/workflows/{id}/tasks/{taskId}/approve` or the corresponding `/reject` endpoint. The CLI accepts `y` to approve and treats rejection or end-of-input as a task failure.
-- Artifact queries accept `workflowId`, `runId`, and optional `taskId`. The workflow view shows current outputs. Selecting a run shows its own outputs, even after editing, rerunning, or deleting the workflow.
-- Resume creates a continuation from the selected run’s saved definition. It reuses completed outputs and asks again for unfinished approvals. An older run can resume without replacing the current workflow definition. Resuming unfinished tasks can repeat billable work. Uncertain side effects require resolution through the effect ledger before replay.
-
-## Execution history and restart behavior
-
-PostgreSQL stores the workflow and agent snapshot, task states and attempts, artifacts, approval decisions, checkpoints and audit events for each run. The in-memory mode keeps the same history for the lifetime of the process.
-
-- Start a run with `POST /api/v1/workflows/{id}/execute`. The 202 response includes `runId`, and the `Location` header points to its detail.
-- List runs with `GET /api/v1/executions`. The endpoint accepts `workflowId`, `limit`, and `before` with the ID of the last run from the previous page.
-- Use `GET /api/v1/executions/{runId}` for the immutable definition and current run details, and `GET /api/v1/executions/{runId}/events` for its audit history.
-- Use `POST /api/v1/executions/{runId}/cancel` for active runs and `POST /api/v1/executions/{runId}/resume` to create a continuation from a failed, canceled, or interrupted run. Send the same `Idempotency-Key` on retry of a start or resume request to recover the already-admitted run ID.
-
-Run one executor per PostgreSQL schema. Startup acquires an advisory lock and advances the execution ownership generation. Previously running executions become `INTERRUPTED`, completed outputs remain available, and pending approvals expire. Eligible queued runs start automatically from their saved definitions after activation. Queued goals and legacy app runs with unverified ownership are interrupted. Previously running work requires explicit continuation. [Startup and recovery](docs/execution-flows.md#server-startup-and-shutdown)
-
-Migration 10 leaves pre-existing workflow definitions and task rows in place and preserves their audit events without assigning them new run IDs. Archived artifacts are available at `GET /api/v1/artifacts?legacy=true`. Legacy checkpoints have no reliable run identity and are excluded from run resume.
-
-## Scoped workflow triggers for CI
-
-With `API_KEY` configured, set `WORKFLOW_TRIGGER_KEYS_JSON` on the server to a JSON object that maps each approved workflow ID to a distinct credential. Use a randomly generated credential of 32–256 printable non-space ASCII characters without commas. Keep each credential in the CI secret store and give it to trusted jobs for that workflow. Restart the server to apply changes.
-
-1. Send `POST /api/v1/workflows/{id}/execute` with the scoped credential in `Authorization: Bearer …` or `X-API-Key`, and a stable `Idempotency-Key` for this logical CI run. Reuse it on request retries. Use a new key for an intentional new run.
-2. On HTTP 202, poll the relative URL in `Location` with the same credential. It returns `runId`, `workflowId`, and `status`. Only `COMPLETED` indicates success. `FAILED`, `CANCELED`, and `INTERRUPTED` are terminal outcomes. Apply a polling deadline for runs that stay queued or running. If the start returns HTTP 409 while a run is being admitted or another run is active, retry with the same key and bounded backoff.
-
-The credential can start the configured workflow’s current definition and poll known run IDs for that workflow. Approvals, cancellation, edits, and access to execution details and artifacts require operator authorization. PostgreSQL preserves the deduplication record across restarts. See the [scoped CI workflow trigger guide](docs/operations.md#scoped-ci-workflow-trigger) for setup and pilot verification.
-
-## Workflow tools and advanced tasks
+### CLI (`orch`)
+Headless execution, validation, scaffolding, tracing, and offline replay:
 
 ```bash
-./orch lint -json examples/branch_and_iteration.yaml
+./orch examples/research_workflow.yaml                    # Execute a workflow YAML
+./orch lint -json examples/branch_and_iteration.yaml      # Validate offline
 ./orch scaffold -id draft -name "Draft workflow" -o draft.yaml
-./orch trace -api http://127.0.0.1:8080/api/v1 RUN_ID
-./orch replay RUN_ID
+./orch trace -api http://127.0.0.1:8080/api/v1 RUN_ID     # Inspect recorded events
+./orch replay RUN_ID                                      # Export run bundle (zero provider calls)
 ```
 
-Linting and scaffolding run offline. The scaffold command prints YAML by default and creates a new YAML or JSON file when given `-o`. `trace` reads recorded events, and `replay` exports a finished run’s stored definition, results, analytics, and ordered events as JSON. Both use `ORCH_API_URL` and `API_KEY` when configured. Replay makes no provider calls.
+---
 
-The execution monitor reports elapsed duration, model token usage, and p50/p95 provider response latency. Set `MODEL_PRICING_JSON` to a JSON map keyed by `provider/model` to estimate USD cost from reported usage. Each model needs both `inputUsdPerMillion` and `outputUsdPerMillion`. The monitor identifies unpriced calls separately. The estimates exclude any usage the provider did not report.
+## Enterprise Readiness
 
-The included [branch and iteration workflow](examples/branch_and_iteration.yaml) demonstrates these task options.
+### Automated Verification (CI)
+Every change on `master` is validated across six CI jobs:
+- **Go race suite & PostgreSQL 16 integration** + startup smoke check
+- **Go race suite & PostgreSQL 17 integration** + startup smoke check
+- **Forced restart & multi-schema backup/restore drill** (custom-format `pg_dump` / `pg_restore` against PostgreSQL 16)
+- **Media workers & production Docker image** (`pdftotext`, `pdftoppm`, `tesseract`, `ffprobe`, `ffmpeg`, non-root runtime check)
+- **Go lint & module verification** (`golangci-lint`, `go mod tidy -diff`, `go mod verify`)
+- **UI lint, unit tests, production build & Chromium browser smoke**
 
-| YAML option | Behavior |
-| --- | --- |
-| `when` | Reads the output of a direct prerequisite at `source.path`. Supports `equals`, `not_equals`, `exists`, and `not_exists`. Comparisons accept JSON scalars. A missing path matches only `not_exists`. |
-| `join: any` | Continues when at least one prerequisite completed and the remaining prerequisites were skipped by branch conditions. Failed or canceled prerequisites block the join. The default `all` requires every prerequisite to complete. |
-| `for_each` | Reads an array from a direct prerequisite. Set a limit from 1 to 100. Items run in order with per-item retries and produce an `items` array. An output schema applies to each item result. A worker receives `iteration_item` and `iteration_index`. Agent prompts can use `{{item}}`, `{{item.field}}`, and `{{index}}`. Iteration indexes start at zero. |
-| `context` | Sets `window_tokens` and `max_output_tokens` for the selected model. The assembler reserves space for output and images, applies a conservative UTF-8 text estimate, and prioritizes the current item and direct dependencies over other artifacts. |
-| `images` | Adds up to two inline PNG or JPEG inputs to a task using `mime_type` and standard `base64` fields. Each image is limited to 256 KiB and 1,024 pixels per side. Select a vision-capable model. |
-
-REST accepts the same structure under `options` with camelCase fields such as `forEach`, `taskId`, `mimeType`, `windowTokens`, and `maxOutputTokens`. The builder’s Advanced tab accepts that JSON and preserves it on save. Resuming a run retries an unfinished iteration task as a whole. Completed tasks are reused as usual.
-
-Inline images are encoded for the existing OpenAI, Anthropic, Gemini, and Groq adapters using their request formats. [OpenAI image inputs](https://developers.openai.com/api/docs/guides/images-vision) · [Anthropic vision](https://platform.claude.com/docs/en/build-with-claude/vision) · [Gemini image inputs](https://ai.google.dev/gemini-api/docs/image-understanding) · [Groq vision](https://console.groq.com/docs/vision)
-
-## Testing
-
-Run the Go race suite and the first-run smoke check.
+### Run Checks Locally
 
 ```bash
-make test
-make smoke
+# Backend
+make test          # Go race tests across ./cmd/... and ./internal/...
+make smoke         # Startup, datastore selection, and health probe check
+make test-media    # Strict PDF, OCR, and video tool tests (requires local binaries)
+
+# Frontend
+cd ui && npm ci && npm run lint && node --test tests/*.test.mjs && npm run build
+npx playwright-core install chromium && npm run test:browser
 ```
 
-Set `TEST_DB_URL` to a disposable PostgreSQL database to include the integration tests. The database user must be able to create and drop test schemas. With this variable set, connection and migration failures fail the suite. The forced restart and multi-schema restore drill additionally needs database creation permission and PostgreSQL client tools. [Testing commands](docs/testing.md#commands-and-tools)
+Set `TEST_DB_URL` to a disposable PostgreSQL database to run schema integration tests locally. See [Testing](docs/testing.md) for details.
 
-```bash
-cd ui
-npm ci
-node --test tests/*.test.mjs
-npm run lint
-npm run build
-npx playwright-core install chromium
-npm run test:browser
-```
-
-The browser smoke uses a fake provider and memory storage. [Verification details](docs/testing.md#reproduce-the-browser-smoke-test)
+### Evaluation Boundaries
+To help technical buyers plan production rollouts transparently:
+- Third-party SaaS integrations (Google Workspace OAuth, Slack, Discord, WhatsApp Business, IMAP/SMTP, telephony webhooks, and paid media/STT/TTS billing) are validated in CI against contract fixtures rather than live vendor accounts.
+- Production acceptance requires validating live credentials, TLS/OIDC setup, load targets, and disaster-recovery procedures in your target environment. See [Deployment Evaluation](docs/r4-deployment-evaluation.md) and [Scope of Evidence](docs/testing.md#scope-of-evidence).
 
 ---
 
 ## Documentation
 
-See the [Documentation Index](docs/README.md) for the full project knowledge base, or go directly to the main guides:
-
-- [Architecture](docs/architecture.md) — System shape, runtime boundaries, and extension points.
-- [Build & Deploy](docs/build-and-deploy.md) — Enterprise deployment modes, PostgreSQL migrations (`000001`–`000042`), backups, probes, and recovery playbooks.
-- [Benchmark Evidence](docs/m04-benchmark-evidence.md) — M04 multi-tenant workflow & failure matrix verification results.
-- [API Reference](docs/api-reference.md) — REST endpoints, pagination cursors, WebSocket events, and error behavior.
-- [Security](docs/security.md) — Authentication, browser sessions, CSRF protection, and scoped CI credentials.
-- [Testing](docs/testing.md) — Test suites, verification commands, and scope of evidence.
-- [Operations](docs/operations.md) — Run modes, troubleshooting, migration recovery, and scoped CI triggers.
-- [Roadmap](FUTURE_FEAT.md) — Implemented foundations, proposed extensions, and remaining deployment evaluation.
+| Guide | What It Covers |
+| --- | --- |
+| [Documentation Index](docs/README.md) | Complete knowledge base and module guides |
+| [Architecture](docs/architecture.md) | System layers, runtime boundaries, and extension points |
+| [API Reference](docs/api-reference.md) | REST endpoints, pagination cursors, WebSockets, and errors |
+| [Build & Deploy](docs/build-and-deploy.md) | Deployment modes, PostgreSQL migrations (`000001`–`000042`), backups, and probes |
+| [Operations](docs/operations.md) | Runbooks, troubleshooting, migration recovery, and scoped CI triggers |
+| [Security](docs/security.md) | Authentication, browser sessions, CSRF protection, and credential isolation |
+| [Testing](docs/testing.md) | Verification suites, commands, and evidence limits |
+| [Benchmark Evidence](docs/m04-benchmark-evidence.md) | Multi-tenant benchmark workflows and enterprise failure matrix |
+| [Deployment Evaluation](docs/r4-deployment-evaluation.md) | Remaining live-environment production acceptance criteria |
+| [Roadmap](FUTURE_FEAT.md) | Implemented foundations and proposed future capabilities |
 
 ---
 
 ## License
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+Licensed under the [MIT License](LICENSE).
