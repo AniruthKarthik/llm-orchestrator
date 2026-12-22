@@ -48,7 +48,7 @@
 46. **How does the live event cursor order records?** An increasing storage sequence reflects commit order. The cursor advances independently of wall-clock timestamps. [Details](api-reference.md)
 47. **What is the recent event endpoint limit?** The ordinary global and workflow routes request up to 500 recent events. Cursor mode processes pages up to 200. [Details](api-reference.md)
 48. **What paths allow access without an existing session?** Health, readiness, and session endpoints are reachable. Login itself validates the administrator key, and the SPA shell can load for sign-in. [Details](security.md)
-49. **What body limit applies to writes?** The standard write-body cap is 1 MiB. File upload requests allow up to 8 MiB. [Details](api-reference.md)
+49. **What body limit applies to writes?** The standard write-body cap is 1 MiB. File upload requests default to 8 MiB and can be configured via `MAX_FILE_BYTES` up to 64 MiB (migration `000045_files_max_bytes` removes the database's fixed 8 MiB check). [Details](api-reference.md)
 50. **What happens to a lagging WebSocket?** A bounded queue counts dropped deliveries and signals disconnection on overflow. The monitor can backfill persisted events. [Details](execution-flows.md)
 51. **How many live browser events does the socket hook keep?** The last 200. The execution monitor separately merges a bounded history from REST. [Details](modules/frontend-foundation.md)
 52. **What does tasksInQueue count?** Pending plus running. The queue count map also includes tasks waiting on approval. [Details](api-reference.md)

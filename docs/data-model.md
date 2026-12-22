@@ -12,6 +12,9 @@
 | Artifact | Unique artifact ID linked to workflow, run and task. Stage views index previous outputs by workflow and run |
 | Checkpoint | Run identity in its record and version, workflow identity, definition signature and stage in its current progress payload |
 | Audit event | Stable event ID, optional run/task identity, timestamp, payload and stored sequence for global recovery |
+| MCP server | Workspace-scoped external MCP server definition (`http`, `streamable_http`, `sse`, `stdio`), allowlists, vault credential ID, side-effect defaults, and content revision (`000043_mcp_servers`) |
+| Knowledge chunk | Indexed document slice with token count and optional dense embedding (`real[]`, optional `pgvector` extension via `000044_pgvector_knowledge`) |
+| Goal plan snapshot | Persisted planner source (`llm` or `capability`), validated DAG `planSteps` (`stepId`, `dependsOn`, `requiresApproval`), selections, and budget bounds |
 
 Domain types (`internal/core`) · Storage records (`internal/store/models.go`) · Run contracts (`internal/store/runs.go`)
 

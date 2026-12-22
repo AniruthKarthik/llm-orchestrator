@@ -19,7 +19,7 @@ The Atelier Control Room frontend for LLM Orchestrator — a light-first, dark-s
 - `src/components/ui`: Editorial primitives (`StatusBadge`, `PageHeader`, `ErrorAlert`, `EmptyState`), `ConfirmDialog`, `Skeleton`, `InMemoryBanner`, `Toaster`, `ErrorBoundary`.
 - `src/context`: `SessionContext`, `DirtyGuardContext`, `ThemeContext`, `WsContext`.
 - `src/lib`: Pure, unit-tested helpers (`workflowGraph.ts`, `executionEvents.ts`, `permissions.ts`, `downloadArtifact.ts`, `searchCatalog.ts`, `status.ts`).
-- `src/pages`: Dashboard, Workflows, WorkflowBuilder, Templates & Published Apps, PublishedApp (standalone shell with zero operator chrome), Executions & ExecutionHistory, Queues, Agents, Providers, Artifacts, Config (Settings), NotFound.
+- `src/pages`: Dashboard, Workflows, WorkflowBuilder, Templates & Published Apps, PublishedApp (standalone shell with zero operator chrome), Executions & ExecutionHistory, Queues, Agents, Goals, Providers, Artifacts, Config (Settings), NotFound.
 
 ## Development & Verification
 
@@ -41,6 +41,7 @@ npm run test:browser          # Core workflow, approval, rejection, artifacts, f
 npm run test:browser:u01      # Connector connect/revoke/refresh, agents, builder, triggers, RBAC
 npm run test:browser:u03      # Pinned template app publish, standalone shell, download policy, revoke
 node smoke/alignment-check.mjs # Alignment regressions (UI-01..UI-21, mobile layout, focus restore)
+node smoke/providers.mjs       # Workspace model connection CRUD, local_only guard, verify, routing preview, RBAC
 ```
 
 ## Notes
@@ -50,3 +51,5 @@ node smoke/alignment-check.mjs # Alignment regressions (UI-01..UI-21, mobile lay
 - Workflow status filtering and filtered `total` counts are server-backed via `GET /api/v1/workflows?after=&search=&status=&limit=`.
 - When `API_KEY` authentication is active, the masthead exposes a server-backed **Sign out** control calling `DELETE /api/v1/session` (clearing the HttpOnly session cookie with CSRF protection).
 - The Dashboard **Published Agents** KPI is backed by `metrics.catalogAgents` (published `agent_heads`, excluding draft and runtime/generated agents).
+- `/providers` supports owner-gated CRUD and entitlement verification for Workspace Model Connections (`PUT/DELETE/POST verify /api/v1/models/connections/{id}`) plus a role-open Routing Policy Simulator (`POST /api/v1/models/route`).
+- `/goals` lists and filters delegated goal runs (`GET /api/v1/goals`), lets operators/owners submit or cancel goals, and inspects validated plan steps, pending approvals, and handoff traces.

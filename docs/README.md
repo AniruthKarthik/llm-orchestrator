@@ -50,6 +50,8 @@ Start with the [operation map](operation-map.md) for an unfamiliar action. It in
 - [prompt.md](prompt.md) — Reusable generation prompt for projects in any domain.
 
 - [Deployment evaluation](r4-deployment-evaluation.md) — Scoped CI pilot and gates for remote workers and multi-executor deployments.
+- [Agent infrastructure extensions](agent-infrastructure.md) — Decision backends, MCP registry, boss planner, hybrid RAG, `MAX_FILE_BYTES`, and provider aliases (migrations `000043`–`000045`).
+- [External MCP servers](mcp-servers.md) — 5-minute setup and security constraints for `http`, `streamable_http`, `sse`, and `stdio` MCP servers.
 
 ## Evidence and scope
 

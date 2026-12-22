@@ -106,3 +106,15 @@ For example, a query with `runId=R1&workflowId=W2` gives 404 when R1 belongs to 
 ## Event retrieval choices
 
 Use the global cursor endpoint for browser backfill across many workflows or supply its workflow filter. The workflow recent events endpoint reads up to 500 recent entries across that workflow. The run recent events endpoint reads only the selected run and normalizes absent or out-of-range limits to 100. These recent arrays are displayed in timestamp order, while the durable backfill cursor uses sequence ordering. Use the run trace when you also need the immutable definition, stored task/approval/attempt state, and model analytics. Pagination of a run trace remains scoped to that run.
+
+## Agent infrastructure endpoints
+
+| Endpoint | Role | Behavior |
+| --- | --- | --- |
+| `POST /api/v1/decisions/classify` | Operator / Owner | Classifies a single `input` payload against `spec` using a pluggable non-generative backend (`spec.backend`) or LLM target. Returns `403` on `local_only` violation and `429` on exhausted budget. |
+| `GET /api/v1/mcp/servers`, `GET /api/v1/mcp/servers/{id}` | Any member | Lists or reads registered external MCP server definitions. |
+| `PUT /api/v1/mcp/servers/{id}`, `DELETE /api/v1/mcp/servers/{id}` | Owner | Creates, updates, or deletes a persistent MCP server (`http`, `streamable_http`, `sse`, `stdio`) with strict host/command allowlists and credential binding. |
+| `POST /api/v1/mcp/servers/{id}/tools` | Operator / Owner | Runs `initialize` + `tools/list`, returning sanitized schemas, `sideEffect` classification, and `actionRevision`. |
+| `GET /api/v1/goals` | Any member | Lists goal coordinator runs with optional `status`, `before`, and `limit` (1–100, default 25) parameters. |
+| `GET /api/v1/goals/{runID}` | Any member | Returns status, `goal`, persisted `plan` (`GoalPlanSnapshot`), handoff trace, and merged output. |
+| `POST /api/v1/files`, `PUT /api/v1/files/{id}` | Builder / Operator / Owner | Enforces configurable `MAX_FILE_BYTES` (default `8388608` / 8 MiB, max `67108864` / 64 MiB). |

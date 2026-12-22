@@ -31,7 +31,6 @@ export function WorkspaceFiles() {
 
   async function upload(file: File) {
     setError('');
-    if (file.size > 8 * 1024 * 1024) { setError('Choose a file up to 8 MiB.'); return; }
     setBusy(true);
     try {
       const { data } = await api.post<WorkspaceFile>('/files', file, {
@@ -51,7 +50,7 @@ export function WorkspaceFiles() {
             <FileIcon size={15} className="text-primary" /> Workspace files
           </h2>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Immutable versioned files (up to 8 MiB). Uploaded files expire after 30 days.
+            Immutable versioned files (default 8 MiB, configurable via MAX_FILE_BYTES). Uploaded files expire after 30 days.
           </p>
         </div>
         {canWrite && (
