@@ -164,12 +164,6 @@ func TestOutboundMCPAndA2ABidirectionalWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
-	if err := local.vault.Put(ctx, "mcp-cred", secrets.Scope{AgentID: "step-mcp", Provider: "mcp:ext.ping", Action: "tool.invoke"}, "mcp-secret", time.Now().Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	if err := local.vault.Put(ctx, "a2a-cred", secrets.Scope{AgentID: "step-a2a", Provider: "a2a:peer-wf", Action: "tool.invoke"}, "peer-owner-key", time.Now().Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
 
 	h := local.Routes()
 	post := func(method, path, body string, want int) *httptest.ResponseRecorder {
@@ -182,6 +176,21 @@ func TestOutboundMCPAndA2ABidirectionalWorkflow(t *testing.T) {
 		}
 		return w
 	}
+	enroll := func(id, secret string, scope secrets.Scope, want int) {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{"scope": scope, "secret": secret, "expiresAt": time.Now().Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		post(http.MethodPut, "/api/v1/credentials/"+id, string(payload), want)
+	}
+	enroll("mcp-cred", "mcp-secret", secrets.Scope{AgentID: "step-mcp", Provider: "mcp:ext.ping", Action: "tool.invoke"}, 400)
+	enroll("mcp-cred", "mcp-secret", secrets.Scope{
+		AgentID: "step-mcp", Provider: "mcp:ext.ping", Action: "tool.invoke", Destination: mcpSrv.URL, ActionRevision: "2025-03-26",
+	}, 204)
+	enroll("a2a-cred", "peer-owner-key", secrets.Scope{
+		AgentID: "step-a2a", Provider: "a2a:peer-wf", Action: "tool.invoke", Destination: peerSrv.URL, ActionRevision: "0.2.0",
+	}, 204)
 	post("POST", "/api/v1/workflows", `{
 		"id":"interop-wf","name":"Interop",
 		"tasks":[

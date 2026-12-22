@@ -372,7 +372,9 @@ func (w whatsAppWorker) Execute(ctx context.Context, execCtx *ExecutionContext, 
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "whatsapp", dest, "", msg)
 		return nil, fmt.Errorf("%w: whatsapp transport failure: %s", ErrOutcomeUncertain, msg)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxWhatsAppRespBytes+1))
 	if err != nil || len(raw) > maxWhatsAppRespBytes {
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "whatsapp", dest, "", "invalid or oversized whatsapp response")
@@ -422,4 +424,3 @@ func (w whatsAppWorker) Execute(ctx context.Context, execCtx *ExecutionContext, 
 		"operation":     w.operation,
 	}, nil
 }
-

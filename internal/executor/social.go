@@ -47,7 +47,7 @@ func SocialCapabilities() []SocialCapability {
 			PublishSurfaces: []string{"comment_reply"},
 			PublishScopes:   []string{"youtube.force-ssl", "https://www.googleapis.com/auth/youtube.force-ssl"},
 			MaxPublishRunes: 10000,
-			DefaultBaseURL:  "https://www.googleapis.com",
+
 			UnavailableSurfaces: []struct {
 				Surface string `json:"surface"`
 				Reason  string `json:"reason"`
@@ -63,7 +63,7 @@ func SocialCapabilities() []SocialCapability {
 			PublishSurfaces: []string{"media_publish", "comment_reply"},
 			PublishScopes:   []string{"instagram_content_publish", "instagram_manage_comments"},
 			MaxPublishRunes: 2200,
-			DefaultBaseURL:  "https://graph.facebook.com",
+
 			UnavailableSurfaces: []struct {
 				Surface string `json:"surface"`
 				Reason  string `json:"reason"`
@@ -79,7 +79,7 @@ func SocialCapabilities() []SocialCapability {
 			PublishSurfaces: []string{"post", "comment_reply"},
 			PublishScopes:   []string{"w_member_social", "w_organization_social"},
 			MaxPublishRunes: 3000,
-			DefaultBaseURL:  "https://api.linkedin.com",
+
 			UnavailableSurfaces: []struct {
 				Surface string `json:"surface"`
 				Reason  string `json:"reason"`
@@ -95,7 +95,7 @@ func SocialCapabilities() []SocialCapability {
 			PublishSurfaces: []string{"post", "reply"},
 			PublishScopes:   []string{"tweet.write"},
 			MaxPublishRunes: 280,
-			DefaultBaseURL:  "https://api.x.com",
+
 			UnavailableSurfaces: []struct {
 				Surface string `json:"surface"`
 				Reason  string `json:"reason"`
@@ -226,9 +226,11 @@ func parseSocialParams(input map[string]any, isPublish bool) (socialParams, erro
 		return p, fmt.Errorf("%w: connectorId is required", ErrNotApplied)
 	}
 	rawBase, _ := input["baseUrl"].(string)
-	base, err := parseDocsBaseURL(rawBase, cap.DefaultBaseURL)
-	if err != nil {
-		return p, err
+	base := strings.TrimRight(strings.TrimSpace(rawBase), "/")
+	target, err := url.Parse(base)
+	if err != nil || target.Scheme != "http" || !isLocalLoopback(target.Hostname()) ||
+		target.User != nil || target.Fragment != "" || target.RawQuery != "" || target.ForceQuery {
+		return p, fmt.Errorf("%w: social tasks require an explicit loopback HTTP gateway baseUrl", ErrNotApplied)
 	}
 	p.BaseURL = base
 	p.PageToken, _ = input["pageToken"].(string)
@@ -291,8 +293,7 @@ func (w socialWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 		return nil, err
 	}
 
-	baseURL, _ := url.Parse(params.BaseURL)
-	client := interopHTTPClient(15*time.Second, []string{strings.ToLower(baseURL.Host)})
+	client := interopCredentialHTTPClient(15*time.Second, nil, true)
 	dest := "social:" + params.Platform + "/" + params.Surface
 	var req *http.Request
 	if !isPublish {
@@ -330,7 +331,9 @@ func (w socialWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 		}
 		return nil, fmt.Errorf("%w: social read failed: %s", ErrNotApplied, msg)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	raw, rErr := io.ReadAll(io.LimitReader(resp.Body, maxSocialRespBytes+1))
 	if rErr != nil || len(raw) > maxSocialRespBytes {
 		if isPublish {

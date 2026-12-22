@@ -17,6 +17,7 @@ type ExecutionContext struct {
 	pinnedSkills     map[string]store.SkillVersion
 	configuredAgents map[string]agentSelection
 	routingAgents    *agents.AgentRegistry
+	goalBudget       *goalTokenBudget
 
 	sharedMemory map[string]any
 	Artifacts    *core.ArtifactRegistry

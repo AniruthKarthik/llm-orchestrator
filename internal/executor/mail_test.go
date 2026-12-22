@@ -49,7 +49,9 @@ func startFakeIMAPServer(t *testing.T, password string, uidValidity uint32, msgs
 			f.wg.Add(1)
 			go func(conn net.Conn) {
 				defer f.wg.Done()
-				defer conn.Close()
+				defer func() {
+					_ = conn.Close()
+				}()
 				f.handle(conn)
 			}(c)
 		}
@@ -128,12 +130,12 @@ func (f *fakeIMAPServer) handle(conn net.Conn) {
 }
 
 type fakeSMTPServer struct {
-	ln          net.Listener
-	mu          sync.Mutex
-	sent        []string
-	rejectRcpt  atomic.Bool
-	dropOnData  atomic.Bool
-	wg          sync.WaitGroup
+	ln         net.Listener
+	mu         sync.Mutex
+	sent       []string
+	rejectRcpt atomic.Bool
+	dropOnData atomic.Bool
+	wg         sync.WaitGroup
 }
 
 func startFakeSMTPServer(t *testing.T) *fakeSMTPServer {
@@ -154,7 +156,9 @@ func startFakeSMTPServer(t *testing.T) *fakeSMTPServer {
 			f.wg.Add(1)
 			go func(conn net.Conn) {
 				defer f.wg.Done()
-				defer conn.Close()
+				defer func() {
+					_ = conn.Close()
+				}()
 				f.handle(conn)
 			}(c)
 		}
@@ -238,6 +242,10 @@ func TestIMAPAndSMTPSecurityCursorAttachmentsAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	exp := time.Now().UTC().Add(time.Hour)
+	destinations := map[string]string{
+		"imap.poll": "imap://127.0.0.1:" + imapPort,
+		"smtp.send": "smtp://127.0.0.1:" + smtpPort,
+	}
 	seed := func(id, owner, label string, scopes []string) {
 		gt := store.GrantTeam
 		if owner != "" {
@@ -245,7 +253,7 @@ func TestIMAPAndSMTPSecurityCursorAttachmentsAndRecovery(t *testing.T) {
 		}
 		credJSON := fmt.Sprintf(`{"username":%q,"password":%q}`, label, pass)
 		if err := vault.PutConnectorGrant(ctx, "conn-"+id, owner, "imap_smtp", secrets.OAuthTokenBundle{
-			AccessToken: credJSON, ExpiresAt: exp, Scopes: scopes,
+			AccessToken: credJSON, ExpiresAt: exp, Scopes: scopes, MailDestinations: destinations,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -253,7 +261,7 @@ func TestIMAPAndSMTPSecurityCursorAttachmentsAndRecovery(t *testing.T) {
 			ID: id, Provider: "imap_smtp", GrantType: gt, OwnerMemberID: owner, AccountLabel: label,
 			AuthURL: "https://mail.example.test/auth", TokenURL: "https://mail.example.test/token",
 			ClientID: "cid", CredentialID: "conn-" + id, RequestedScopes: scopes, GrantedScopes: scopes,
-			Status: store.ConnectorConnected, ExpiresAt: &exp,
+			Status: store.ConnectorConnected, ExpiresAt: &exp, MailDestinations: destinations,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -412,4 +420,55 @@ func TestIMAPAndSMTPSecurityCursorAttachmentsAndRecovery(t *testing.T) {
 	}, nil))); !errors.Is(err, store.ErrEffectUncertain) && !errors.Is(err, ErrOutcomeUncertain) {
 		t.Fatalf("expected UNCERTAIN on drop after DATA, got %v", err)
 	}
+}
+
+func TestLegacyMailCredentialRequiresEndpointEnrollment(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewMemoryStore()
+	e := newLifecycleExecutor(db, nil)
+	vault, err := secrets.NewVault(db, base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{55}, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.SetConnectorTokenResolver(vault)
+	if _, err := db.CreateConnectorGrant(ctx, store.ConnectorGrant{
+		ID: "mailbox", Provider: "imap_smtp", GrantType: store.GrantTeam, Status: store.ConnectorConnected,
+		AuthURL: "https://fixture.test/authorize", TokenURL: "https://fixture.test/token", ClientID: "fixture",
+		AccountLabel: "operator@fixture.test", CredentialID: "mail-token",
+		RequestedScopes: []string{imapReadScope}, GrantedScopes: []string{imapReadScope},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.PutConnectorGrant(ctx, "mail-token", "", "imap_smtp", secrets.OAuthTokenBundle{
+		AccessToken: "fixture-password", Scopes: []string{imapReadScope},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cred, _, err := e.resolveMailCredentials(ctx, nil, "mailbox", "imap.poll", "imaps://mail.fixture.test:993")
+	if err == nil || cred.Password != "" {
+		t.Fatal("legacy mail credential resolved without an approved endpoint")
+	}
+	grant, err := db.GetConnectorGrant(ctx, "mailbox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant.MailDestinations = map[string]string{"imap.poll": "imaps://mail.fixture.test:993"}
+	if _, err := db.UpdateConnectorGrant(ctx, grant); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.resolveMailCredentials(ctx, nil, "mailbox", "imap.poll", "imaps://mail.fixture.test:993"); !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("old token without an endpoint returned %v", err)
+	}
+	if err := vault.PutConnectorGrant(ctx, grant.CredentialID, "", "imap_smtp", secrets.OAuthTokenBundle{
+		AccessToken: "fixture-password", Scopes: []string{imapReadScope}, MailDestinations: grant.MailDestinations,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.resolveMailCredentials(ctx, nil, "mailbox", "imap.poll", "imaps://mail.fixture.test:993"); err != nil {
+		t.Fatalf("enrolled endpoint returned %v", err)
+	}
+	if _, _, err := e.resolveMailCredentials(ctx, nil, "mailbox", "imap.poll", "imaps://mail.fixture.test:1993"); !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("different port returned %v", err)
+	}
+
 }

@@ -38,7 +38,9 @@ func TestExecutor_AgentExecution(t *testing.T) {
 		Role:     agents.RoleExecutor,
 		Provider: "mock",
 	}
-	ar.Register(agent)
+	if err := ar.Register(agent); err != nil {
+		t.Fatal(err)
+	}
 
 	wr := NewWorkerRegistry()
 	eb := events.NewEventBus(10)
@@ -57,8 +59,12 @@ func TestExecutor_AgentExecution(t *testing.T) {
 	}
 
 	// Save to store to avoid "workflow tasks not found" error
-	s.SaveWorkflow(t.Context(), store.WorkflowToRecord(workflow))
-	s.SaveTask(t.Context(), store.TaskToRecord(workflow.ID, task))
+	if err := s.SaveWorkflow(t.Context(), store.WorkflowToRecord(workflow)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveTask(t.Context(), store.TaskToRecord(workflow.ID, task)); err != nil {
+		t.Fatal(err)
+	}
 
 	// 3. Execute
 	execCtx := NewExecutionContext("wf-1", art, mem, tr, tp)

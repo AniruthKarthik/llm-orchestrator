@@ -322,3 +322,231 @@ func TestU03PublishedAppIsolationPolicyOutputsArtifactsAndRollback(t *testing.T)
 		t.Fatalf("expected 403 after app revoke, got %d", r.Code)
 	}
 }
+
+// historicalReleaseUnavailable simulates a transient read failure for an existing release.
+type historicalReleaseUnavailable struct {
+	store.Store
+	version int
+	err     error
+}
+
+func (s historicalReleaseUnavailable) GetAppRelease(ctx context.Context, slug string, version int) (store.AppRelease, error) {
+	if version == s.version {
+		return store.AppRelease{}, s.err
+	}
+	return s.Store.GetAppRelease(ctx, slug, version)
+}
+
+func TestAppOutputRequiresHistoricalRelease(t *testing.T) {
+	srv, db := testServer(t)
+	srv.apiKey = "owner"
+	ctx := t.Context()
+	const token = "app_test-release-policy"
+	app := store.PublishedApp{Slug: "report-app", Mode: "report", Title: "Report", TokenDigest: keyDigest(token)}
+	release := store.AppRelease{TemplateID: "report", TemplateVersion: 1, WorkflowID: "report-workflow"}
+	_, earlier, err := db.PublishAppRelease(ctx, app, release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release.AllowArtifacts, release.AllowFiles = true, true
+	if _, _, err := db.PublishAppRelease(ctx, app, release); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateRun(ctx, store.RunRecord{
+		ID: "app-report", WorkflowID: release.WorkflowID, Status: store.RunQueued,
+		Definition: store.Definition{Workflow: store.WorkflowRecord{ID: release.WorkflowID}},
+	}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordAppRun(ctx, store.AppRun{
+		RunID: "app-report", Slug: app.Slug, ReleaseVersion: earlier.ReleaseVersion,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const path = "/api/v1/apps/report-app/runs/app-report"
+	for _, suffix := range []string{"/artifacts/report", "/files/report/versions/1"} {
+		response := appDo(t, srv.Routes(), http.MethodGet, path+suffix, token, nil)
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("historical release must disable %s, got %d", suffix, response.Code)
+		}
+	}
+	for _, fault := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"unavailable", store.ErrUnavailable, http.StatusServiceUnavailable},
+		{"missing", store.ErrNotFound, http.StatusNotFound},
+	} {
+		t.Run(fault.name, func(t *testing.T) {
+			srv.store = historicalReleaseUnavailable{Store: db, version: earlier.ReleaseVersion, err: fault.err}
+			handler := srv.Routes()
+			for _, suffix := range []string{"", "/artifacts/report", "/files/report/versions/1"} {
+				response := appDo(t, handler, http.MethodGet, path+suffix, token, nil)
+				if response.Code != fault.want {
+					t.Errorf("policy read error for %q returned %d, want %d", suffix, response.Code, fault.want)
+				}
+				if response.Header().Get("Content-Disposition") != "" {
+					t.Error("release policy error returned a download")
+				}
+			}
+		})
+	}
+
+	srv.store = db
+	if err := db.RecordAppRun(ctx, store.AppRun{RunID: "app-report", Slug: app.Slug}); err != nil {
+		t.Fatal(err)
+	}
+	response := appDo(t, srv.Routes(), http.MethodGet, path, token, nil)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("run with missing release version returned %d, want 404", response.Code)
+	}
+}
+
+type revokingAppRunStore struct {
+	store.Store
+}
+
+func (s revokingAppRunStore) CreateRun(ctx context.Context, run store.RunRecord, tasks []store.TaskRecord, artifacts []store.ArtifactRecord) error {
+	if _, err := s.RevokeApp(ctx, "report-admission"); err != nil {
+		return err
+	}
+	return s.Store.CreateRun(ctx, run, tasks, artifacts)
+}
+
+func TestAppAdmissionRevalidatesRevocationAtCommit(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewMemoryStore()
+	s := newTestServer(t, revokingAppRunStore{Store: db})
+	spec := core.WorkflowTemplateSpec{
+		ID: "report-tpl", Name: "Report",
+		Workflow: core.TemplateWorkflowDef{
+			Name: "Report", Tasks: []core.TemplateTaskDef{{
+				ID: "t1", Name: "file.create",
+				Input: map[string]any{"name": "report.txt", "mediaType": "text/plain", "content": "test"},
+			}},
+		},
+	}
+	tv, err := db.SaveTemplateVersion(ctx, spec, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.PublishTemplateVersion(ctx, spec.ID, tv.Version); err != nil {
+		t.Fatal(err)
+	}
+	const token = "app_test-atomic-admission"
+	const workflowID = "report-workflow"
+	if _, _, err := db.PublishAppRelease(ctx,
+		store.PublishedApp{Slug: "report-admission", Title: "Report", Mode: "form", TokenDigest: keyDigest(token)},
+		store.AppRelease{TemplateID: spec.ID, TemplateVersion: tv.Version, WorkflowID: workflowID, ConnectionBindings: map[string]store.AppConnectionBinding{}}); err != nil {
+		t.Fatal(err)
+	}
+
+	response := appDo(t, s.Routes(), http.MethodPost, "/api/v1/apps/report-admission/runs", token, map[string]any{})
+	if response.Code != http.StatusConflict {
+		t.Errorf("revoked app submission: got %d, want 409: %s", response.Code, response.Body)
+	}
+	runs, err := db.ListRuns(ctx, workflowID, "", 10)
+	if err != nil || len(runs) != 0 {
+		t.Fatalf("revoked app left runs = %+v, err = %v", runs, err)
+	}
+}
+
+func TestAppReleaseKeepsPublishedConnectionBindings(t *testing.T) {
+	s, db := testServer(t)
+	s.apiKey = "owner"
+	ctx := t.Context()
+	handler := s.Routes()
+	for _, id := range []string{"original-conn", "replacement-conn"} {
+		_, err := db.CreateConnectorGrant(ctx, store.ConnectorGrant{
+			ID: id, Provider: "google_workspace", GrantType: store.GrantTeam, Status: store.ConnectorConnected,
+			AuthURL: "https://fixture.test/auth", TokenURL: "https://fixture.test/token", ClientID: "fixture",
+			RequestedScopes: []string{"example.read"}, GrantedScopes: []string{"example.read"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	spec := core.WorkflowTemplateSpec{
+		ID: "bound-tpl", Name: "Report",
+		RequiredConnections: []core.TemplateConnectionRequirement{{Alias: "reports", Provider: "google_workspace", Scopes: []string{"example.read"}}},
+		Workflow: core.TemplateWorkflowDef{Name: "Report", Tasks: []core.TemplateTaskDef{{
+			ID: "step", Name: "file.create", ConnectionAlias: "reports",
+			Input: map[string]any{"name": "out.txt", "mediaType": "text/plain", "content": "report"},
+		}}},
+	}
+	draft, err := db.SaveTemplateVersion(ctx, spec, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.PublishTemplateVersion(ctx, spec.ID, draft.Version); err != nil {
+		t.Fatal(err)
+	}
+	instance, err := db.SaveTemplateInstance(ctx, store.TemplateInstance{
+		ID: "pinned-report", TemplateID: spec.ID, TemplateVersion: draft.Version, WorkflowID: "bound-workflow",
+		Pinned: true, ConnectionBindings: map[string]string{"reports": "original-conn"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := appDo(t, handler, http.MethodPost, "/api/v1/published-apps", s.apiKey, map[string]any{
+		"slug": "bound-app", "title": "Report", "mode": "report", "templateInstanceId": instance.ID,
+	})
+	if published.Code != http.StatusCreated {
+		t.Fatalf("publish = %d: %s", published.Code, published.Body)
+	}
+	var app struct{ AppToken string }
+	if err := json.Unmarshal(published.Body.Bytes(), &app); err != nil || app.AppToken == "" {
+		t.Fatalf("missing token: %v", err)
+	}
+
+	instance.ConnectionBindings["reports"] = "replacement-conn"
+	if _, err := db.SaveTemplateInstance(ctx, instance); err != nil {
+		t.Fatal(err)
+	}
+	response := appDo(t, handler, http.MethodPost, "/api/v1/apps/bound-app/runs", app.AppToken, map[string]any{})
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("submission = %d: %s", response.Code, response.Body)
+	}
+	var accepted struct{ RunID string }
+	if err := json.Unmarshal(response.Body.Bytes(), &accepted); err != nil {
+		t.Fatal(err)
+	}
+	run, err := db.GetRun(ctx, accepted.RunID)
+	if err != nil || len(run.Definition.Tasks) != 1 || run.Definition.Tasks[0].Input["connectorId"] != "original-conn" {
+		t.Fatalf("admitted bindings = %+v, err = %v", run.Definition.Tasks, err)
+	}
+	if strings.Contains(published.Body.String(), "original-conn") {
+		t.Fatal("public release fields included a private connection binding")
+	}
+	wait, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := s.executor.Wait(wait); err != nil {
+		t.Fatal(err)
+	}
+	original, err := db.GetConnectorGrant(ctx, "original-conn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.DeleteConnectorGrant(ctx, original.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CreateConnectorGrant(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	response = appDo(t, handler, http.MethodPost, "/api/v1/apps/bound-app/runs", app.AppToken, map[string]any{})
+	if response.Code != http.StatusConflict {
+		t.Fatalf("recreated connection admitted a run: %d %s", response.Code, response.Body)
+	}
+	if _, _, err := db.PublishAppRelease(ctx,
+		store.PublishedApp{Slug: "bound-app", Title: "Report", Mode: "report"},
+		store.AppRelease{TemplateID: spec.ID, TemplateVersion: draft.Version, WorkflowID: instance.WorkflowID}); err != nil {
+		t.Fatal(err)
+	}
+	response = appDo(t, handler, http.MethodPost, "/api/v1/apps/bound-app/runs", app.AppToken, map[string]any{})
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "republished") {
+		t.Fatalf("unenrolled legacy release = %d %s", response.Code, response.Body)
+	}
+
+}

@@ -19,7 +19,9 @@ func BenchmarkBuildExecutionPlan(b *testing.B) {
 				if shape == "deep" && previous != "" {
 					dependencies = []string{previous}
 				}
-				wf.AddTask(core.NewTask(id, wf.ID, id, "", nil, dependencies))
+				if err := wf.AddTask(core.NewTask(id, wf.ID, id, "", nil, dependencies)); err != nil {
+					b.Fatal(err)
+				}
 				previous = id
 			}
 			planner := NewTopologicalPlanner()

@@ -3,6 +3,7 @@ package providertest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -40,7 +41,7 @@ func Generation(t *testing.T, build func(string, time.Duration) providers.Provid
 				}
 				w.Header().Set("Retry-After", "90")
 				w.WriteHeader(test.status)
-				fmt.Fprint(w, test.body)
+				_, _ = fmt.Fprint(w, test.body)
 			}))
 			defer server.Close()
 			result, err := build(server.URL, time.Second).Generate(t.Context(), request)
@@ -59,6 +60,35 @@ func Generation(t *testing.T, build func(string, time.Duration) providers.Provid
 			}
 		})
 	}
+
+	t.Run("unusable response preserves reported usage", func(t *testing.T) {
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(success), &body); err != nil {
+			t.Fatal(err)
+		}
+		delete(body, "choices")
+		delete(body, "candidates")
+		delete(body, "content")
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if err := json.NewEncoder(w).Encode(body); err != nil {
+				t.Error(err)
+			}
+		}))
+		t.Cleanup(server.Close)
+		result, err := build(server.URL, time.Second).Generate(t.Context(), request)
+		var responseError *providers.ResponseError
+		if result != nil || !errors.As(err, &responseError) {
+			t.Fatalf("unusable response must return a response error: %v, %v", result, err)
+		}
+		want := providers.TokenUsage{PromptTokens: 2, CompletionTokens: 3, TotalTokens: 5}
+		var reported interface{ ReportedUsage() providers.TokenUsage }
+		if !errors.As(err, &reported) {
+			t.Fatalf("response error lost its usage: %v", err)
+		}
+		if usage := reported.ReportedUsage(); usage != want {
+			t.Fatalf("usage = %+v, want %+v", usage, want)
+		}
+	})
 	t.Run("timeout and cancellation", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)

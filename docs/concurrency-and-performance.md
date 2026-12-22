@@ -19,7 +19,7 @@ The bus queue holds 1,000 events and a WebSocket queue holds 256. Live overflow 
 - A 1,000-artifact multilingual prompt with interpolation took about 0.52 ms and allocated 156 KB per operation after filtering the interpolation references. The prior measurement was 1.37 ms and 677 KB.
 - PostgreSQL chose sequential scans at 10 rows and the listing indexes at 1,000 rows. Each tested listing page used one query.
 
-Architecture follow-through benchmarks (repository reference `plan.md`) · PostgreSQL projection test (`internal/store/architecture_test.go`)
+[DAG benchmark](../internal/dag/topo_bench_test.go) · [PostgreSQL projection tests](../internal/store/architecture_test.go)
 
 
 ## Repeatable catalog and shutdown checks

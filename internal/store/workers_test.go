@@ -105,6 +105,36 @@ func TestWorkerAssignmentsLifecycle(t *testing.T) {
 				t.Fatalf("canceled assignment accepted late result: %v", err)
 			}
 
+			if _, err := s.EnqueueAssignment(ctx, WorkerAssignment{
+				ID: "expired", ActionType: "remote.echo", ScratchScope: "ws:default/assignment:expired",
+				Deadline: time.Now().Add(5 * time.Second),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			late, ok, err := s.ClaimNextAssignment(ctx, "w1")
+			if err != nil || !ok || late.ID != "expired" {
+				t.Fatalf("claim expiring assignment: %+v (%v)", late, err)
+			}
+			past := time.Now().Add(-time.Second)
+			switch database := s.(type) {
+			case *MemoryStore:
+				database.mutex.Lock()
+				current := database.assignments[late.ID]
+				current.Deadline = past
+				database.assignments[late.ID] = current
+				database.mutex.Unlock()
+			case *PostgresStore:
+				if _, err := database.pool.Exec(ctx, "UPDATE worker_assignments SET deadline=$2 WHERE id=$1", late.ID, past); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, _, err := s.SubmitAssignmentResult(ctx, late.ID, "w1", late.LeaseEpoch, AssignmentSucceeded, nil, ""); !errors.Is(err, ErrConflict) {
+				t.Fatalf("late result was accepted: %v", err)
+			}
+			if final, err := s.GetAssignment(ctx, late.ID); err != nil || final.Status != AssignmentExpired {
+				t.Fatalf("expiration was not committed: %+v (%v)", final, err)
+			}
+
 			// Revoke worker immediately blocks claims and results.
 			if _, err := s.EnqueueAssignment(ctx, WorkerAssignment{
 				ID: "a3", ActionType: "remote.echo", ScratchScope: "ws:default/assignment:a3",

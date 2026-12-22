@@ -25,6 +25,7 @@ const (
 	KnowledgeStatusDeleted = "DELETED"
 
 	MaxKnowledgeDocBytes = 2 << 20
+	knowledgeColumns     = "id, source_type, source_id, title, revision, source_url, connector_id, allowed_members, allowed_roles, status, content_hash, indexed_at, updated_at, provenance"
 )
 
 type KnowledgeChunk struct {
@@ -37,21 +38,23 @@ type KnowledgeChunk struct {
 }
 
 type KnowledgeDocument struct {
-	ID             string           `json:"id"`
-	WorkspaceID    string           `json:"workspaceId,omitempty"`
-	SourceType     string           `json:"sourceType"`
-	SourceID       string           `json:"sourceId"`
-	Title          string           `json:"title"`
-	Revision       string           `json:"revision"`
-	SourceURL      string           `json:"sourceUrl,omitempty"`
-	ConnectorID    string           `json:"connectorId,omitempty"`
-	AllowedMembers []string         `json:"allowedMembers,omitempty"`
-	AllowedRoles   []string         `json:"allowedRoles,omitempty"`
-	Status         string           `json:"status"`
-	ContentHash    string           `json:"contentHash,omitempty"`
-	IndexedAt      time.Time        `json:"indexedAt"`
-	UpdatedAt      time.Time        `json:"updatedAt"`
-	Chunks         []KnowledgeChunk `json:"chunks,omitempty"`
+	ID              string               `json:"id"`
+	WorkspaceID     string               `json:"workspaceId,omitempty"`
+	SourceType      string               `json:"sourceType"`
+	SourceID        string               `json:"sourceId"`
+	Title           string               `json:"title"`
+	Revision        string               `json:"revision"`
+	SourceURL       string               `json:"sourceUrl,omitempty"`
+	ConnectorID     string               `json:"connectorId,omitempty"`
+	AllowedMembers  []string             `json:"allowedMembers,omitempty"`
+	AllowedRoles    []string             `json:"allowedRoles,omitempty"`
+	Status          string               `json:"status"`
+	ContentHash     string               `json:"contentHash,omitempty"`
+	IndexedAt       time.Time            `json:"indexedAt"`
+	UpdatedAt       time.Time            `json:"updatedAt"`
+	Chunks          []KnowledgeChunk     `json:"chunks,omitempty"`
+	RequiresReindex bool                 `json:"requiresReindex,omitempty"`
+	Provenance      *KnowledgeProvenance `json:"-"`
 }
 
 type KnowledgeQuery struct {
@@ -79,8 +82,8 @@ type KnowledgeHit struct {
 
 type KnowledgeStore interface {
 	PutKnowledgeDocument(ctx context.Context, doc KnowledgeDocument, chunks []KnowledgeChunk) (KnowledgeDocument, error)
-	GetKnowledgeDocument(ctx context.Context, id string) (KnowledgeDocument, error)
-	ListKnowledgeDocuments(ctx context.Context, sourceType string) ([]KnowledgeDocument, error)
+	GetKnowledgeDocument(ctx context.Context, id string, access ...KnowledgeQuery) (KnowledgeDocument, error)
+	ListKnowledgeDocuments(ctx context.Context, sourceType string, access ...KnowledgeQuery) ([]KnowledgeDocument, error)
 	SetKnowledgeDocumentStatus(ctx context.Context, id, status string) error
 	DeleteKnowledgeDocument(ctx context.Context, id string) error
 	SearchKnowledge(ctx context.Context, q KnowledgeQuery) ([]KnowledgeHit, error)
@@ -111,27 +114,33 @@ var knowledgeStopWords = map[string]bool{
 
 // TokenizeKnowledge splits text into normalized lexical tokens excluding common stop-words.
 func TokenizeKnowledge(text string) []string {
-	var out []string
-	var buf strings.Builder
-	flush := func() {
-		if buf.Len() == 0 {
-			return
+	var tokens []string
+	walkKnowledgeTokens(text, func(token string) { tokens = append(tokens, token) })
+	return tokens
+}
+
+func walkKnowledgeTokens(text string, visit func(string)) {
+	lower := strings.ToLower(text)
+	start := -1
+	emit := func(end int) {
+		if start >= 0 && end-start >= 2 {
+			token := lower[start:end]
+			if !knowledgeStopWords[token] {
+				visit(token)
+			}
 		}
-		tok := buf.String()
-		buf.Reset()
-		if len(tok) >= 2 && !knowledgeStopWords[tok] {
-			out = append(out, tok)
-		}
+		start = -1
 	}
-	for _, r := range strings.ToLower(text) {
+	for i, r := range lower {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			buf.WriteRune(r)
+			if start < 0 {
+				start = i
+			}
 		} else {
-			flush()
+			emit(i)
 		}
 	}
-	flush()
-	return out
+	emit(len(lower))
 }
 
 // ChunkKnowledgeText splits plain text deterministically into bounded chunks with location citations.
@@ -236,124 +245,117 @@ func KnowledgeAuthorized(doc KnowledgeDocument, memberID, role string, includeSt
 	return true
 }
 
-func (s *connectorChecker) connectorActive(ctx context.Context, connectorID string) bool {
-	if connectorID == "" {
-		return true
-	}
-	g, err := s.get(ctx, connectorID)
-	if err != nil {
-		return false
-	}
-	st := ComputeConnectorStatus(g, time.Now().UTC())
-	return st != ConnectorRevoked && st != ConnectorExpired && st != ConnectorPending
-}
+type visitKnowledgeChunks func(func(KnowledgeDocument, KnowledgeChunk)) error
 
-type connectorChecker struct {
-	get func(context.Context, string) (ConnectorGrant, error)
-}
-
-func rankKnowledgeChunks(query string, candidates []struct {
-	doc   KnowledgeDocument
-	chunk KnowledgeChunk
-}, limit int) []KnowledgeHit {
-	qTokens := TokenizeKnowledge(query)
-	if len(qTokens) == 0 || len(candidates) == 0 {
-		return []KnowledgeHit{}
-	}
-	uniqQ := make([]string, 0, len(qTokens))
-	for _, t := range qTokens {
-		if !slices.Contains(uniqQ, t) {
-			uniqQ = append(uniqQ, t)
+func rankKnowledgeChunks(query string, limit int, visit visitKnowledgeChunks) ([]KnowledgeHit, error) {
+	terms := make([]string, 0)
+	index := make(map[string]int)
+	for _, token := range TokenizeKnowledge(query) {
+		if _, found := index[token]; !found {
+			index[token] = len(terms)
+			terms = append(terms, token)
 		}
 	}
-	// Document frequency across candidate chunks for BM25-style IDF weighting.
-	df := make(map[string]int, len(uniqQ))
-	tfs := make([]map[string]int, len(candidates))
-	avgLen := 0.0
-	for i, c := range candidates {
-		toks := TokenizeKnowledge(c.doc.Title + " " + c.chunk.Text)
-		tf := make(map[string]int, len(toks))
-		for _, tok := range toks {
-			tf[tok]++
-		}
-		tfs[i] = tf
-		avgLen += float64(max(len(toks), 1))
-		for _, qt := range uniqQ {
-			if tf[qt] > 0 {
-				df[qt]++
-			}
-		}
-	}
-	avgLen /= float64(len(candidates))
-	n := float64(len(candidates))
-	const k1 = 1.2
-	const b = 0.75
-
 	hits := []KnowledgeHit{}
-	for i, c := range candidates {
-		score := 0.0
-		docLen := 0.0
-		for _, cnt := range tfs[i] {
-			docLen += float64(cnt)
-		}
-		if docLen == 0 {
-			docLen = 1
-		}
-		for _, qt := range uniqQ {
-			tf := float64(tfs[i][qt])
-			if tf == 0 {
-				continue
-			}
-			idf := math.Log(1.0 + (n-float64(df[qt])+0.5)/(float64(df[qt])+0.5))
-			score += idf * (tf * (k1 + 1.0)) / (tf + k1*(1.0-b+b*(docLen/avgLen)))
-		}
-		if score <= 0 {
-			continue
-		}
-		snippet := c.chunk.Text
-		if len(snippet) > 400 {
-			snippet = snippet[:400] + "…"
-		}
-		hits = append(hits, KnowledgeHit{
-			DocumentID: c.doc.ID,
-			SourceType: c.doc.SourceType,
-			SourceID:   c.doc.SourceID,
-			Title:      c.doc.Title,
-			Revision:   c.doc.Revision,
-			SourceURL:  c.doc.SourceURL,
-			Location:   c.chunk.Location,
-			Snippet:    snippet,
-			Score:      math.Round(score*1000) / 1000,
-			Stale:      c.doc.Status == KnowledgeStatusStale,
-			Citation:   fmt.Sprintf("[%s:%s rev=%s loc=%s]", c.doc.SourceType, c.doc.SourceID, c.doc.Revision, c.chunk.Location),
-		})
+	if len(terms) == 0 {
+		return hits, nil
 	}
-	sort.Slice(hits, func(i, j int) bool {
-		if hits[i].Score != hits[j].Score {
-			return hits[i].Score > hits[j].Score
-		}
-		if hits[i].DocumentID != hits[j].DocumentID {
-			return hits[i].DocumentID < hits[j].DocumentID
-		}
-		return hits[i].Location < hits[j].Location
-	})
 	if limit <= 0 || limit > 25 {
 		limit = 5
 	}
-	if len(hits) > limit {
-		hits = hits[:limit]
+	counts := make([]int, len(terms))
+	countTerms := func(doc KnowledgeDocument, chunk KnowledgeChunk) int {
+		clear(counts)
+		length := 0
+		tally := func(token string) {
+			length++
+			if i, found := index[token]; found {
+				counts[i]++
+			}
+		}
+		walkKnowledgeTokens(doc.Title, tally)
+		walkKnowledgeTokens(chunk.Text, tally)
+		return max(length, 1)
 	}
-	return hits
+	sumLength, total := 0.0, 0
+	documentFrequency := make([]int, len(terms))
+	if err := visit(func(doc KnowledgeDocument, chunk KnowledgeChunk) {
+		sumLength += float64(countTerms(doc, chunk))
+		total++
+		for i, count := range counts {
+			if count > 0 {
+				documentFrequency[i]++
+			}
+		}
+	}); err != nil {
+		return nil, err
+	}
+	if total == 0 {
+		return hits, nil
+	}
+	averageLength := sumLength / float64(total)
+	weights := make([]float64, len(terms))
+	for i, frequency := range documentFrequency {
+		weights[i] = math.Log(1.0 + (float64(total-frequency)+0.5)/(float64(frequency)+0.5))
+	}
+
+	const k1 = 1.2
+	const b = 0.75
+	if err := visit(func(doc KnowledgeDocument, chunk KnowledgeChunk) {
+		length := float64(countTerms(doc, chunk))
+		score := 0.0
+		for i, count := range counts {
+			tf := float64(count)
+			if count > 0 {
+				score += weights[i] * (tf * (k1 + 1.0)) / (tf + k1*(1.0-b+b*(length/averageLength)))
+			}
+		}
+		if score <= 0 {
+			return
+		}
+		hit := KnowledgeHit{Score: math.Round(score*1000) / 1000, DocumentID: doc.ID, Location: chunk.Location}
+		if len(hits) == limit && !knowledgeHitPrecedes(hit, hits[len(hits)-1]) {
+			return
+		}
+		hit.SourceType, hit.SourceID, hit.Title = doc.SourceType, doc.SourceID, doc.Title
+		hit.Revision, hit.SourceURL = doc.Revision, doc.SourceURL
+		hit.Snippet = chunk.Text
+		if len(hit.Snippet) > 400 {
+			hit.Snippet = hit.Snippet[:400] + "…"
+		}
+		hit.Stale = doc.Status == KnowledgeStatusStale
+		hit.Citation = fmt.Sprintf("[%s:%s rev=%s loc=%s]", doc.SourceType, doc.SourceID, doc.Revision, chunk.Location)
+		hits = append(hits, hit)
+		sort.SliceStable(hits, func(i, j int) bool { return knowledgeHitPrecedes(hits[i], hits[j]) })
+		if len(hits) > limit {
+			hits = hits[:limit]
+		}
+	}); err != nil {
+		return nil, err
+	}
+	return hits, nil
+}
+
+func knowledgeHitPrecedes(first, second KnowledgeHit) bool {
+	if first.Score != second.Score {
+		return first.Score > second.Score
+	}
+	if first.DocumentID != second.DocumentID {
+		return first.DocumentID < second.DocumentID
+	}
+	return first.Location < second.Location
 }
 
 func cloneKnowledgeDoc(d KnowledgeDocument) KnowledgeDocument {
 	d.AllowedMembers = append([]string(nil), d.AllowedMembers...)
 	d.AllowedRoles = append([]string(nil), d.AllowedRoles...)
 	d.Chunks = nil
+	d.Provenance = cloneKnowledgeProvenance(d.Provenance)
 	return d
 }
 
 func (m *MemoryStore) PutKnowledgeDocument(ctx context.Context, doc KnowledgeDocument, chunks []KnowledgeChunk) (KnowledgeDocument, error) {
+	explicitRevision := strings.TrimSpace(doc.Revision) != ""
 	if _, _, err := validateKnowledgeDoc(&doc, chunks, m.WorkspaceID()); err != nil {
 		return KnowledgeDocument{}, err
 	}
@@ -363,22 +365,29 @@ func (m *MemoryStore) PutKnowledgeDocument(ctx context.Context, doc KnowledgeDoc
 		return KnowledgeDocument{}, err
 	}
 	now := time.Now().UTC()
-	var existingID string
+	var prior KnowledgeDocument
 	for id, cur := range m.knowledgeDocs {
 		if cur.SourceType == doc.SourceType && cur.SourceID == doc.SourceID {
-			existingID = id
+			prior = cur
+			prior.ID = id
 			doc.IndexedAt = cur.IndexedAt
 			break
 		}
 	}
-	if existingID != "" {
-		doc.ID = existingID
+	if prior.ID != "" {
+		doc.ID = prior.ID
 	} else {
 		if doc.ID == "" {
 			doc.ID = core.NewID()
+		} else if _, exists := m.knowledgeDocs[doc.ID]; exists {
+			return KnowledgeDocument{}, ErrConflict
 		}
 		doc.IndexedAt = now
 	}
+	if err := m.knowledgeLookupLocked().prepare(ctx, &doc, prior, explicitRevision); err != nil {
+		return KnowledgeDocument{}, err
+	}
+	doc.RequiresReindex = false
 	doc.UpdatedAt = now
 	m.knowledgeDocs[doc.ID] = cloneKnowledgeDoc(doc)
 	stored := make([]KnowledgeChunk, len(chunks))
@@ -393,7 +402,7 @@ func (m *MemoryStore) PutKnowledgeDocument(ctx context.Context, doc KnowledgeDoc
 	return cloneKnowledgeDoc(doc), nil
 }
 
-func (m *MemoryStore) GetKnowledgeDocument(ctx context.Context, id string) (KnowledgeDocument, error) {
+func (m *MemoryStore) GetKnowledgeDocument(ctx context.Context, id string, access ...KnowledgeQuery) (KnowledgeDocument, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 	if err := ctx.Err(); err != nil {
@@ -403,12 +412,22 @@ func (m *MemoryStore) GetKnowledgeDocument(ctx context.Context, id string) (Know
 	if !ok || doc.Status == KnowledgeStatusDeleted {
 		return KnowledgeDocument{}, ErrNotFound
 	}
+	if len(access) == 0 {
+		return cloneKnowledgeDoc(doc), nil
+	}
+	ok, err := m.knowledgeLookupLocked().authorized(ctx, doc, access[0])
+	if err != nil {
+		return KnowledgeDocument{}, err
+	}
+	if !ok {
+		return KnowledgeDocument{}, ErrKnowledgeAccess
+	}
 	out := cloneKnowledgeDoc(doc)
 	out.Chunks = append([]KnowledgeChunk(nil), m.knowledgeChunks[doc.ID]...)
 	return out, nil
 }
 
-func (m *MemoryStore) ListKnowledgeDocuments(ctx context.Context, sourceType string) ([]KnowledgeDocument, error) {
+func (m *MemoryStore) ListKnowledgeDocuments(ctx context.Context, sourceType string, access ...KnowledgeQuery) ([]KnowledgeDocument, error) {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()
 	if err := ctx.Err(); err != nil {
@@ -420,9 +439,19 @@ func (m *MemoryStore) ListKnowledgeDocuments(ctx context.Context, sourceType str
 		if doc.Status == KnowledgeStatusDeleted {
 			continue
 		}
-		if want == "" || doc.SourceType == want {
-			out = append(out, cloneKnowledgeDoc(doc))
+		if want != "" && doc.SourceType != want {
+			continue
 		}
+		if len(access) > 0 {
+			ok, err := m.knowledgeLookupLocked().authorized(ctx, doc, access[0])
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+		}
+		out = append(out, cloneKnowledgeDoc(doc))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
@@ -475,23 +504,18 @@ func (m *MemoryStore) SearchKnowledge(ctx context.Context, q KnowledgeQuery) ([]
 		doc   KnowledgeDocument
 		chunk KnowledgeChunk
 	}
-	now := time.Now().UTC()
+	lookup := m.knowledgeLookupLocked()
 	for _, doc := range m.knowledgeDocs {
 		if len(q.SourceTypes) > 0 && !slices.Contains(q.SourceTypes, doc.SourceType) {
 			continue
 		}
-		if !KnowledgeAuthorized(doc, q.MemberID, q.Role, q.IncludeStale) {
-			continue
+		ok, err := lookup.authorized(ctx, doc, q)
+		if err != nil {
+			m.mutex.RUnlock()
+			return nil, err
 		}
-		if doc.ConnectorID != "" {
-			g, ok := m.connectors[doc.ConnectorID]
-			if !ok {
-				continue
-			}
-			st := ComputeConnectorStatus(g, now)
-			if st == ConnectorRevoked || st == ConnectorExpired || st == ConnectorPending {
-				continue
-			}
+		if !ok {
+			continue
 		}
 		cloned := cloneKnowledgeDoc(doc)
 		for _, ch := range m.knowledgeChunks[doc.ID] {
@@ -502,15 +526,23 @@ func (m *MemoryStore) SearchKnowledge(ctx context.Context, q KnowledgeQuery) ([]
 		}
 	}
 	m.mutex.RUnlock()
-	return rankKnowledgeChunks(q.Query, candidates, q.Limit), nil
+	return rankKnowledgeChunks(q.Query, q.Limit, func(yield func(KnowledgeDocument, KnowledgeChunk)) error {
+		for _, candidate := range candidates {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			yield(candidate.doc, candidate.chunk)
+		}
+		return nil
+	})
 }
 
 func scanKnowledgeDoc(row pgx.Row, workspace string) (KnowledgeDocument, error) {
 	var d KnowledgeDocument
-	var memRaw, roleRaw []byte
+	var memRaw, roleRaw, provenanceRaw []byte
 	if err := row.Scan(
 		&d.ID, &d.SourceType, &d.SourceID, &d.Title, &d.Revision, &d.SourceURL, &d.ConnectorID,
-		&memRaw, &roleRaw, &d.Status, &d.ContentHash, &d.IndexedAt, &d.UpdatedAt,
+		&memRaw, &roleRaw, &d.Status, &d.ContentHash, &d.IndexedAt, &d.UpdatedAt, &provenanceRaw,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return KnowledgeDocument{}, ErrNotFound
@@ -518,13 +550,26 @@ func scanKnowledgeDoc(row pgx.Row, workspace string) (KnowledgeDocument, error) 
 		return KnowledgeDocument{}, err
 	}
 	d.WorkspaceID = workspace
-	_ = json.Unmarshal(memRaw, &d.AllowedMembers)
-	_ = json.Unmarshal(roleRaw, &d.AllowedRoles)
+	if err := decodeJSONFields(jsonField{memRaw, &d.AllowedMembers}, jsonField{roleRaw, &d.AllowedRoles}); err != nil {
+		return KnowledgeDocument{}, err
+	}
+	if len(provenanceRaw) != 0 {
+		if err := json.Unmarshal(provenanceRaw, &d.Provenance); err != nil {
+			return KnowledgeDocument{}, err
+		}
+	}
+	d.RequiresReindex = d.Provenance == nil
 	return d, nil
+}
+
+func lockKnowledgeWriter(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('knowledge-writer:' || current_schema(), 0))")
+	return err
 }
 
 func (s *PostgresStore) PutKnowledgeDocument(ctx context.Context, doc KnowledgeDocument, chunks []KnowledgeChunk) (_ KnowledgeDocument, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
+	explicitRevision := strings.TrimSpace(doc.Revision) != ""
 	memRaw, roleRaw, err := validateKnowledgeDoc(&doc, chunks, s.WorkspaceID())
 	if err != nil {
 		return KnowledgeDocument{}, err
@@ -534,12 +579,29 @@ func (s *PostgresStore) PutKnowledgeDocument(ctx context.Context, doc KnowledgeD
 	defer cancel()
 	var saved KnowledgeDocument
 	err = s.writeTx(ctx, func(tx pgx.Tx) error {
+		if err := lockKnowledgeWriter(ctx, tx); err != nil {
+			return err
+		}
+		prior, err := scanKnowledgeDoc(tx.QueryRow(ctx, "SELECT "+knowledgeColumns+" FROM knowledge_documents WHERE source_type=$1 AND source_id=$2", doc.SourceType, doc.SourceID), s.WorkspaceID())
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if prior.ID != "" {
+			doc.ID = prior.ID
+		}
 		if doc.ID == "" {
 			doc.ID = core.NewID()
 		}
+		if err := postgresKnowledgeLookup(tx, s.WorkspaceID()).prepare(ctx, &doc, prior, explicitRevision); err != nil {
+			return err
+		}
+		proof, err := json.Marshal(doc.Provenance)
+		if err != nil {
+			return err
+		}
 		saved, err = scanKnowledgeDoc(tx.QueryRow(ctx, `INSERT INTO knowledge_documents
-			(id, source_type, source_id, title, revision, source_url, connector_id, allowed_members, allowed_roles, status, content_hash, indexed_at, updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$12)
+			(`+knowledgeColumns+`)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$12,$13::jsonb)
 			ON CONFLICT (source_type, source_id) DO UPDATE SET
 				title=EXCLUDED.title,
 				revision=EXCLUDED.revision,
@@ -549,10 +611,11 @@ func (s *PostgresStore) PutKnowledgeDocument(ctx context.Context, doc KnowledgeD
 				allowed_roles=EXCLUDED.allowed_roles,
 				status=EXCLUDED.status,
 				content_hash=EXCLUDED.content_hash,
+				provenance=EXCLUDED.provenance,
 				updated_at=EXCLUDED.updated_at
-			RETURNING id, source_type, source_id, title, revision, source_url, connector_id, allowed_members, allowed_roles, status, content_hash, indexed_at, updated_at`,
+			RETURNING `+knowledgeColumns,
 			doc.ID, doc.SourceType, doc.SourceID, doc.Title, doc.Revision, doc.SourceURL, doc.ConnectorID,
-			memRaw, roleRaw, doc.Status, doc.ContentHash, now), s.WorkspaceID())
+			memRaw, roleRaw, doc.Status, doc.ContentHash, now, proof), s.WorkspaceID())
 		if err != nil {
 			return err
 		}
@@ -571,52 +634,92 @@ func (s *PostgresStore) PutKnowledgeDocument(ctx context.Context, doc KnowledgeD
 	return saved, err
 }
 
-func (s *PostgresStore) GetKnowledgeDocument(ctx context.Context, id string) (_ KnowledgeDocument, storeErr error) {
+func (s *PostgresStore) GetKnowledgeDocument(ctx context.Context, id string, access ...KnowledgeQuery) (out KnowledgeDocument, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	doc, err := scanKnowledgeDoc(s.pool.QueryRow(ctx, `SELECT id, source_type, source_id, title, revision, source_url, connector_id, allowed_members, allowed_roles, status, content_hash, indexed_at, updated_at
-		FROM knowledge_documents WHERE id=$1`, strings.TrimSpace(id)), s.WorkspaceID())
-	if err != nil || doc.Status == KnowledgeStatusDeleted {
-		if err == nil {
-			return KnowledgeDocument{}, ErrNotFound
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
+		lookup := postgresKnowledgeLookup(tx, s.WorkspaceID())
+		doc, err := lookup.document(ctx, strings.TrimSpace(id))
+		if err != nil {
+			return err
 		}
-		return KnowledgeDocument{}, err
-	}
-	rows, err := s.pool.Query(ctx, `SELECT id, document_id, chunk_index, location, text, token_count FROM knowledge_chunks WHERE document_id=$1 ORDER BY chunk_index`, doc.ID)
+		if doc.Status == KnowledgeStatusDeleted {
+			return ErrNotFound
+		}
+		if len(access) == 0 {
+			out = doc
+			return nil
+		}
+		ok, err := lookup.authorized(ctx, doc, access[0])
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrKnowledgeAccess
+		}
+		rows, err := tx.Query(ctx, `SELECT id, document_id, chunk_index, location, text, token_count FROM knowledge_chunks WHERE document_id=$1 ORDER BY chunk_index`, doc.ID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var ch KnowledgeChunk
+			if err := rows.Scan(&ch.ID, &ch.DocumentID, &ch.ChunkIndex, &ch.Location, &ch.Text, &ch.TokenCount); err != nil {
+				return err
+			}
+			doc.Chunks = append(doc.Chunks, ch)
+		}
+		out = doc
+		return rows.Err()
+	})
 	if err != nil {
 		return KnowledgeDocument{}, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var ch KnowledgeChunk
-		if err := rows.Scan(&ch.ID, &ch.DocumentID, &ch.ChunkIndex, &ch.Location, &ch.Text, &ch.TokenCount); err != nil {
-			return KnowledgeDocument{}, err
-		}
-		doc.Chunks = append(doc.Chunks, ch)
-	}
-	return doc, rows.Err()
+	return out, nil
 }
 
-func (s *PostgresStore) ListKnowledgeDocuments(ctx context.Context, sourceType string) (_ []KnowledgeDocument, storeErr error) {
+func (s *PostgresStore) ListKnowledgeDocuments(ctx context.Context, sourceType string, access ...KnowledgeQuery) (out []KnowledgeDocument, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, err := s.pool.Query(ctx, `SELECT id, source_type, source_id, title, revision, source_url, connector_id, allowed_members, allowed_roles, status, content_hash, indexed_at, updated_at
-		FROM knowledge_documents WHERE status <> 'DELETED' AND ($1='' OR source_type=$1) ORDER BY id`, strings.ToLower(strings.TrimSpace(sourceType)))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []KnowledgeDocument{}
-	for rows.Next() {
-		d, err := scanKnowledgeDoc(rows, s.WorkspaceID())
+	out = []KnowledgeDocument{}
+	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT `+knowledgeColumns+` FROM knowledge_documents
+			WHERE status <> 'DELETED' AND ($1='' OR source_type=$1) ORDER BY id`, strings.ToLower(strings.TrimSpace(sourceType)))
 		if err != nil {
-			return nil, err
+			return err
 		}
-		out = append(out, d)
-	}
-	return out, rows.Err()
+		defer rows.Close()
+		for rows.Next() {
+			d, err := scanKnowledgeDoc(rows, s.WorkspaceID())
+			if err != nil {
+				return err
+			}
+			out = append(out, d)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(access) == 0 {
+			return nil
+		}
+		lookup := postgresKnowledgeLookup(tx, s.WorkspaceID())
+		filtered := out[:0]
+		for _, doc := range out {
+			ok, err := lookup.authorized(ctx, doc, access[0])
+			if err != nil {
+				return err
+			}
+			if ok {
+				filtered = append(filtered, doc)
+			}
+		}
+		out = filtered
+		return nil
+	})
+	return out, err
 }
 
 func (s *PostgresStore) SetKnowledgeDocumentStatus(ctx context.Context, id, status string) (storeErr error) {
@@ -628,6 +731,9 @@ func (s *PostgresStore) SetKnowledgeDocumentStatus(ctx context.Context, id, stat
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return s.writeTx(ctx, func(tx pgx.Tx) error {
+		if err := lockKnowledgeWriter(ctx, tx); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `UPDATE knowledge_documents SET status=$2, updated_at=$3 WHERE id=$1`, strings.TrimSpace(id), status, time.Now().UTC())
 		if err == nil && tag.RowsAffected() == 0 {
 			return ErrNotFound
@@ -644,6 +750,9 @@ func (s *PostgresStore) DeleteKnowledgeDocument(ctx context.Context, id string) 
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return s.writeTx(ctx, func(tx pgx.Tx) error {
+		if err := lockKnowledgeWriter(ctx, tx); err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx, `DELETE FROM knowledge_documents WHERE id=$1`, strings.TrimSpace(id))
 		if err == nil && tag.RowsAffected() == 0 {
 			return ErrNotFound
@@ -652,71 +761,94 @@ func (s *PostgresStore) DeleteKnowledgeDocument(ctx context.Context, id string) 
 	})
 }
 
-func (s *PostgresStore) SearchKnowledge(ctx context.Context, q KnowledgeQuery) (_ []KnowledgeHit, storeErr error) {
+const knowledgePageSize = 128
+
+func (s *PostgresStore) SearchKnowledge(ctx context.Context, q KnowledgeQuery) (out []KnowledgeHit, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	var candidates []struct {
-		doc   KnowledgeDocument
-		chunk KnowledgeChunk
-	}
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT id, source_type, source_id, title, revision, source_url, connector_id, allowed_members, allowed_roles, status, content_hash, indexed_at, updated_at
-			FROM knowledge_documents WHERE status <> 'DELETED' ORDER BY id`)
-		if err != nil {
-			return err
-		}
-		var docs []KnowledgeDocument
-		for rows.Next() {
-			d, err := scanKnowledgeDoc(rows, s.WorkspaceID())
-			if err != nil {
-				rows.Close()
-				return err
-			}
-			docs = append(docs, d)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		checker := connectorChecker{get: func(c context.Context, id string) (ConnectorGrant, error) {
-			return scanConnectorGrant(tx.QueryRow(c, "SELECT "+connectorColumns+" FROM connector_grants WHERE id=$1", id))
-		}}
-		for _, doc := range docs {
-			if len(q.SourceTypes) > 0 && !slices.Contains(q.SourceTypes, doc.SourceType) {
-				continue
-			}
-			if !KnowledgeAuthorized(doc, q.MemberID, q.Role, q.IncludeStale) {
-				continue
-			}
-			if !checker.connectorActive(ctx, doc.ConnectorID) {
-				continue
-			}
-			cRows, err := tx.Query(ctx, `SELECT id, document_id, chunk_index, location, text, token_count FROM knowledge_chunks WHERE document_id=$1 ORDER BY chunk_index`, doc.ID)
-			if err != nil {
-				return err
-			}
-			for cRows.Next() {
-				var ch KnowledgeChunk
-				if err := cRows.Scan(&ch.ID, &ch.DocumentID, &ch.ChunkIndex, &ch.Location, &ch.Text, &ch.TokenCount); err != nil {
-					cRows.Close()
-					return err
-				}
-				candidates = append(candidates, struct {
-					doc   KnowledgeDocument
-					chunk KnowledgeChunk
-				}{doc: doc, chunk: ch})
-			}
-			cRows.Close()
-			if err := cRows.Err(); err != nil {
-				return err
-			}
-		}
-		return nil
+		lookup := postgresKnowledgeLookup(tx, s.WorkspaceID())
+		var err error
+		out, err = rankKnowledgeChunks(q.Query, q.Limit, func(yield func(KnowledgeDocument, KnowledgeChunk)) error {
+			return s.visitKnowledgeCandidates(ctx, tx, q, lookup, yield)
+		})
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return rankKnowledgeChunks(q.Query, candidates, q.Limit), nil
+	return out, nil
 }
 
+func (s *PostgresStore) visitKnowledgeCandidates(ctx context.Context, tx pgx.Tx, q KnowledgeQuery, lookup knowledgeLookup, yield func(KnowledgeDocument, KnowledgeChunk)) error {
+	after := ""
+	for {
+		page, err := s.knowledgeCandidatePage(ctx, tx, q, after)
+		if err != nil || len(page) == 0 {
+			return err
+		}
+		ids := make([]string, 0, len(page))
+		documents := make(map[string]KnowledgeDocument, len(page))
+		for _, doc := range page {
+			ok, err := lookup.authorized(ctx, doc, q)
+			if err != nil {
+				return err
+			}
+			if ok {
+				ids = append(ids, doc.ID)
+				documents[doc.ID] = doc
+			}
+		}
+		if err := visitKnowledgeChunkPage(ctx, tx, ids, documents, yield); err != nil {
+			return err
+		}
+		if len(page) < knowledgePageSize {
+			return nil
+		}
+		after = page[len(page)-1].ID
+	}
+}
+
+func (s *PostgresStore) knowledgeCandidatePage(ctx context.Context, tx pgx.Tx, q KnowledgeQuery, after string) ([]KnowledgeDocument, error) {
+	rows, err := tx.Query(ctx, `SELECT `+knowledgeColumns+` FROM knowledge_documents
+		WHERE id > $1 AND provenance IS NOT NULL AND status NOT IN ('REVOKED','DELETED')
+		AND (COALESCE(cardinality($2::text[]),0)=0 OR source_type=ANY($2))
+		AND ($3 OR status <> 'STALE')
+		AND ($4='owner' OR ((allowed_members='[]'::jsonb OR allowed_members ? $5)
+		                    AND (allowed_roles='[]'::jsonb OR allowed_roles ? $4)))
+		ORDER BY id LIMIT $6`, after, q.SourceTypes, q.IncludeStale, q.Role, q.MemberID, knowledgePageSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	page := make([]KnowledgeDocument, 0, knowledgePageSize)
+	for rows.Next() {
+		doc, err := scanKnowledgeDoc(rows, s.WorkspaceID())
+		if err != nil {
+			return nil, err
+		}
+		page = append(page, doc)
+	}
+	return page, rows.Err()
+}
+
+func visitKnowledgeChunkPage(ctx context.Context, tx pgx.Tx, ids []string, documents map[string]KnowledgeDocument, yield func(KnowledgeDocument, KnowledgeChunk)) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT id, document_id, chunk_index, location, text, token_count
+		FROM knowledge_chunks WHERE document_id=ANY($1) ORDER BY document_id,chunk_index`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ch KnowledgeChunk
+		if err := rows.Scan(&ch.ID, &ch.DocumentID, &ch.ChunkIndex, &ch.Location, &ch.Text, &ch.TokenCount); err != nil {
+			return err
+		}
+		yield(documents[ch.DocumentID], ch)
+	}
+	return rows.Err()
+}

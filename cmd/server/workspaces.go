@@ -82,7 +82,7 @@ func openService(cfg *config.Config) (svc *service, err error) {
 			if r.URL.Path == "/api/v1/ready" {
 				for _, rt := range svc.runtimes {
 					if rt.srv.Readiness(r.Context()) != nil {
-						http.Error(w, "workspace storage unavailable", 503)
+						http.Error(w, "workspace storage unavailable", http.StatusServiceUnavailable)
 						return
 					}
 				}

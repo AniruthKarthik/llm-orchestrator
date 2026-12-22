@@ -1,21 +1,14 @@
 package config
 
 import (
-	"os"
 	"testing"
 )
 
 func TestConfigLoad(t *testing.T) {
 	// Set test environment variables
-	os.Setenv("SERVER_PORT", "9090")
-	os.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/db")
-	os.Setenv("MIGRATIONS_PATH", "/tmp/migrations")
-
-	defer func() {
-		os.Unsetenv("SERVER_PORT")
-		os.Unsetenv("DATABASE_URL")
-		os.Unsetenv("MIGRATIONS_PATH")
-	}()
+	t.Setenv("SERVER_PORT", "9090")
+	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/db")
+	t.Setenv("MIGRATIONS_PATH", "/tmp/migrations")
 
 	cfg := Load()
 
@@ -33,9 +26,9 @@ func TestConfigLoad(t *testing.T) {
 }
 
 func TestConfigDefaults(t *testing.T) {
-	os.Unsetenv("SERVER_PORT")
-	os.Unsetenv("DATABASE_URL")
-	os.Unsetenv("MIGRATIONS_PATH")
+	t.Setenv("SERVER_PORT", "")
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("MIGRATIONS_PATH", "")
 
 	cfg := Load()
 

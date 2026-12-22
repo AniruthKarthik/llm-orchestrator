@@ -315,7 +315,6 @@ func prepareRequestWithWorkspace(agent *Agent, task *core.Task, caps providers.C
 		sec := formatMemoryContext(mems, fairCap(usedBuckets))
 		system.WriteString(sec)
 		remaining -= len(sec)
-		usedBuckets++
 	}
 	if hasKnow && know != nil && remaining > 48 {
 		sec := formatKnowledgeContext(know, remaining)

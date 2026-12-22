@@ -88,7 +88,7 @@ type mailCredential struct {
 	Password string `json:"password"`
 }
 
-func (e *Executor) resolveMailCredentials(ctx context.Context, execCtx *ExecutionContext, connectorID, operation string) (mailCredential, store.ConnectorGrant, error) {
+func (e *Executor) resolveMailCredentials(ctx context.Context, execCtx *ExecutionContext, connectorID, operation, destination string) (mailCredential, store.ConnectorGrant, error) {
 	e.mu.RLock()
 	resolver := e.connectorTokenResolver
 	e.mu.RUnlock()
@@ -101,6 +101,9 @@ func (e *Executor) resolveMailCredentials(ctx context.Context, execCtx *Executio
 	}
 	if g.Provider != "imap_smtp" {
 		return mailCredential{}, g, fmt.Errorf("%w: connector %s is not an imap_smtp grant", ErrNotApplied, connectorID)
+	}
+	if destination == "" || g.MailDestinations[operation] != destination {
+		return mailCredential{}, g, fmt.Errorf("%w: mail endpoint is not enrolled for this connector", ErrNotApplied)
 	}
 	status := store.ComputeConnectorStatus(g, time.Now().UTC())
 	if status == store.ConnectorRevoked || status == store.ConnectorExpired || status == store.ConnectorPending {
@@ -125,6 +128,9 @@ func (e *Executor) resolveMailCredentials(ctx context.Context, execCtx *Executio
 	}
 	if !hasMailScope(bundle.Scopes, operation) {
 		return mailCredential{}, g, fmt.Errorf("%w: credential bundle lacks required scope for %s", ErrNotApplied, operation)
+	}
+	if bundle.MailDestinations[operation] != destination {
+		return mailCredential{}, g, fmt.Errorf("%w: mail credential needs endpoint re-enrollment", ErrNotApplied)
 	}
 	var cred mailCredential
 	raw := strings.TrimSpace(bundle.AccessToken)
@@ -244,7 +250,7 @@ func parseIMAPParams(input map[string]any) (imapParams, error) {
 		p.UseTLS = v
 	}
 	p.AllowInsecureLocal, _ = input["allowInsecureLocal"].(bool)
-	if !p.UseTLS && !(p.AllowInsecureLocal && isLoopbackHost(p.Host)) {
+	if !p.UseTLS && (!p.AllowInsecureLocal || !isLoopbackHost(p.Host)) {
 		return p, fmt.Errorf("%w: plaintext IMAP is permitted only on loopback with allowInsecureLocal=true", ErrNotApplied)
 	}
 	p.Mailbox, _ = input["mailbox"].(string)
@@ -312,7 +318,7 @@ func parseSMTPParams(input map[string]any) (smtpParams, error) {
 	}
 	p.UseStartTLS, _ = input["useStartTLS"].(bool)
 	p.AllowInsecureLocal, _ = input["allowInsecureLocal"].(bool)
-	if !p.UseTLS && !p.UseStartTLS && !(p.AllowInsecureLocal && isLoopbackHost(p.Host)) {
+	if !p.UseTLS && !p.UseStartTLS && (!p.AllowInsecureLocal || !isLoopbackHost(p.Host)) {
 		return p, fmt.Errorf("%w: plaintext SMTP is permitted only on loopback with allowInsecureLocal=true", ErrNotApplied)
 	}
 
@@ -552,7 +558,12 @@ func (w mailWorker) execIMAPPoll(ctx context.Context, execCtx *ExecutionContext,
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "imap", "imap.poll", "", observer.RedactString(err.Error()))
 		return nil, err
 	}
-	cred, _, err := w.executor.resolveMailCredentials(ctx, execCtx, params.ConnectorID, "imap.poll")
+	transport := "imap"
+	if params.UseTLS {
+		transport = "imaps"
+	}
+	destination := transport + "://" + net.JoinHostPort(strings.ToLower(params.Host), strconv.Itoa(params.Port))
+	cred, _, err := w.executor.resolveMailCredentials(ctx, execCtx, params.ConnectorID, "imap.poll", destination)
 	if err != nil {
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "imap", params.Mailbox, "", observer.RedactString(err.Error()))
 		return nil, err
@@ -564,7 +575,9 @@ func (w mailWorker) execIMAPPoll(ctx context.Context, execCtx *ExecutionContext,
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "imap", dest, "", msg)
 		return nil, fmt.Errorf("%w: IMAP connect failed: %s", ErrNotApplied, msg)
 	}
-	defer conn.Close()
+	defer func() {
+		_ = conn.Close()
+	}()
 	br := bufio.NewReader(conn)
 	_ = conn.SetDeadline(time.Now().Add(mailIOTimeout))
 	greet, err := br.ReadString('\n')
@@ -766,7 +779,14 @@ func (w mailWorker) execSMTPSend(ctx context.Context, execCtx *ExecutionContext,
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "smtp", "smtp.send", "", observer.RedactString(err.Error()))
 		return nil, err
 	}
-	cred, grant, err := w.executor.resolveMailCredentials(ctx, execCtx, params.ConnectorID, "smtp.send")
+	transport := "smtp"
+	if params.UseTLS {
+		transport = "smtps"
+	} else if params.UseStartTLS {
+		transport = "smtp+starttls"
+	}
+	destination := transport + "://" + net.JoinHostPort(strings.ToLower(params.Host), strconv.Itoa(params.Port))
+	cred, grant, err := w.executor.resolveMailCredentials(ctx, execCtx, params.ConnectorID, "smtp.send", destination)
 	if err != nil {
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "smtp", params.From, "", observer.RedactString(err.Error()))
 		return nil, err
@@ -791,7 +811,9 @@ func (w mailWorker) execSMTPSend(ctx context.Context, execCtx *ExecutionContext,
 		_ = conn.Close()
 		return nil, fmt.Errorf("%w: SMTP handshake failed: %s", ErrNotApplied, scrubSecret(err.Error(), cred.Password))
 	}
-	defer client.Close()
+	defer func() {
+		_ = client.Close()
+	}()
 
 	if !params.UseTLS && params.UseStartTLS {
 		ok, _ := client.Extension("STARTTLS")

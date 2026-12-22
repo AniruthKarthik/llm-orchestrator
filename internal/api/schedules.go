@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -38,7 +39,8 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rec.NextRunAt = &next
-		rec.CreatedBy = executor.ActorFrom(ctx)
+		rec.ExecutionIdentity = requestAdmissionIdentity(ctx)
+		rec.CreatedBy = rec.ExecutionIdentity.MemberID
 		saved, err := s.store.PutSchedule(ctx, rec)
 		if err != nil {
 			s.writeStoreError(w, err)
@@ -66,6 +68,9 @@ func (s *Server) handleScheduleByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rec.ID = id
+		rec.KeepCadence = true
+		rec.ExecutionIdentity = requestAdmissionIdentity(ctx)
+		rec.CreatedBy = rec.ExecutionIdentity.MemberID
 		if _, err := s.store.GetWorkflow(ctx, rec.WorkflowID); err != nil {
 			writeError(w, http.StatusBadRequest, "workflowId does not exist")
 			return
@@ -141,9 +146,18 @@ func (s *Server) handleScheduleResume(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleScheduleTrigger(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	sched := executor.NewScheduler(s.store, s.executor, time.Minute)
-	del, err := sched.TriggerNow(r.Context(), r.PathValue("id"), time.Now().UTC())
+	del, err := sched.TriggerNow(r.Context(), r.PathValue("id"), time.Now().UTC(), requestAdmissionIdentity(r.Context()))
 	if err != nil {
-		if del.ID == "" {
+		if errors.Is(err, store.ErrAdmissionActor) {
+			writeError(w, http.StatusForbidden, err.Error())
+			return
+		}
+		if del.RunID != "" && errors.Is(err, store.ErrUnavailable) {
+			del.Status, del.Error, del.CursorAfter = store.DeliveryTriggered, "", ""
+			writeJSON(w, http.StatusAccepted, del)
+			return
+		}
+		if del.ID == "" || errors.Is(err, store.ErrUnavailable) {
 			s.writeStoreError(w, err)
 			return
 		}

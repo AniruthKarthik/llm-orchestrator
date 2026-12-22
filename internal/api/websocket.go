@@ -42,7 +42,9 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		slog.Error("WebSocket upgrade", "error", err)
 		return
 	}
-	defer c.Close()
+	defer func() {
+		_ = c.Close()
+	}()
 	member, authenticated := r.Context().Value(memberKey{}).(store.Member)
 	if authenticated && member.Role != "owner" {
 		s.socketMu.Lock()

@@ -46,6 +46,26 @@ func (m *MemoryStore) CreateRun(ctx context.Context, run RunRecord, tasks []Task
 	for _, artifact := range artifacts {
 		r.artifacts[artifact.ID] = cloneArtifact(artifact)
 	}
+	if admission := run.Admission.Trigger; admission != nil {
+		if err := m.admitTriggerRun(run, *admission); err != nil {
+			return err
+		}
+	}
+	if admission := run.Admission.Schedule; admission != nil {
+		if err := m.admitScheduleRun(run, *admission); err != nil {
+			return err
+		}
+	}
+	if admission := run.Admission.App; admission != nil {
+		if err := m.admitAppRun(run, *admission); err != nil {
+			return err
+		}
+	}
+	if admission := run.Admission.Voice; admission != nil {
+		if _, err := m.commitVoiceTransition(*admission, run.ID, run.Definition.RequestedBy); err != nil {
+			return err
+		}
+	}
 	m.runs[run.ID] = r
 	return nil
 }

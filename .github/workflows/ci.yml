@@ -9,11 +9,15 @@ permissions:
 
 jobs:
   go:
-    name: Go race and PostgreSQL integration
+    name: Go race and PostgreSQL ${{ matrix.postgres }} integration
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['16', '17']
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:${{ matrix.postgres }}-alpine
         env:
           POSTGRES_USER: orchestrator
           POSTGRES_PASSWORD: orchestrator
@@ -34,6 +38,73 @@ jobs:
           go-version-file: go.mod
       - run: make test
       - run: make smoke
+
+  go-lint:
+    name: Go lint and module verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16.0
+          args: ./...
+      - run: go mod tidy -diff
+      - run: go mod verify
+
+  deployment-drill:
+    name: Forced restart and multi-schema restore
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: orchestrator
+          POSTGRES_PASSWORD: orchestrator
+          POSTGRES_DB: orchestrator_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orchestrator -d orchestrator_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DEPLOYMENT_DRILL: '1'
+      TEST_DB_URL: postgres://orchestrator:orchestrator@127.0.0.1:5432/?dbname=orchestrator_test&sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - run: go test -race -count=1 -run '^TestDeploymentCrashAndRestore$' ./cmd/server
+
+  media:
+    name: Required media tools and production image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg poppler-utils tesseract-ocr tesseract-ocr-eng fonts-dejavu-core
+      - run: make test-media
+      - run: docker build -t llm-orchestrator-media:ci .
+      - name: Check native prerequisites as the image user
+        run: |
+          docker run --rm llm-orchestrator-media:ci sh -ec '
+            test "$(id -u)" -ne 0
+            pdftotext -v
+            pdftoppm -v
+            tesseract --list-langs | grep -qx eng
+            ffprobe -version
+            ffmpeg -version
+          '
 
   ui:
     name: UI lint, tests, build and browser smoke

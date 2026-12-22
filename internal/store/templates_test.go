@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 )
@@ -133,3 +134,144 @@ func TestTemplateStoreLifecycleIsolationAndEdgeCases(t *testing.T) {
 	}
 }
 
+func TestTemplateInstantiateStoreTransaction(t *testing.T) {
+	for _, name := range []string{"memory", "postgres"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			var db Store = NewMemoryStore()
+			if name == "postgres" {
+				pg, err := NewPostgresStore(ctx, postgresTestSchema(t), postgresTestMigrations)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(pg.Close)
+				db = pg
+			}
+			spec := core.WorkflowTemplateSpec{
+				ID: "template", Name: "Template",
+				Workflow: core.TemplateWorkflowDef{Name: "Workflow", Tasks: []core.TemplateTaskDef{{ID: "step", Name: "Step", AgentID: "summary-agent"}}},
+				Skills:   []core.SkillSpec{{ID: "summary-skill", Name: "Summary Skill", Instructions: "Summarize."}},
+				Agents: []core.AgentSpec{{
+					ID: "summary-agent", Name: "Summary Agent", Role: "EXECUTOR", Provider: "provider", Model: "model",
+					SkillRefs: []core.SkillRef{{ID: "summary-skill", Version: 1}},
+				}},
+			}
+			template, err := db.SaveTemplateVersion(ctx, spec, "owner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.PublishTemplateVersion(ctx, template.ID, template.Version); err != nil {
+				t.Fatal(err)
+			}
+			def := Definition{
+				Workflow: WorkflowRecord{ID: "workflow", Name: "Workflow", Status: string(core.WorkflowPending), CreatedAt: time.Now().UTC()},
+				Tasks:    []TaskRecord{{ID: "step", Name: "Step", WorkflowID: "workflow", AgentID: "summary-agent", Status: string(core.TaskPending)}},
+			}
+			inst := TemplateInstance{ID: "instance", TemplateID: template.ID, TemplateVersion: template.Version, WorkflowID: def.Workflow.ID, CreatedBy: "owner"}
+			if err := db.SaveDefinition(ctx, def, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.InstantiateTemplate(ctx, inst, def); !errors.Is(err, ErrConflict) {
+				t.Fatalf("duplicate workflow: %v", err)
+			}
+			if _, err := db.GetSkillVersion(ctx, "summary-skill", 0); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("conflict left the skill published: %v", err)
+			}
+			if _, err := db.GetAgent(ctx, "summary-agent"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("conflict left the agent projected: %v", err)
+			}
+			if _, err := db.GetTemplateInstance(ctx, inst.ID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("conflict left the template instance registered: %v", err)
+			}
+			start := make(chan struct{})
+			done := make(chan error, 2)
+			for _, suffix := range []string{"a", "b"} {
+				sibling := inst
+				sibling.ID += "-" + suffix
+				sibling.WorkflowID = "new-workflow-" + suffix
+				definition := def
+				definition.Workflow.ID = sibling.WorkflowID
+				definition.Tasks = append([]TaskRecord(nil), def.Tasks...)
+				definition.Tasks[0].WorkflowID = sibling.WorkflowID
+				go func() {
+					<-start
+					_, err := db.InstantiateTemplate(ctx, sibling, definition)
+					done <- err
+				}()
+			}
+			close(start)
+			for range 2 {
+				if err := <-done; err != nil {
+					t.Errorf("concurrent instantiation failed: %v", err)
+				}
+			}
+			if v, err := db.GetAgentVersion(ctx, "summary-agent", 0); err != nil || v.Version != 1 {
+				t.Fatalf("published agent = %+v (%v)", v, err)
+			}
+
+			before, err := db.GetTemplateInstance(ctx, inst.ID+"-a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec.Skills[0].Instructions = "Return a short summary."
+			spec.Workflow.Tasks[0].Name = "Replacement"
+			updated, err := db.SaveTemplateVersion(ctx, spec, "owner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.PublishTemplateVersion(ctx, updated.ID, updated.Version); err != nil {
+				t.Fatal(err)
+			}
+			next := before
+			next.TemplateVersion = updated.Version
+			def.Workflow.ID = next.WorkflowID
+			def.Tasks[0].WorkflowID = next.WorkflowID
+			def.Tasks[0].Name = "Replacement"
+			current, err := db.SetTemplateInstancePinned(ctx, before.ID, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.UpgradeTemplate(ctx, before, next, def, "operator"); !errors.Is(err, ErrConflict) {
+				t.Fatalf("stale upgrade replacing another operator's pin: %v", err)
+			}
+			next.Pinned = current.Pinned
+			if pg, ok := db.(*PostgresStore); ok {
+				if _, err := pg.pool.Exec(ctx, `ALTER TABLE template_instances ADD CONSTRAINT reject_test_upgrade CHECK (template_version <> 2)`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.UpgradeTemplate(ctx, current, next, def, "operator"); !errors.Is(err, ErrInvalid) {
+					t.Fatalf("late upgrade failure: %v", err)
+				}
+				if _, err := pg.pool.Exec(ctx, `ALTER TABLE template_instances DROP CONSTRAINT reject_test_upgrade`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tasks, err := db.GetWorkflowTasks(ctx, before.WorkflowID)
+			if err != nil || len(tasks) != 1 || tasks[0].Name != "Step" {
+				t.Fatalf("failed upgrade changed workflow: %+v (%v)", tasks, err)
+			}
+			if v, err := db.GetSkillVersion(ctx, "summary-skill", 0); err != nil || v.Version != 1 {
+				t.Fatalf("failed upgrade changed skill: %+v (%v)", v, err)
+			}
+			applied, err := db.UpgradeTemplate(ctx, current, next, def, "operator")
+			if err != nil || !applied.Pinned || applied.TemplateVersion != 2 || applied.CreatedBy != before.CreatedBy || !applied.CreatedAt.Equal(before.CreatedAt) {
+				t.Fatalf("successful upgrade lost original metadata: %+v (%v)", applied, err)
+			}
+			tasks, err = db.GetWorkflowTasks(ctx, before.WorkflowID)
+			if err != nil || len(tasks) != 1 || tasks[0].Name != "Replacement" {
+				t.Fatalf("successful upgrade did not replace tasks: %+v (%v)", tasks, err)
+			}
+
+			if err := db.DeleteWorkflow(ctx, applied.WorkflowID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.GetTemplateInstance(ctx, applied.ID); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("workflow deletion left an orphaned template instance: %v", err)
+			}
+			if _, err := db.UpgradeTemplate(ctx, applied, applied, def, "operator"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("upgrade of a deleted workflow returned %v", err)
+			}
+
+		})
+	}
+}

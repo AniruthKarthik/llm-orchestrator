@@ -33,7 +33,9 @@ func (p *GeminiProvider) Generate(
 		return nil, providers.RequestFailure(ctx, fmt.Errorf("gemini request failed: %w", err))
 	}
 
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != 200 {
 		return nil, providers.GenerationError(p.Name(), resp)
@@ -44,8 +46,5 @@ func (p *GeminiProvider) Generate(
 		return nil, providers.DecodeFailure(ctx, fmt.Errorf("failed to decode gemini response: %w", err))
 	}
 
-	if len(geminiResp.Candidates) == 0 {
-		return nil, providers.GenerationError(p.Name(), resp)
-	}
 	return providers.TextResult(p.Name(), mapGenerateResponse(geminiResp))
 }

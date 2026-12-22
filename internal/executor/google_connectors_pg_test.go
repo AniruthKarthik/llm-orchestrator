@@ -40,7 +40,9 @@ func TestGoogleConnectorsPostgresIdempotencyAndUncertainEffects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Close(ctx)
+	defer func() {
+		_ = admin.Close(ctx)
+	}()
 	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +93,7 @@ func TestGoogleConnectorsPostgresIdempotencyAndUncertainEffects(t *testing.T) {
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = w.Write(dlBytes)
 		case r.Method == http.MethodGet && r.URL.Path == "/gmail/v1/users/me/threads/th-pg":
-			_, _ = fmt.Fprintf(w, `{"id":"th-pg","messages":[{"id":"m1","payload":{"headers":[{"name":"Subject","value":"PG"}],"parts":[{"filename":"../../evil.txt","mimeType":"text/plain","body":{"attachmentId":"a1"}}]}}]}`, )
+			_, _ = fmt.Fprintf(w, `{"id":"th-pg","messages":[{"id":"m1","payload":{"headers":[{"name":"Subject","value":"PG"}],"parts":[{"filename":"../../evil.txt","mimeType":"text/plain","body":{"attachmentId":"a1"}}]}}]}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/gmail/v1/users/me/messages/m1/attachments/a1":
 			_, _ = fmt.Fprintf(w, `{"data":%q}`, attEnc)
 		case r.Method == http.MethodPost && r.URL.Path == "/gmail/v1/users/me/messages/send":
@@ -225,4 +227,3 @@ func TestGoogleConnectorsPostgresIdempotencyAndUncertainEffects(t *testing.T) {
 		t.Fatalf("expected ZERO extra send attempts while UNCERTAIN, got %d", sendCalls.Load())
 	}
 }
-

@@ -35,10 +35,12 @@ func TestApprovalPreviewRedactionAttributionAndDigestInvalidation(t *testing.T) 
 	db := store.NewMemoryStore()
 	e := newLifecycleExecutor(db, nil)
 	var calls atomic.Int32
-	e.registry.Register("send.message", testWorker(func(_ context.Context, _ *ExecutionContext, _ *core.Task) (map[string]any, error) {
+	if err := e.registry.Register("send.message", testWorker(func(_ context.Context, _ *ExecutionContext, _ *core.Task) (map[string]any, error) {
 		calls.Add(1)
 		return map[string]any{"externalRef": "msg-1"}, nil
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 
 	makeWF := func(id string, ttlMs int64) *core.Workflow {
 		task := core.NewTask("send", id, "send.message", "notify team", map[string]any{
@@ -159,13 +161,15 @@ func TestDuplicateExplicitIdempotencyAndUncertainCrashPause(t *testing.T) {
 	e := newLifecycleExecutor(db, nil)
 	var charges atomic.Int32
 	var crashAfterWrite atomic.Bool
-	e.registry.Register("charge.card", testWorker(func(_ context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
+	if err := e.registry.Register("charge.card", testWorker(func(_ context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
 		charges.Add(1)
 		if crashAfterWrite.Load() {
 			return nil, errors.New("connection reset after remote charge")
 		}
 		return map[string]any{"externalRef": "ch_001", "amount": task.Input["amount"]}, nil
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 
 	makeWF := func(id, key string, amount float64) *core.Workflow {
 		task := core.NewTask("charge", id, "charge.card", "", map[string]any{"amount": amount}, nil)
@@ -345,13 +349,17 @@ func TestForEachPerItemApprovalAndDeduplication(t *testing.T) {
 	bus := events.NewEventBus(1)
 	e := newLifecycleExecutor(db, bus)
 	var sent []string
-	e.registry.Register("seed", testWorker(func(_ context.Context, _ *ExecutionContext, _ *core.Task) (map[string]any, error) {
+	if err := e.registry.Register("seed", testWorker(func(_ context.Context, _ *ExecutionContext, _ *core.Task) (map[string]any, error) {
 		return map[string]any{"targets": []string{"alice", "bob"}}, nil
-	}))
-	e.registry.Register("notify", testWorker(func(_ context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.registry.Register("notify", testWorker(func(_ context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
 		sent = append(sent, task.Input["iteration_item"].(string))
 		return map[string]any{"sent": task.Input["iteration_item"]}, nil
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 	notify := core.NewTask("notify", "batch", "notify", "", nil, []string{"seed"}).WithApproval(true)
 	notify.Options = &core.ExecutionOptions{
 		Action:  &core.ActionPolicy{Category: "message", Destination: "email:batch"},
@@ -398,4 +406,3 @@ func TestForEachPerItemApprovalAndDeduplication(t *testing.T) {
 		t.Fatalf("expected only alice sent, got %v", sent)
 	}
 }
-

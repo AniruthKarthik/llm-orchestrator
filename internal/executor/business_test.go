@@ -162,3 +162,46 @@ func TestCRMAndCombinedReportSchemaDriftStaleAndPartialOutage(t *testing.T) {
 	}
 }
 
+func TestReportUnknownFreshness(t *testing.T) {
+	ctx := t.Context()
+	e := newLifecycleExecutor(store.NewMemoryStore(), nil)
+	now := time.Now().UTC()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/malformed" {
+			_, _ = w.Write([]byte(`{"asOf":42,"rows":[{"value":1}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"asOf":"` + time.Now().UTC().Format(time.RFC3339Nano) + `","rows":[{"value":1}]}`))
+	}))
+	defer source.Close()
+	rows := []any{map[string]any{"value": 1}}
+	task := core.NewTask("report", "report-freshness", "report.combine", "", map[string]any{
+		"allowLoopbackTest": true,
+		"sources": []any{
+			map[string]any{"name": "omitted", "rows": rows, "maxAgeSeconds": 3600},
+			map[string]any{"name": "invalid", "rows": rows, "maxAgeSeconds": 3600, "asOf": "not-a-date"},
+			map[string]any{"name": "future", "rows": rows, "maxAgeSeconds": 3600, "asOf": now.Add(time.Hour).Format(time.RFC3339)},
+			map[string]any{"name": "no policy", "rows": rows, "asOf": now.Format(time.RFC3339)},
+			map[string]any{"name": "fresh", "rows": rows, "maxAgeSeconds": 3600, "asOf": now.Add(-time.Minute).Format(time.RFC3339)},
+			map[string]any{"name": "stale", "rows": rows, "maxAgeSeconds": 3600, "asOf": now.Add(-2 * time.Hour).Format(time.RFC3339)},
+			map[string]any{"name": "failed"},
+			map[string]any{"name": "on receipt", "url": source.URL, "maxAgeSeconds": 3600},
+			map[string]any{"name": "invalid metadata", "url": source.URL + "/malformed", "maxAgeSeconds": 3600},
+		},
+	}, nil)
+	if err := e.Execute(ctx, testWorkflow(t, task.WorkflowID, task)); err != nil {
+		t.Fatal(err)
+	}
+	results, _ := task.GetOutput()["sources"].([]map[string]any)
+	if len(results) != 9 {
+		t.Fatalf("unexpected report sources: %+v", task.GetOutput())
+	}
+	for i, want := range []string{"unknown", "unknown", "unknown", "unknown", "fresh", "stale", "unknown", "fresh", "unknown"} {
+		if results[i]["freshness"] != want {
+			t.Errorf("source %v freshness = %v, want %v", results[i]["name"], results[i]["freshness"], want)
+		}
+		if i != 6 && results[i]["stale"] != (want == "stale") {
+			t.Errorf("source %v unexpectedly changed stale flag: %v", results[i]["name"], results[i]["stale"])
+		}
+	}
+}

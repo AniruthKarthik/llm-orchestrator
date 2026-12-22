@@ -92,6 +92,7 @@ type driveParams struct {
 	BaseURL         string
 	Query           string
 	PageSize        int
+	PageToken       string
 	Name            string
 	ParentID        string
 	DriveFileID     string
@@ -110,7 +111,7 @@ func parseDriveBaseURL(raw string) (string, error) {
 	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
 		return "", fmt.Errorf("%w: invalid drive baseUrl", ErrNotApplied)
 	}
-	if u.String() != defaultDriveBaseURL && !(u.Scheme == "http" && isLocalLoopback(u.Hostname())) {
+	if u.String() != defaultDriveBaseURL && (u.Scheme != "http" || !isLocalLoopback(u.Hostname())) {
 		return "", fmt.Errorf("%w: drive baseUrl override must be loopback HTTP or %s", ErrNotApplied, defaultDriveBaseURL)
 	}
 	return raw, nil
@@ -154,6 +155,14 @@ func parseDriveParams(input map[string]any, operation, workspace string) (driveP
 	}
 
 	switch operation {
+	case "drive.search":
+		if raw, exists := input["pageToken"]; exists && raw != nil {
+			token, ok := raw.(string)
+			if !ok || len(token) > 4096 || strings.ContainsAny(token, "\r\n\x00") {
+				return p, fmt.Errorf("%w: invalid drive pageToken", ErrNotApplied)
+			}
+			p.PageToken = token
+		}
 	case "drive.mkdir":
 		if p.Name == "" || len(p.Name) > 255 || strings.ContainsAny(p.Name, "\\/\r\n\x00") {
 			return p, fmt.Errorf("%w: valid folder name is required", ErrNotApplied)
@@ -251,7 +260,9 @@ func (w driveWorker) doJSON(ctx context.Context, execCtx *ExecutionContext, task
 		}
 		return nil, fmt.Errorf("drive transport failure: %s", msg)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxDriveJSONBytes+1))
 	if err != nil || len(raw) > maxDriveJSONBytes {
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "google_drive", dest, "", "invalid or oversized drive response")
@@ -288,7 +299,10 @@ func (w driveWorker) doJSON(ctx context.Context, execCtx *ExecutionContext, task
 func (w driveWorker) execSearch(ctx context.Context, execCtx *ExecutionContext, task *core.Task, client *http.Client, token string, p driveParams) (map[string]any, error) {
 	q := url.Values{}
 	q.Set("pageSize", strconv.Itoa(p.PageSize))
-	q.Set("fields", "files(id,name,mimeType,parents,size,md5Checksum,modifiedTime,version)")
+	q.Set("fields", "nextPageToken,files(id,name,mimeType,parents,size,md5Checksum,modifiedTime,version)")
+	if p.PageToken != "" {
+		q.Set("pageToken", p.PageToken)
+	}
 	if p.Query != "" {
 		q.Set("q", p.Query)
 	}
@@ -302,7 +316,11 @@ func (w driveWorker) execSearch(ctx context.Context, execCtx *ExecutionContext, 
 	}
 	files, _ := parsed["files"].([]any)
 	w.executor.emitInteropEvent(ctx, execCtx, events.ToolInvoked, task, "google_drive", "drive:search", "", "")
-	return map[string]any{"connectorId": p.ConnectorID, "files": files, "count": len(files)}, nil
+	result := map[string]any{"connectorId": p.ConnectorID, "files": files, "count": len(files)}
+	if next, ok := parsed["nextPageToken"].(string); ok && next != "" {
+		result["nextPageToken"] = next
+	}
+	return result, nil
 }
 
 func (w driveWorker) execMkdir(ctx context.Context, execCtx *ExecutionContext, task *core.Task, client *http.Client, token string, p driveParams) (map[string]any, error) {
@@ -436,7 +454,9 @@ func (w driveWorker) execDownload(ctx context.Context, execCtx *ExecutionContext
 	if err != nil {
 		return nil, fmt.Errorf("drive download transport failure: %s", strings.ReplaceAll(observer.RedactString(err.Error()), token, "[REDACTED]"))
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, driveHTTPError(resp.StatusCode, false)
 	}

@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
@@ -354,61 +353,30 @@ func (s *Server) validateTemplateConnections(ctx context.Context, role, callerID
 		if err != nil {
 			return fmt.Errorf("bound connector %q for alias %q not found in this workspace", connID, req.Alias)
 		}
-		if !canAccessConnector(role, callerID, grant) {
-			return fmt.Errorf("caller is not authorized to use delegated connector %q", connID)
-		}
-		if grant.Provider != req.Provider {
-			return fmt.Errorf("connector %q provider %q does not match required provider %q", connID, grant.Provider, req.Provider)
-		}
-		if req.GrantType != "" && grant.GrantType != req.GrantType {
-			return fmt.Errorf("connector %q grantType %q does not match required grantType %q", connID, grant.GrantType, req.GrantType)
-		}
-		health := s.connectorHealth(ctx, grant)
-		if health.ComputedStatus == store.ConnectorRevoked || health.ComputedStatus == store.ConnectorExpired {
-			return fmt.Errorf("connector %q is %s; reconnect or refresh before instantiating", connID, health.ComputedStatus)
-		}
-		missing := store.MissingScopes(req.Scopes, grant.GrantedScopes)
-		if len(missing) > 0 {
-			return fmt.Errorf("connector %q is missing required scopes for alias %q: %s", connID, req.Alias, strings.Join(missing, ", "))
+		if err := s.validateTemplateConnector(ctx, role, callerID, req, grant); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (s *Server) materializeTemplateCatalog(ctx context.Context, spec core.WorkflowTemplateSpec, actor string) error {
-	for _, sk := range spec.Skills {
-		existing, err := s.store.GetSkillVersion(ctx, sk.ID, 0)
-		if err == nil {
-			a, _ := json.Marshal(existing.Spec)
-			b, _ := json.Marshal(sk)
-			if string(a) == string(b) {
-				continue
-			}
-		}
-		sv, err := s.store.SaveSkillVersion(ctx, sk, actor)
-		if err != nil {
-			return err
-		}
-		if _, err := s.store.PublishSkillVersion(ctx, sv.ID, sv.Version); err != nil {
-			return err
-		}
+func (s *Server) validateTemplateConnector(ctx context.Context, role, callerID string, req core.TemplateConnectionRequirement, grant store.ConnectorGrant) error {
+	if !canAccessConnector(role, callerID, grant) {
+		return fmt.Errorf("caller is not authorized to use delegated connector %q", grant.ID)
 	}
-	for _, ag := range spec.Agents {
-		existing, err := s.store.GetAgentVersion(ctx, ag.ID, 0)
-		if err == nil {
-			a, _ := json.Marshal(existing.Spec)
-			b, _ := json.Marshal(ag)
-			if string(a) == string(b) {
-				continue
-			}
-		}
-		av, err := s.store.SaveAgentVersion(ctx, ag, actor)
-		if err != nil {
-			return err
-		}
-		if _, err := s.store.PublishAgentVersion(ctx, av.ID, av.Version); err != nil {
-			return err
-		}
+	if grant.Provider != req.Provider {
+		return fmt.Errorf("connector %q provider %q does not match required provider %q", grant.ID, grant.Provider, req.Provider)
+	}
+	if req.GrantType != "" && grant.GrantType != req.GrantType {
+		return fmt.Errorf("connector %q grantType %q does not match required grantType %q", grant.ID, grant.GrantType, req.GrantType)
+	}
+	health := s.connectorHealth(ctx, grant)
+	if health.ComputedStatus == store.ConnectorRevoked || health.ComputedStatus == store.ConnectorExpired {
+		return fmt.Errorf("connector %q is %s; reconnect or refresh before instantiating", grant.ID, health.ComputedStatus)
+	}
+	missing := store.MissingScopes(req.Scopes, grant.GrantedScopes)
+	if len(missing) > 0 {
+		return fmt.Errorf("connector %q is missing required scopes for alias %q: %s", grant.ID, req.Alias, strings.Join(missing, ", "))
 	}
 	return nil
 }
@@ -492,10 +460,6 @@ func (s *Server) handleTemplateInstantiate(w http.ResponseWriter, r *http.Reques
 	if actor == "" {
 		actor = "anonymous"
 	}
-	if err := s.materializeTemplateCatalog(ctx, tv.Spec, actor); err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
 	wfID := strings.TrimSpace(req.WorkflowID)
 	if wfID == "" {
 		wfID = "wf-" + core.NewID()
@@ -506,15 +470,11 @@ func (s *Server) handleTemplateInstantiate(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.store.SaveDefinition(ctx, def, false); err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
 	pinned := true
 	if req.Pinned != nil {
 		pinned = *req.Pinned
 	}
-	inst, err := s.store.SaveTemplateInstance(ctx, store.TemplateInstance{
+	inst, err := s.store.InstantiateTemplate(ctx, store.TemplateInstance{
 		ID:                 "ti-" + core.NewID(),
 		TemplateID:         tv.ID,
 		TemplateVersion:    tv.Version,
@@ -522,11 +482,8 @@ func (s *Server) handleTemplateInstantiate(w http.ResponseWriter, r *http.Reques
 		Pinned:             pinned,
 		ConnectionBindings: req.ConnectionBindings,
 		CreatedBy:          actor,
-	})
+	}, def)
 	if err != nil {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = s.store.DeleteWorkflow(cleanupCtx, def.Workflow.ID)
-		cancel()
 		s.writeStoreError(w, err)
 		return
 	}
@@ -593,10 +550,6 @@ func (s *Server) handleTemplateInstanceUpgrade(w http.ResponseWriter, r *http.Re
 	if actor == "" {
 		actor = "anonymous"
 	}
-	if err := s.materializeTemplateCatalog(ctx, tv.Spec, actor); err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
 	reservation, resErr := s.executor.Reserve(ctx, inst.WorkflowID)
 	if resErr != nil {
 		s.writeStoreError(w, resErr)
@@ -617,16 +570,13 @@ func (s *Server) handleTemplateInstanceUpgrade(w http.ResponseWriter, r *http.Re
 	if wfErr == nil {
 		def.Workflow.CreatedAt = existingWF.CreatedAt
 	}
-	if err := s.store.SaveDefinition(ctx, def, !errors.Is(wfErr, store.ErrNotFound)); err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	inst.TemplateVersion = tv.Version
-	inst.ConnectionBindings = mergedBindings
+	next := inst
+	next.TemplateVersion = tv.Version
+	next.ConnectionBindings = mergedBindings
 	if req.Pinned != nil {
-		inst.Pinned = *req.Pinned
+		next.Pinned = *req.Pinned
 	}
-	updated, err := s.store.SaveTemplateInstance(ctx, inst)
+	updated, err := s.store.UpgradeTemplate(ctx, inst, next, def, actor)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -647,13 +597,7 @@ func (s *Server) handleTemplateInstancePin(w http.ResponseWriter, r *http.Reques
 	if !decodeRequest(w, r, &req) {
 		return
 	}
-	inst, err := s.store.GetTemplateInstance(ctx, instID)
-	if err != nil {
-		s.writeStoreError(w, err)
-		return
-	}
-	inst.Pinned = req.Pinned
-	updated, err := s.store.SaveTemplateInstance(ctx, inst)
+	updated, err := s.store.SetTemplateInstancePinned(ctx, instID, req.Pinned)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return

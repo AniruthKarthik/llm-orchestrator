@@ -11,13 +11,11 @@ import (
 	"io"
 	"mime"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
@@ -30,7 +28,6 @@ const (
 	maxXLSXUncompressed = 16 << 20
 	maxXLSXEntryBytes   = 8 << 20
 	maxOCRPagedPDF      = 8
-	mediaCmdTimeout     = 30 * time.Second
 )
 
 var (
@@ -47,68 +44,6 @@ type extractedSheet struct {
 type extractedChunk struct {
 	Location string `json:"location"`
 	Text     string `json:"text"`
-}
-
-func runIsolatedMediaCmd(ctx context.Context, deadline time.Duration, maxOutputBytes int, setup func(scratch string) (name string, args []string, err error)) ([]byte, string, error) {
-	if deadline <= 0 {
-		deadline = mediaCmdTimeout
-	}
-	if maxOutputBytes <= 0 || maxOutputBytes > store.MaxFileBytes {
-		maxOutputBytes = 4 << 20
-	}
-	scratch, err := os.MkdirTemp("", "orch-media-*")
-	if err != nil {
-		return nil, "", err
-	}
-	defer os.RemoveAll(scratch)
-
-	name, args, err := setup(scratch)
-	if err != nil {
-		return nil, scratch, err
-	}
-	runCtx, cancel := context.WithTimeout(ctx, deadline)
-	defer cancel()
-	cmd := exec.CommandContext(runCtx, name, args...)
-	cmd.Dir = scratch
-	cmd.Env = []string{
-		"PATH=/usr/bin:/bin",
-		"HOME=" + scratch,
-		"TMPDIR=" + scratch,
-	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, "", err
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &limitedWriter{w: &stderr, remaining: 4096}
-	if err := cmd.Start(); err != nil {
-		return nil, "", err
-	}
-	out, readErr := io.ReadAll(io.LimitReader(stdout, int64(maxOutputBytes)+1))
-	if len(out) > maxOutputBytes {
-		_ = stdout.Close()
-		cancel()
-		_ = cmd.Wait()
-		return nil, "", fmt.Errorf("%w: tool output exceeded %d bytes", ErrNotApplied, maxOutputBytes)
-	}
-	waitErr := cmd.Wait()
-	if readErr != nil {
-		return nil, "", readErr
-	}
-	if runCtx.Err() != nil {
-		return nil, "", runCtx.Err()
-	}
-	if waitErr != nil {
-		return nil, "", fmt.Errorf("%s failed: %w (%s)", filepath.Base(name), waitErr, observer.RedactString(strings.TrimSpace(stderr.String())))
-	}
-	return out, "", nil
 }
 
 // narrowKnowledgePolicy enforces that derived knowledge items keep the same or narrower
@@ -165,7 +100,7 @@ func narrowKnowledgePolicy(ctx context.Context, s store.Store, parentDocID strin
 	return members, roles, connectorID, nil
 }
 
-func indexDerivedKnowledge(ctx context.Context, e *Executor, input map[string]any, sourceType, sourceID, title, revision string, chunks []extractedChunk) (map[string]any, error) {
+func indexDerivedKnowledge(ctx context.Context, e *Executor, input map[string]any, sourceType, sourceID, title, revision string, source core.FileHandle, chunks []extractedChunk) (map[string]any, error) {
 	if enabled, _ := input["indexToKnowledge"].(bool); !enabled {
 		return nil, nil
 	}
@@ -213,6 +148,7 @@ func indexDerivedKnowledge(ctx context.Context, e *Executor, input map[string]an
 		AllowedMembers: members,
 		AllowedRoles:   roles,
 		Status:         store.KnowledgeStatusActive,
+		Provenance:     &store.KnowledgeProvenance{ParentID: parentDocID, File: &source},
 	}, storeChunks)
 	if err != nil {
 		return nil, fmt.Errorf("%w: index derived knowledge: %v", ErrNotApplied, err)
@@ -317,7 +253,9 @@ func readZipEntryBounded(f *zip.File, total *int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rc.Close()
+	defer func() {
+		_ = rc.Close()
+	}()
 	data, err := io.ReadAll(io.LimitReader(rc, maxXLSXEntryBytes+1))
 	if err != nil {
 		return nil, err
@@ -769,7 +707,7 @@ func extractPDFPages(ctx context.Context, data []byte) ([]extractedChunk, error)
 	if !bytes.HasPrefix(data, []byte("%PDF-")) {
 		return nil, fmt.Errorf("%w: invalid PDF signature", ErrNotApplied)
 	}
-	out, _, err := runIsolatedMediaCmd(ctx, mediaCmdTimeout, 4<<20, func(scratch string) (string, []string, error) {
+	out, err := runIsolatedMediaCmd(ctx, 4<<20, func(scratch string) (string, []string, error) {
 		inPath := filepath.Join(scratch, "input.pdf")
 		if err := os.WriteFile(inPath, data, 0o600); err != nil {
 			return "", nil, err
@@ -811,7 +749,7 @@ func runOCRImage(ctx context.Context, data []byte, mediaType, lang string) (stri
 	if canonMIME == "image/jpeg" {
 		ext = ".jpg"
 	}
-	out, _, err := runIsolatedMediaCmd(ctx, mediaCmdTimeout, 2<<20, func(scratch string) (string, []string, error) {
+	out, err := runIsolatedMediaCmd(ctx, 2<<20, func(scratch string) (string, []string, error) {
 		inPath := filepath.Join(scratch, "input"+ext)
 		if err := os.WriteFile(inPath, data, 0o600); err != nil {
 			return "", nil, err
@@ -835,17 +773,18 @@ func runOCRPDF(ctx context.Context, data []byte, lang string, maxPages int) ([]e
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(scratch)
+	defer func() {
+		_ = os.RemoveAll(scratch)
+	}()
 	inPath := filepath.Join(scratch, "input.pdf")
 	if err := os.WriteFile(inPath, data, 0o600); err != nil {
 		return nil, err
 	}
 	runCtx, cancel := context.WithTimeout(ctx, mediaCmdTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, "pdftoppm", "-png", "-r", "150", "-l", strconv.Itoa(maxPages), inPath, filepath.Join(scratch, "page"))
-	cmd.Dir = scratch
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + scratch, "TMPDIR=" + scratch}
-	if err := cmd.Run(); err != nil {
+	_, err = runMediaCommand(runCtx, scratch, 4096, "pdftoppm",
+		"-png", "-scale-to", strconv.Itoa(core.MaxImageDimension), "-l", strconv.Itoa(maxPages), inPath, filepath.Join(scratch, "page"))
+	if err != nil {
 		return nil, fmt.Errorf("%w: PDF rasterization for OCR failed: %v", ErrNotApplied, err)
 	}
 	entries, err := os.ReadDir(scratch)
@@ -858,14 +797,17 @@ func runOCRPDF(ctx context.Context, data []byte, lang string, maxPages int) ([]e
 			imgs = append(imgs, entry.Name())
 		}
 	}
+	if len(imgs) > maxPages {
+		return nil, fmt.Errorf("%w: PDF rasterization exceeded %d pages", ErrNotApplied, maxPages)
+	}
 	sort.Strings(imgs)
 	var chunks []extractedChunk
 	for i, imgName := range imgs {
-		raw, err := os.ReadFile(filepath.Join(scratch, imgName))
+		raw, err := readMediaFile(scratch, imgName, core.MaxImageFileBytes)
 		if err != nil {
-			continue
+			return nil, err
 		}
-		txt, err := runOCRImage(ctx, raw, "image/png", lang)
+		txt, err := runOCRImage(runCtx, raw, "image/png", lang)
 		if err != nil {
 			return nil, err
 		}
@@ -1073,14 +1015,15 @@ func (w documentExtractWorker) Execute(ctx context.Context, execCtx *ExecutionCo
 		derivedName = strings.TrimSuffix(rec.Name, filepath.Ext(rec.Name)) + "-extracted.json"
 	}
 	derived, err := w.executor.store.PutFile(ctx, store.FileRecord{
-		Handle:    core.FileHandle{ID: "doc-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
-		Name:      filepath.Base(derivedName),
-		MediaType: "application/json",
-		Data:      rawJSON,
-		CreatedBy: actor,
-		RunID:     task.RunID,
-		TaskID:    task.ID,
-		ExpiresAt: time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour),
+		Handle:     core.FileHandle{ID: "doc-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
+		SourceFile: &rec.Handle,
+		Name:       filepath.Base(derivedName),
+		MediaType:  "application/json",
+		Data:       rawJSON,
+		CreatedBy:  actor,
+		RunID:      task.RunID,
+		TaskID:     task.ID,
+		ExpiresAt:  time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour),
 	}, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%w: store extracted document: %v", ErrOutcomeUncertain, err)
@@ -1097,7 +1040,7 @@ func (w documentExtractWorker) Execute(ctx context.Context, execCtx *ExecutionCo
 		"usedOcr":      usedOCR,
 		"externalRef":  fmt.Sprintf("%s@v%d", derived.Handle.ID, derived.Handle.Version),
 	}
-	if kRes, kErr := indexDerivedKnowledge(ctx, w.executor, task.Input, "file", derived.Handle.ID, rec.Name, fmt.Sprintf("v%d", derived.Handle.Version), chunks); kErr != nil {
+	if kRes, kErr := indexDerivedKnowledge(ctx, w.executor, task.Input, "file", derived.Handle.ID, rec.Name, fmt.Sprintf("v%d", derived.Handle.Version), rec.Handle, chunks); kErr != nil {
 		return nil, kErr
 	} else if kRes != nil {
 		res["knowledge"] = kRes
@@ -1160,14 +1103,15 @@ func (w documentOCRWorker) Execute(ctx context.Context, execCtx *ExecutionContex
 		derivedName = strings.TrimSuffix(rec.Name, filepath.Ext(rec.Name)) + "-ocr.txt"
 	}
 	derived, err := w.executor.store.PutFile(ctx, store.FileRecord{
-		Handle:    core.FileHandle{ID: "ocr-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
-		Name:      filepath.Base(derivedName),
-		MediaType: "text/plain",
-		Data:      []byte(fullText),
-		CreatedBy: actor,
-		RunID:     task.RunID,
-		TaskID:    task.ID,
-		ExpiresAt: time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour),
+		Handle:     core.FileHandle{ID: "ocr-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
+		SourceFile: &rec.Handle,
+		Name:       filepath.Base(derivedName),
+		MediaType:  "text/plain",
+		Data:       []byte(fullText),
+		CreatedBy:  actor,
+		RunID:      task.RunID,
+		TaskID:     task.ID,
+		ExpiresAt:  time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour),
 	}, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%w: store OCR output: %v", ErrOutcomeUncertain, err)
@@ -1183,7 +1127,7 @@ func (w documentOCRWorker) Execute(ctx context.Context, execCtx *ExecutionContex
 		"chunks":       chunks,
 		"externalRef":  fmt.Sprintf("%s@v%d", derived.Handle.ID, derived.Handle.Version),
 	}
-	if kRes, kErr := indexDerivedKnowledge(ctx, w.executor, task.Input, "file", derived.Handle.ID, rec.Name+" (OCR)", fmt.Sprintf("v%d", derived.Handle.Version), chunks); kErr != nil {
+	if kRes, kErr := indexDerivedKnowledge(ctx, w.executor, task.Input, "file", derived.Handle.ID, rec.Name+" (OCR)", fmt.Sprintf("v%d", derived.Handle.Version), rec.Handle, chunks); kErr != nil {
 		return nil, kErr
 	} else if kRes != nil {
 		res["knowledge"] = kRes
@@ -1272,14 +1216,15 @@ func (w documentConvertWorker) Execute(ctx context.Context, execCtx *ExecutionCo
 		derivedName = strings.TrimSuffix(rec.Name, filepath.Ext(rec.Name)) + ext
 	}
 	derived, err := w.executor.store.PutFile(ctx, store.FileRecord{
-		Handle:    core.FileHandle{ID: "cvt-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
-		Name:      filepath.Base(derivedName),
-		MediaType: outMIME,
-		Data:      outBytes,
-		CreatedBy: actor,
-		RunID:     task.RunID,
-		TaskID:    task.ID,
-		ExpiresAt: time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour),
+		Handle:     core.FileHandle{ID: "cvt-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
+		SourceFile: &rec.Handle,
+		Name:       filepath.Base(derivedName),
+		MediaType:  outMIME,
+		Data:       outBytes,
+		CreatedBy:  actor,
+		RunID:      task.RunID,
+		TaskID:     task.ID,
+		ExpiresAt:  time.Now().UTC().Add(time.Duration(days) * 24 * time.Hour),
 	}, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%w: store converted document: %v", ErrOutcomeUncertain, err)
@@ -1294,7 +1239,7 @@ func (w documentConvertWorker) Execute(ctx context.Context, execCtx *ExecutionCo
 		"targetFormat": targetFormat,
 		"externalRef":  fmt.Sprintf("%s@v%d", derived.Handle.ID, derived.Handle.Version),
 	}
-	if kRes, kErr := indexDerivedKnowledge(ctx, w.executor, task.Input, "file", derived.Handle.ID, derived.Name, fmt.Sprintf("v%d", derived.Handle.Version), chunks); kErr != nil {
+	if kRes, kErr := indexDerivedKnowledge(ctx, w.executor, task.Input, "file", derived.Handle.ID, derived.Name, fmt.Sprintf("v%d", derived.Handle.Version), rec.Handle, chunks); kErr != nil {
 		return nil, kErr
 	} else if kRes != nil {
 		res["knowledge"] = kRes

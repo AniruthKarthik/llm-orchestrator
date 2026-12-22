@@ -16,6 +16,10 @@ func (m *MemoryStore) SaveDefinition(ctx context.Context, def Definition, replac
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	return m.saveDefinitionLocked(def, replace)
+}
+
+func (m *MemoryStore) saveDefinitionLocked(def Definition, replace bool) error {
 	id := def.Workflow.ID
 	old, exists := m.workflows[id]
 	switch {

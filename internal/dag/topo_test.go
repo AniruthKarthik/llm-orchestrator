@@ -17,9 +17,15 @@ func TestTopologicalPlanner_BuildExecutionPlan(t *testing.T) {
 		t2 := core.NewTask("t2", wf.ID, "Task 2", "", nil, []string{"t1"})
 		t3 := core.NewTask("t3", wf.ID, "Task 3", "", nil, []string{"t2"})
 
-		wf.AddTask(t1)
-		wf.AddTask(t2)
-		wf.AddTask(t3)
+		if err := wf.AddTask(t1); err != nil {
+			t.Fatal(err)
+		}
+		if err := wf.AddTask(t2); err != nil {
+			t.Fatal(err)
+		}
+		if err := wf.AddTask(t3); err != nil {
+			t.Fatal(err)
+		}
 
 		plan, err := planner.BuildExecutionPlan(wf)
 		if err != nil {
@@ -49,9 +55,15 @@ func TestTopologicalPlanner_BuildExecutionPlan(t *testing.T) {
 		t2 := core.NewTask("t2", wf.ID, "Task 2", "", nil, nil)
 		t3 := core.NewTask("t3", wf.ID, "Task 3", "", nil, []string{"t1", "t2"})
 
-		wf.AddTask(t1)
-		wf.AddTask(t2)
-		wf.AddTask(t3)
+		if err := wf.AddTask(t1); err != nil {
+			t.Fatal(err)
+		}
+		if err := wf.AddTask(t2); err != nil {
+			t.Fatal(err)
+		}
+		if err := wf.AddTask(t3); err != nil {
+			t.Fatal(err)
+		}
 
 		plan, err := planner.BuildExecutionPlan(wf)
 		if err != nil {
@@ -80,11 +92,21 @@ func TestTopologicalPlanner_BuildExecutionPlan(t *testing.T) {
 		t4 := core.NewTask("t4", wf.ID, "Task 4", "", nil, []string{"t2", "t3"})
 		t5 := core.NewTask("t5", wf.ID, "Task 5", "", nil, nil)
 
-		wf.AddTask(t1)
-		wf.AddTask(t2)
-		wf.AddTask(t3)
-		wf.AddTask(t4)
-		wf.AddTask(t5)
+		if err := wf.AddTask(t1); err != nil {
+			t.Fatal(err)
+		}
+		if err := wf.AddTask(t2); err != nil {
+			t.Fatal(err)
+		}
+		if err := wf.AddTask(t3); err != nil {
+			t.Fatal(err)
+		}
+		if err := wf.AddTask(t4); err != nil {
+			t.Fatal(err)
+		}
+		if err := wf.AddTask(t5); err != nil {
+			t.Fatal(err)
+		}
 
 		plan, err := planner.BuildExecutionPlan(wf)
 		if err != nil {

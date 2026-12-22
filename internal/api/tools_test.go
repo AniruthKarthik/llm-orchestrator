@@ -1,6 +1,8 @@
 package api
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -56,8 +58,19 @@ func TestToolsAPIRBACAndValidation(t *testing.T) {
 		"allowedAgents":["analyst"]
 	}`
 	req(bKey, "PUT", "/tools/crm.get", managed, 403)
-	req("owner-key", "PUT", "/tools/crm.get", managed, 200)
-	req("owner-key", "PUT", "/credentials/crm-token", `{"scope":{"agentId":"analyst","provider":"crm.get","action":"tool.invoke"},"secret":"tok-abc","expiresAt":"2030-01-01T00:00:00Z"}`, 204)
+	configured := req("owner-key", "PUT", "/tools/crm.get", managed, 200)
+	var action struct{ ActionRevision string }
+	if err := json.Unmarshal(configured.Body.Bytes(), &action); err != nil || action.ActionRevision == "" {
+		t.Fatalf("tool revision missing: %v", err)
+	}
+	enroll := func(destination, revision string, want int) {
+		body := fmt.Sprintf(`{"scope":{"agentId":"analyst","provider":"crm.get","action":"tool.invoke","destination":%q,"actionRevision":%q},"secret":"tok-abc","expiresAt":"2030-01-01T00:00:00Z"}`, destination, revision)
+		req("owner-key", "PUT", "/credentials/crm-token", body, want)
+	}
+	enroll("", "", 400)
+	enroll("https://another.example.com", action.ActionRevision, 409)
+	enroll("https://api.example.com", "old", 409)
+	enroll("https://api.example.com", action.ActionRevision, 204)
 
 	listRes := req(rKey, "GET", "/tools", "", 200)
 	if strings.Contains(listRes.Body.String(), "tok-abc") || !strings.Contains(listRes.Body.String(), "crm.get") {

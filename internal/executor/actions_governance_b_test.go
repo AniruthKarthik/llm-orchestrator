@@ -50,8 +50,8 @@ func TestDescribeActionGovernanceK04ThroughB03AndRedaction(t *testing.T) {
 		},
 		{
 			name: "social.publish", taskName: "social.publish",
-			input:    map[string]any{"connectorId": "soc-1", "platform": "x", "surface": "post", "text": "Launch Bearer " + secret},
-			mutInput: map[string]any{"connectorId": "soc-1", "platform": "x", "surface": "post", "text": "Different post"},
+			input:    map[string]any{"connectorId": "soc-1", "baseUrl": "http://127.0.0.1:8080", "platform": "x", "surface": "post", "text": "Launch Bearer " + secret},
+			mutInput: map[string]any{"connectorId": "soc-1", "baseUrl": "http://127.0.0.1:8080", "platform": "x", "surface": "post", "text": "Different post"},
 			wantCat:  "message", wantDest: "social:x/post",
 		},
 	}
@@ -80,4 +80,3 @@ func TestDescribeActionGovernanceK04ThroughB03AndRedaction(t *testing.T) {
 		})
 	}
 }
-

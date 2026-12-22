@@ -3,6 +3,7 @@ package agents
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -105,10 +106,11 @@ type ProviderResolver interface {
 	Provider(context.Context, string, string, string) (providers.Provider, error)
 }
 
+// FinishUsage settles a dispatched generation with the usage it reported and its outcome.
+type FinishUsage func(ctx context.Context, usage providers.TokenUsage, callErr error) error
+
 type UsageBudgetHook interface {
-	Reserve(ctx context.Context, provider, model string, task *core.Task, req providers.GenerateRequest) (reservationID string, err error)
-	Settle(ctx context.Context, reservationID, provider, model string, usage providers.TokenUsage)
-	Release(ctx context.Context, reservationID string)
+	Reserve(ctx context.Context, provider, model string, task *core.Task, req *providers.GenerateRequest) (FinishUsage, error)
 }
 
 type ToolInvoker interface {
@@ -223,6 +225,12 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 		var resp *providers.GenerateResponse
 		var latency time.Duration
 		var totalUsage providers.TokenUsage
+		var receivedResponse bool
+		defer func() {
+			if receivedResponse {
+				e.publishUsage(ctx, task, agent, totalUsage, latency)
+			}
+		}()
 		const maxToolRounds = 5
 		for round := 0; round <= maxToolRounds; round++ {
 			if round > 0 && e.resolver != nil && task.Options != nil && task.Options.Credential != "" {
@@ -232,35 +240,42 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 				}
 				provider = rechecked
 			}
-			reservationID := ""
+			dispatch := req
+			var finishUsage FinishUsage
 			if e.budgetHook != nil {
-				reservationID, err = e.budgetHook.Reserve(ctx, agent.Provider, agent.Model, task, req)
+				finishUsage, err = e.budgetHook.Reserve(ctx, agent.Provider, agent.Model, task, &dispatch)
 				if err != nil {
 					return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: err}
 				}
 			}
 
 			started := time.Now()
-			resp, err = provider.Generate(ctx, req)
+			resp, err = provider.Generate(ctx, dispatch)
 			latency += time.Since(started)
-			if err != nil {
-				if e.budgetHook != nil && reservationID != "" {
-					e.budgetHook.Release(ctx, reservationID)
+			if err == nil && resp == nil {
+				err = &providers.GenerationFailure{Kind: providers.FailureResponse, Err: fmt.Errorf("provider %s returned no generation response", agent.Provider)}
+			}
+			var usage providers.TokenUsage
+			var reported interface{ ReportedUsage() providers.TokenUsage }
+			if resp != nil {
+				usage = resp.Usage
+			} else if errors.As(err, &reported) {
+				usage = reported.ReportedUsage()
+			}
+			if err == nil || usage != (providers.TokenUsage{}) {
+				receivedResponse = true
+				totalUsage.PromptTokens += usage.PromptTokens
+				totalUsage.CompletionTokens += usage.CompletionTokens
+				totalUsage.TotalTokens += usage.TotalTokens
+			}
+			if finishUsage != nil {
+				if finishErr := finishUsage(ctx, usage, err); finishErr != nil {
+					return nil, &providers.GenerationFailure{Kind: providers.FailureConfiguration, Err: errors.Join(err, finishErr)}
 				}
+			}
+			if err != nil {
 				return nil, fmt.Errorf("LLM generation failed: %w", err)
 			}
-			if resp == nil {
-				if e.budgetHook != nil && reservationID != "" {
-					e.budgetHook.Release(ctx, reservationID)
-				}
-				return nil, &providers.GenerationFailure{Kind: providers.FailureResponse, Err: fmt.Errorf("provider %s returned no generation response", agent.Provider)}
-			}
-			if e.budgetHook != nil && reservationID != "" {
-				e.budgetHook.Settle(ctx, reservationID, agent.Provider, agent.Model, resp.Usage)
-			}
-			totalUsage.PromptTokens += resp.Usage.PromptTokens
-			totalUsage.CompletionTokens += resp.Usage.CompletionTokens
-			totalUsage.TotalTokens += resp.Usage.TotalTokens
 
 			if len(resp.ToolCalls) == 0 || e.toolInvoker == nil {
 				break
@@ -271,6 +286,9 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 			req.Messages = append(req.Messages, providers.Message{Role: "assistant", Content: resp.Content, ToolCalls: resp.ToolCalls})
 			for _, tc := range resp.ToolCalls {
 				toolResult, toolErr := e.toolInvoker.Invoke(ctx, agent.ID, task, tc.Name, tc.Arguments)
+				if errors.Is(toolErr, core.ErrActionOutcomeUncertain) || errors.Is(toolErr, core.ErrToolApprovalBlocked) {
+					return nil, toolErr
+				}
 				var serialized string
 				if toolErr != nil {
 					b, _ := json.Marshal(map[string]any{"error": toolErr.Error()})
@@ -285,42 +303,6 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 				req.Messages = append(req.Messages, providers.Message{Role: "tool", ToolCallID: tc.ID, Content: serialized})
 			}
 		}
-		resp.Usage = totalUsage
-
-		// Publish token usage
-		if e.eventSink != nil || e.eventBus != nil {
-			event := events.Event{
-				Type:       events.TaskTokenUsage,
-				WorkflowID: task.WorkflowID,
-				RunID:      task.RunID,
-				TaskID:     task.ID,
-				Timestamp:  time.Now(),
-				Payload: map[string]any{
-					"model":             agent.Model,
-					"provider":          agent.Provider,
-					"latency_ms":        float64(latency) / float64(time.Millisecond),
-					"prompt_tokens":     resp.Usage.PromptTokens,
-					"completion_tokens": resp.Usage.CompletionTokens,
-					"total_tokens":      resp.Usage.TotalTokens,
-					"attempt":           task.Attempt,
-				},
-			}
-			if e.workspaceID != "" {
-				event.Payload["workspace_id"] = e.workspaceID
-			}
-			if e.actor != "" {
-				event.Payload["actor"] = e.actor
-			}
-			if index, ok := task.Input["iteration_index"]; ok {
-				event.Payload["iteration"] = index
-			}
-			if e.eventSink != nil {
-				e.eventSink(ctx, event)
-			} else {
-				e.eventBus.Publish(event)
-			}
-		}
-
 		result := map[string]any{
 			"status": "success",
 			"agent":  agent.Name,
@@ -367,4 +349,39 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 	}
 
 	return nil, fmt.Errorf("agent %s has no provider configured", agent.ID)
+}
+
+func (e *AgentExecutor) publishUsage(ctx context.Context, task *core.Task, agent *Agent, usage providers.TokenUsage, latency time.Duration) {
+	if e.eventSink != nil || e.eventBus != nil {
+		event := events.Event{
+			Type:       events.TaskTokenUsage,
+			WorkflowID: task.WorkflowID,
+			RunID:      task.RunID,
+			TaskID:     task.ID,
+			Timestamp:  time.Now(),
+			Payload: map[string]any{
+				"model":             agent.Model,
+				"provider":          agent.Provider,
+				"latency_ms":        float64(latency) / float64(time.Millisecond),
+				"prompt_tokens":     usage.PromptTokens,
+				"completion_tokens": usage.CompletionTokens,
+				"total_tokens":      usage.TotalTokens,
+				"attempt":           task.Attempt,
+			},
+		}
+		if e.workspaceID != "" {
+			event.Payload["workspace_id"] = e.workspaceID
+		}
+		if e.actor != "" {
+			event.Payload["actor"] = e.actor
+		}
+		if index, ok := task.Input["iteration_index"]; ok {
+			event.Payload["iteration"] = index
+		}
+		if e.eventSink != nil {
+			e.eventSink(ctx, event)
+		} else {
+			e.eventBus.Publish(event)
+		}
+	}
 }

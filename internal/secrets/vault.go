@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"strings"
 	"time"
 
@@ -22,9 +23,11 @@ import (
 var ErrDenied = errors.New("credential unavailable for this operation")
 
 type Scope struct {
-	AgentID  string `json:"agentId"`
-	Provider string `json:"provider"`
-	Action   string `json:"action"`
+	AgentID        string `json:"agentId"`
+	Provider       string `json:"provider"`
+	Action         string `json:"action"`
+	Destination    string `json:"destination,omitempty"`
+	ActionRevision string `json:"actionRevision,omitempty"`
 }
 
 type grant struct {
@@ -59,11 +62,12 @@ func (v *Vault) binding(id string) []byte {
 }
 
 type OAuthTokenBundle struct {
-	AccessToken  string    `json:"accessToken"`
-	RefreshToken string    `json:"refreshToken,omitempty"`
-	TokenType    string    `json:"tokenType,omitempty"`
-	ExpiresAt    time.Time `json:"expiresAt,omitempty"`
-	Scopes       []string  `json:"scopes,omitempty"`
+	AccessToken      string            `json:"accessToken"`
+	RefreshToken     string            `json:"refreshToken,omitempty"`
+	TokenType        string            `json:"tokenType,omitempty"`
+	ExpiresAt        time.Time         `json:"expiresAt,omitempty"`
+	Scopes           []string          `json:"scopes,omitempty"`
+	MailDestinations map[string]string `json:"mailDestinations,omitempty"`
 }
 
 type connectorGrantEnvelope struct {
@@ -72,35 +76,73 @@ type connectorGrantEnvelope struct {
 }
 
 func (v *Vault) Put(ctx context.Context, id string, scope Scope, secret string, expiry time.Time) error {
-	if scope.AgentID == "" || id == "" || len(secret) > 8192 || secret == "" || strings.ContainsAny(secret, " \r\n\t") || !expiry.After(time.Now()) {
+	record, err := v.sealGrant(id, scope, secret, expiry)
+	if err != nil {
+		return err
+	}
+	return v.db.PutCredential(ctx, record)
+}
+
+// EnrollToolSecret stores an owner-reviewed tool grant only for the current action revision.
+func (v *Vault) EnrollToolSecret(ctx context.Context, id string, scope Scope, secret string, expiry time.Time) error {
+	if scope.Action != "tool.invoke" || scope.ActionRevision == "" || scope.Destination == "" {
 		return ErrDenied
+	}
+	action, err := v.db.GetToolAction(ctx, scope.Provider)
+	if err != nil {
+		return err
+	}
+	target, err := url.Parse(action.BaseURL)
+	if err != nil || action.CredentialID != id || action.ActionRevision != scope.ActionRevision ||
+		store.HTTPOrigin(target) != scope.Destination {
+		return store.ErrConflict
+	}
+	record, err := v.sealGrant(id, scope, secret, expiry)
+	if err != nil {
+		return err
+	}
+	return v.db.EnrollToolCredential(ctx, action.Name, scope.ActionRevision, record)
+}
+
+func (v *Vault) sealGrant(id string, scope Scope, secret string, expiry time.Time) (store.CredentialRecord, error) {
+	if scope.AgentID == "" || id == "" || len(secret) > 8192 || secret == "" || strings.ContainsAny(secret, " \r\n\t") || !expiry.After(time.Now()) {
+		return store.CredentialRecord{}, ErrDenied
 	}
 	switch scope.Action {
 	case "generate":
 		if scope.Provider != "local" {
 			if _, err := Adapter(scope.Provider, secret); err != nil {
-				return err
+				return store.CredentialRecord{}, err
 			}
 		}
 	case "tool.invoke", "connector.client":
 		if scope.Provider == "" || len(scope.Provider) > 128 || strings.ContainsAny(scope.Provider, " \r\n\t") {
-			return ErrDenied
+			return store.CredentialRecord{}, ErrDenied
 		}
 	default:
-		return ErrDenied
+		return store.CredentialRecord{}, ErrDenied
 	}
 	data, err := json.Marshal(grant{scope, secret, expiry})
 	if err != nil {
-		return ErrDenied
+		return store.CredentialRecord{}, ErrDenied
 	}
 	encrypted := v.aead.Seal(nil, nil, data, v.binding(id))
-	return v.db.PutCredential(ctx, store.CredentialRecord{ID: id, Ciphertext: encrypted})
+	return store.CredentialRecord{ID: id, Ciphertext: encrypted}, nil
 }
 
 // PutConnectorGrant seals an OAuth token bundle bound to workspace, owner scope, and provider.
 func (v *Vault) PutConnectorGrant(ctx context.Context, id, ownerMemberID, provider string, bundle OAuthTokenBundle) error {
+	record, err := v.SealConnectorGrant(id, ownerMemberID, provider, bundle)
+	if err != nil {
+		return err
+	}
+	return v.db.PutCredential(ctx, record)
+}
+
+// SealConnectorGrant prepares a credential for atomic storage with its connector.
+func (v *Vault) SealConnectorGrant(id, ownerMemberID, provider string, bundle OAuthTokenBundle) (store.CredentialRecord, error) {
 	if id == "" || provider == "" || bundle.AccessToken == "" {
-		return ErrDenied
+		return store.CredentialRecord{}, ErrDenied
 	}
 	ownerScope := ownerMemberID
 	if ownerScope == "" {
@@ -112,10 +154,10 @@ func (v *Vault) PutConnectorGrant(ctx context.Context, id, ownerMemberID, provid
 	}
 	data, err := json.Marshal(env)
 	if err != nil {
-		return ErrDenied
+		return store.CredentialRecord{}, ErrDenied
 	}
 	encrypted := v.aead.Seal(nil, nil, data, v.binding(id))
-	return v.db.PutCredential(ctx, store.CredentialRecord{ID: id, Ciphertext: encrypted})
+	return store.CredentialRecord{ID: id, Ciphertext: encrypted}, nil
 }
 
 // ResolveConnectorGrant decrypts an OAuth token bundle strictly bound to workspace, owner scope, and provider.
@@ -137,7 +179,8 @@ func (v *Vault) ResolveConnectorGrant(ctx context.Context, id, ownerMemberID, pr
 	}
 	want := Scope{AgentID: ownerScope, Provider: provider, Action: "connector.oauth"}
 	var env connectorGrantEnvelope
-	if json.Unmarshal(data, &env) != nil || env.Scope != want || env.Bundle.AccessToken == "" {
+	if json.Unmarshal(data, &env) != nil || env.Scope != want || env.Bundle.AccessToken == "" ||
+		!store.AppConnectorTokenAllowed(ctx, id, env.Bundle.Scopes) {
 		return OAuthTokenBundle{}, ErrDenied
 	}
 	return env.Bundle, nil
@@ -148,9 +191,14 @@ func (v *Vault) ResolveConnectorClientSecret(ctx context.Context, id, connectorI
 	return v.resolve(ctx, id, Scope{AgentID: "connector:" + connectorID, Provider: provider, Action: "connector.client"})
 }
 
-// ResolveToolSecret resolves a credential strictly scoped to (workspace, agentID, toolName, "tool.invoke").
-func (v *Vault) ResolveToolSecret(ctx context.Context, id, agentID, toolName string) (string, error) {
-	return v.resolve(ctx, id, Scope{AgentID: agentID, Provider: toolName, Action: "tool.invoke"})
+// ResolveBoundToolSecret requires the destination and exact registered action revision.
+func (v *Vault) ResolveBoundToolSecret(ctx context.Context, id, agentID, toolName, destination, revision string) (string, error) {
+	if destination == "" || revision == "" {
+		return "", ErrDenied
+	}
+	return v.resolve(ctx, id, Scope{
+		AgentID: agentID, Provider: toolName, Action: "tool.invoke", Destination: destination, ActionRevision: revision,
+	})
 }
 
 // ResolveModelSecret resolves a model credential strictly scoped to (workspace, agentID, provider, "generate").
@@ -204,7 +252,7 @@ func (v *Vault) resolve(ctx context.Context, id string, scope Scope) (string, er
 
 // Provider resolves a grant at each attempt. Only the adapter receives the key.
 func (v *Vault) Provider(ctx context.Context, id, agentID, provider string) (providers.Provider, error) {
-	secret, err := v.resolve(ctx, id, Scope{agentID, provider, "generate"})
+	secret, err := v.resolve(ctx, id, Scope{AgentID: agentID, Provider: provider, Action: "generate"})
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +299,7 @@ func (e *redactedError) Unwrap() error {
 	var gf *providers.GenerationFailure
 	if errors.As(e.err, &gf) {
 		msg := strings.ReplaceAll(gf.Error(), e.secret, "[REDACTED]")
-		var inner error = errors.New(msg)
+		var inner = errors.New(msg)
 		if errors.Is(e.err, context.Canceled) {
 			inner = context.Canceled
 		} else if errors.Is(e.err, context.DeadlineExceeded) {
@@ -270,7 +318,10 @@ func (e *redactedError) Unwrap() error {
 func (p *scopedProvider) Generate(ctx context.Context, req providers.GenerateRequest) (*providers.GenerateResponse, error) {
 	result, err := p.Provider.Generate(ctx, req)
 	if err != nil {
-		return nil, &redactedError{err, p.secret}
+		if result != nil {
+			result = &providers.GenerateResponse{Usage: result.Usage}
+		}
+		return result, &redactedError{err, p.secret}
 	}
 	data, err := json.Marshal(result)
 	if err != nil || strings.Contains(string(data), p.secret) {

@@ -19,7 +19,7 @@ import (
 
 const postgresTestMigrations = "../../migrations"
 
-func postgresTestSchema(t *testing.T) string {
+func postgresTestSchema(t testing.TB) string {
 	t.Helper()
 	connString := os.Getenv("TEST_DB_URL")
 	if connString == "" {
@@ -250,8 +250,8 @@ func TestPostgresArtifactMigrations(t *testing.T) {
 			}
 			mustMigrate(t, m.Up())
 			version, dirty, err := m.Version()
-			if err != nil || version != 36 || dirty {
-				t.Fatalf("expected clean version 36, got %d, dirty=%v, err=%v", version, dirty, err)
+			if err != nil || version != 42 || dirty {
+				t.Fatalf("expected clean version 42, got %d, dirty=%v, err=%v", version, dirty, err)
 			}
 			if scenario.upgrade == nil {
 				seedLegacyTask(t, db)
@@ -480,5 +480,256 @@ func TestPostgresDurableRunsAndReconciliation(t *testing.T) {
 	next, err := s.ReadTrace(ctx, run.ID, page[1].ID, 2, false)
 	if err != nil || len(next) != 1 || !eventBefore(page[1], next[0]) {
 		t.Fatalf("trace cursor: %+v (%v)", next, err)
+	}
+}
+
+func TestPostgresEventTriggerEnrollmentMigration(t *testing.T) {
+	dsn := postgresTestSchema(t)
+	db, err := pgxpool.New(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m, err := migrate.New("file://"+postgresTestMigrations, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		sourceErr, dbErr := m.Close()
+		if err := errors.Join(sourceErr, dbErr); err != nil {
+			t.Error(err)
+		}
+	}()
+	mustMigrate(t, m.Migrate(36))
+	execPostgres(t, db, `INSERT INTO event_triggers (id,source,workflow_id,secret_ref,created_by,cursor)
+		VALUES ('legacy','webhook','workflow','secret-ref','owner','saved-cursor')`)
+	s := &PostgresStore{pool: db}
+	for range 2 {
+		mustMigrate(t, m.Migrate(37))
+		trigger, err := s.GetEventTrigger(t.Context(), "legacy")
+		if err != nil || trigger.ExecutionIdentity.MemberID != "" || trigger.CreatedBy != "owner" || trigger.Cursor != "saved-cursor" {
+			t.Fatalf("legacy trigger enrollment = %q, creator = %q, cursor = %q, err = %v", trigger.ExecutionIdentity.MemberID, trigger.CreatedBy, trigger.Cursor, err)
+		}
+		execPostgres(t, db, `UPDATE event_triggers SET execution_actor='owner', execution_actor_digest='owner' WHERE id='legacy'`)
+		mustMigrate(t, m.Migrate(36))
+	}
+}
+
+func TestPostgresScheduleEnrollmentMigration(t *testing.T) {
+	dsn := postgresTestSchema(t)
+	db, err := pgxpool.New(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m, err := migrate.New("file://"+postgresTestMigrations, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		sourceErr, dbErr := m.Close()
+		if err := errors.Join(sourceErr, dbErr); err != nil {
+			t.Error(err)
+		}
+	}()
+	mustMigrate(t, m.Migrate(37))
+	execPostgres(t, db, `INSERT INTO schedules (id,workflow_id,kind,created_by,poll_cursor)
+		VALUES ('legacy','workflow','interval','owner','saved-cursor')`)
+	execPostgres(t, db, `INSERT INTO schedule_deliveries (id,schedule_id,scheduled_for,run_id,status)
+		VALUES ('old-delivery','legacy',now(),'old-run','TRIGGERED')`)
+	s := &PostgresStore{pool: db}
+	for range 2 {
+		mustMigrate(t, m.Migrate(38))
+		schedule, err := s.GetSchedule(t.Context(), "legacy")
+		if err != nil || schedule.ExecutionIdentity.MemberID != "" || schedule.CreatedBy != "owner" || schedule.PollCursor != "saved-cursor" {
+			t.Fatalf("legacy schedule enrollment = %q, creator = %q, cursor = %q, err = %v", schedule.ExecutionIdentity.MemberID, schedule.CreatedBy, schedule.PollCursor, err)
+		}
+		pending, err := s.PendingScheduleDeliveries(t.Context(), "")
+		if err != nil || len(pending) != 0 {
+			t.Fatalf("legacy deliveries in recovery sweep = %+v, err = %v", pending, err)
+		}
+		mustMigrate(t, m.Migrate(37))
+	}
+}
+
+func TestPostgresAppReleaseBindingMigration(t *testing.T) {
+	dsn := postgresTestSchema(t)
+	db, err := pgxpool.New(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m, err := migrate.New("file://"+postgresTestMigrations, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		sourceErr, dbErr := m.Close()
+		if err := errors.Join(sourceErr, dbErr); err != nil {
+			t.Error(err)
+		}
+	}()
+	mustMigrate(t, m.Migrate(38))
+	execPostgres(t, db, `INSERT INTO template_versions (id, version, status, spec, checksum) VALUES
+		('plain', 1, 'PUBLISHED', '{"workflow":{"tasks":[{"id":"step","name":"file.create"}]}}', 'fixture'),
+		('bound', 1, 'PUBLISHED', '{"requiredConnections":[{"alias":"logs"}],"workflow":{"tasks":[{"id":"step","name":"file.create","connectionAlias":"logs"}]}}', 'fixture')`)
+	execPostgres(t, db, `INSERT INTO published_apps (slug,title,mode,template_id,token_digest)
+		VALUES ('legacy','Legacy','report','plain','fixture')`)
+	execPostgres(t, db, `INSERT INTO app_releases (slug,release_version,template_id,template_version,workflow_id) VALUES
+		('legacy',1,'plain',1,'plain-workflow'),('legacy',2,'bound',1,'bound-workflow'),('legacy',3,'missing',1,'missing-workflow')`)
+	s := &PostgresStore{pool: db}
+	for range 2 {
+		mustMigrate(t, m.Migrate(39))
+		releases, err := s.ListAppReleases(t.Context(), "legacy")
+		if err != nil || len(releases) != 3 {
+			t.Fatalf("legacy release count = %d, err = %v", len(releases), err)
+		}
+		if releases[0].ConnectionBindings == nil || len(releases[0].ConnectionBindings) != 0 ||
+			releases[1].ConnectionBindings != nil || releases[2].ConnectionBindings != nil {
+			t.Fatal("migration should enroll only the binding-free release")
+		}
+		mustMigrate(t, m.Migrate(38))
+	}
+}
+
+func TestPostgresToolActionRevisionMigration(t *testing.T) {
+	dsn := postgresTestSchema(t)
+	db, err := pgxpool.New(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m, err := migrate.New("file://"+postgresTestMigrations, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		sourceErr, dbErr := m.Close()
+		if err := errors.Join(sourceErr, dbErr); err != nil {
+			t.Error(err)
+		}
+	}()
+	mustMigrate(t, m.Migrate(39))
+	execPostgres(t, db, `INSERT INTO tool_actions (name,method,base_url,credential_id)
+		VALUES ('directory.read','GET','https://fixture.test','candidate')`)
+	s := &PostgresStore{pool: db}
+	for range 2 {
+		mustMigrate(t, m.Migrate(40))
+		tool, err := s.GetToolAction(t.Context(), "directory.read")
+		if err != nil || tool.ActionRevision == "" || tool.CredentialID != "candidate" {
+			t.Fatalf("revision = %q, credential reference = %q, err = %v", tool.ActionRevision, tool.CredentialID, err)
+		}
+		reapplied := m.Migrate(40)
+		if !errors.Is(reapplied, migrate.ErrNoChange) {
+			t.Fatalf("repeat migration: %v", reapplied)
+		}
+		unchanged, err := s.GetToolAction(t.Context(), "directory.read")
+		if err != nil || unchanged.ActionRevision != tool.ActionRevision {
+			t.Fatalf("revision changed during repeated migration: %q, err = %v", unchanged.ActionRevision, err)
+		}
+		original := CredentialRecord{ID: tool.CredentialID, Ciphertext: []byte("original fixture")}
+		if err := s.EnrollToolCredential(t.Context(), tool.Name, tool.ActionRevision, original); err != nil {
+			t.Fatal(err)
+		}
+		revised, err := s.PutToolAction(t.Context(), tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest := CredentialRecord{ID: tool.CredentialID, Ciphertext: []byte("current fixture")}
+		if err := s.EnrollToolCredential(t.Context(), tool.Name, revised.ActionRevision, latest); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.EnrollToolCredential(t.Context(), tool.Name, tool.ActionRevision, original); !errors.Is(err, ErrConflict) {
+			t.Fatalf("stale grant enrollment returned %v", err)
+		}
+		current, err := s.Credential(t.Context(), tool.CredentialID)
+		if err != nil || string(current.Ciphertext) != "current fixture" {
+			t.Fatalf("stale enrollment replaced the current credential, err = %v", err)
+		}
+		mustMigrate(t, m.Migrate(39))
+	}
+}
+
+func TestPostgresMailDestinationMigration(t *testing.T) {
+	dsn := postgresTestSchema(t)
+	db, err := pgxpool.New(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	m, err := migrate.New("file://"+postgresTestMigrations, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		sourceErr, dbErr := m.Close()
+		if err := errors.Join(sourceErr, dbErr); err != nil {
+			t.Error(err)
+		}
+	}()
+	mustMigrate(t, m.Migrate(40))
+	execPostgres(t, db, `INSERT INTO connector_grants (id,provider,grant_type,credential_id,status)
+		VALUES ('legacy-mail','imap_smtp','team','credential-fixture','CONNECTED')`)
+	s := &PostgresStore{pool: db}
+	for range 2 {
+		mustMigrate(t, m.Migrate(41))
+		grant, err := s.GetConnectorGrant(t.Context(), "legacy-mail")
+		if err != nil || grant.MailDestinations != nil || grant.CredentialID != "credential-fixture" {
+			t.Fatalf("legacy mail destination = %+v, credential ref = %q, err = %v", grant.MailDestinations, grant.CredentialID, err)
+		}
+		grant.AuthURL, grant.TokenURL, grant.ClientID = "https://fixture.test/auth", "https://fixture.test/token", "fixture"
+		grant.RequestedScopes = []string{"imap.read"}
+		grant.MailDestinations = map[string]string{"imap.poll": "imap://127.0.0.2:1143"}
+		if _, err := s.UpdateConnectorGrant(t.Context(), grant); err != nil {
+			t.Fatal(err)
+		}
+		enrolled, err := s.GetConnectorGrant(t.Context(), grant.ID)
+		if err != nil || enrolled.MailDestinations["imap.poll"] != "imap://127.0.0.2:1143" {
+			t.Fatalf("approved endpoint = %+v, err = %v", enrolled.MailDestinations, err)
+		}
+		mustMigrate(t, m.Migrate(40))
+	}
+}
+
+func TestPostgresKnowledgeProvenanceMigration(t *testing.T) {
+	dsn := postgresTestSchema(t)
+	pool, err := pgxpool.New(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	migration, err := migrate.New("file://"+postgresTestMigrations, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		sourceErr, databaseErr := migration.Close()
+		if err := errors.Join(sourceErr, databaseErr); err != nil {
+			t.Error(err)
+		}
+	}()
+	mustMigrate(t, migration.Migrate(41))
+	execPostgres(t, pool, `INSERT INTO knowledge_documents(id,source_type,source_id,title) VALUES ('legacy','manual','source','Legacy title');
+		INSERT INTO knowledge_chunks(id,document_id,chunk_index,text) VALUES ('legacy-chunk','legacy',0,'Legacy data');`)
+	db := &PostgresStore{pool: pool}
+	ctx := t.Context()
+	for range 2 {
+		mustMigrate(t, migration.Migrate(42))
+		docs, err := db.ListKnowledgeDocuments(ctx, "")
+		if err != nil || len(docs) != 1 || !docs[0].RequiresReindex {
+			t.Fatalf("legacy publication did not require reindexing: %+v (%v)", docs, err)
+		}
+		owner := KnowledgeQuery{Query: "legacy", Role: "owner", IncludeStale: true}
+		if _, err := db.GetKnowledgeDocument(ctx, "legacy", owner); !errors.Is(err, ErrKnowledgeAccess) {
+			t.Fatalf("legacy detail returned %v", err)
+		}
+		if hits, err := db.SearchKnowledge(ctx, owner); err != nil || len(hits) != 0 {
+			t.Fatalf("legacy chunks were exposed: %+v (%v)", hits, err)
+		}
+		doc, err := db.PutKnowledgeDocument(ctx, KnowledgeDocument{SourceType: "manual", SourceID: "source"}, ChunkKnowledgeText("Re-enrolled data", "section", 100))
+		if err != nil || doc.RequiresReindex || doc.ID != "legacy" {
+			t.Fatalf("re-enrolled publication = %+v (%v)", doc, err)
+		}
+		mustMigrate(t, migration.Migrate(41))
 	}
 }

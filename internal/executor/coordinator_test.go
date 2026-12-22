@@ -3,7 +3,6 @@ package executor
 import (
 	"context"
 	"crypto/rand"
-	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -55,7 +54,9 @@ func TestGoalCoordinationPostgresEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Close(ctx)
+	defer func() {
+		_ = admin.Close(ctx)
+	}()
 	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +78,7 @@ func TestGoalCoordinationPostgresEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() { release(); pg.Close() })
 
-	providers.Register(&coordExecFakeProvider{tokens: 60})
+	providers.Register(&coordExecFakeProvider{tokens: 360})
 	defer providers.Clear()
 
 	for _, pair := range [][2]string{{"pg-spec-a", "pg.alpha"}, {"pg-spec-b", "pg.beta"}} {
@@ -96,7 +97,7 @@ func TestGoalCoordinationPostgresEndToEnd(t *testing.T) {
 	plan, err := exec.StartGoal(WithActor(ctx, "op-pg"), GoalRequest{
 		Goal:                 "coordinate pg.alpha and pg.beta",
 		RequiredCapabilities: []string{"pg.alpha", "pg.beta"},
-		MaxTokens:            100,
+		MaxTokens:            360,
 		FailurePolicy:        core.FailurePolicyContinueOnFailure,
 	})
 	if err != nil {
@@ -170,6 +171,5 @@ func TestGoalCoordinationPostgresEndToEnd(t *testing.T) {
 	if !sawHandoffEvent {
 		t.Fatalf("expected HANDOFF_RECORDED in Postgres trace, got %d events", len(trace))
 	}
-	_ = fmt.Sprintf("%s", plan.RunID)
+	_ = plan.RunID
 }
-

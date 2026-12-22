@@ -118,8 +118,13 @@ func (w knowledgeWorker) Execute(ctx context.Context, execCtx *ExecutionContext,
 		revision, _ := task.Input["revision"].(string)
 		sourceURL, _ := task.Input["sourceUrl"].(string)
 		connectorID, _ := task.Input["connectorId"].(string)
+		provenance := &store.KnowledgeProvenance{}
 		chunks, err := buildKnowledgeChunks(task.Input, w.executor.store.WorkspaceID(), func(h core.FileHandle) (store.FileRecord, error) {
-			return w.executor.store.ReadFile(ctx, h)
+			rec, err := w.executor.store.ReadFile(ctx, h)
+			if err == nil {
+				provenance.File = &rec.Handle
+			}
+			return rec, err
 		})
 		if err != nil {
 			w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "knowledge", w.operation, "", observer.RedactString(err.Error()))
@@ -129,6 +134,7 @@ func (w knowledgeWorker) Execute(ctx context.Context, execCtx *ExecutionContext,
 			return nil, fmt.Errorf("%w: no indexable content extracted", ErrNotApplied)
 		}
 		parentDocID, _ := task.Input["parentDocumentId"].(string)
+		provenance.ParentID = parentDocID
 		allowedMembers, allowedRoles, connectorID, pErr := narrowKnowledgePolicy(
 			ctx, w.executor.store, parentDocID,
 			parseStringSliceInput(task.Input["allowedMembers"]),
@@ -149,6 +155,7 @@ func (w knowledgeWorker) Execute(ctx context.Context, execCtx *ExecutionContext,
 			AllowedMembers: allowedMembers,
 			AllowedRoles:   allowedRoles,
 			Status:         store.KnowledgeStatusActive,
+			Provenance:     provenance,
 		}, chunks)
 		if err != nil {
 			return nil, err

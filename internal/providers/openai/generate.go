@@ -26,7 +26,9 @@ func (p *OpenAIProvider) Generate(
 		return nil, providers.RequestFailure(ctx, fmt.Errorf("openai request failed: %w", err))
 	}
 
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != 200 {
 		return nil, providers.GenerationError(p.Name(), resp)
@@ -37,9 +39,6 @@ func (p *OpenAIProvider) Generate(
 		return nil, providers.DecodeFailure(ctx, fmt.Errorf("failed to decode openai response: %w", err))
 	}
 
-	if len(openaiResp.Choices) == 0 {
-		return nil, providers.GenerationError(p.Name(), resp)
-	}
 	mapped := mapGenerateResponse(openaiResp)
 	if len(mapped.ToolCalls) > 0 {
 		return mapped, nil

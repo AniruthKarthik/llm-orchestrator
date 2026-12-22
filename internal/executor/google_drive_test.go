@@ -55,8 +55,17 @@ func TestGoogleDriveSearchMkdirUploadDownloadPartialAndConflicts(t *testing.T) {
 			return
 		}
 
-		// Search
+		// Search returns the opaque cursor only when the partial fields request asks for it.
 		if r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files" {
+			q := r.URL.Query()
+			if q.Get("pageToken") == "second+/==" {
+				_, _ = w.Write([]byte(`{"files":[{"id":"drv-2","name":"other-report.txt","mimeType":"text/plain"}]}`))
+				return
+			}
+			if strings.Contains(q.Get("fields"), "nextPageToken") {
+				_, _ = w.Write([]byte(`{"nextPageToken":"second+/==","files":[{"id":"drv-1","name":"report.txt","mimeType":"text/plain"}]}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"files":[{"id":"drv-1","name":"report.txt","mimeType":"text/plain"}]}`))
 			return
 		}
@@ -140,6 +149,21 @@ func TestGoogleDriveSearchMkdirUploadDownloadPartialAndConflicts(t *testing.T) {
 		t.Fatalf("unexpected search output: %+v", srch.GetOutput())
 	}
 
+	cursor, _ := srch.GetOutput()["nextPageToken"].(string)
+	if cursor != "second+/==" {
+		t.Fatalf("first page did not return its continuation: %+v", srch.GetOutput())
+	}
+	follow := core.NewTask("s", "wf-srch-next", "drive.search", "", map[string]any{
+		"connectorId": "drv-ro", "query": "name contains 'report'", "pageToken": cursor, "baseUrl": srv.URL,
+	}, nil)
+	if err := exec.Execute(ctx, testWorkflow(t, "wf-srch-next", follow)); err != nil {
+		t.Fatalf("continuation failed: %v", err)
+	}
+	files, _ := follow.GetOutput()["files"].([]any)
+	if len(files) != 1 || files[0].(map[string]any)["id"] != "drv-2" || follow.GetOutput()["nextPageToken"] != nil {
+		t.Fatalf("unexpected final page: %+v", follow.GetOutput())
+	}
+
 	// 2. Readonly scope cannot mkdir; write scope can.
 	roMk := core.NewTask("m", "wf-ro-mk", "drive.mkdir", "", map[string]any{"connectorId": "drv-ro", "name": "Reports", "baseUrl": srv.URL}, nil)
 	if err := exec.Execute(ctx, testWorkflow(t, "wf-ro-mk", roMk)); err == nil {
@@ -153,7 +177,7 @@ func TestGoogleDriveSearchMkdirUploadDownloadPartialAndConflicts(t *testing.T) {
 	// 3. Upload workspace F05 file handle & verify duplicate retry uploads only once.
 	srcFile, err := s.PutFile(ctx, store.FileRecord{
 		Handle: core.FileHandle{WorkspaceID: s.WorkspaceID(), ID: "f-src"},
-		Name: "notes.txt", MediaType: "text/plain", CreatedBy: "owner",
+		Name:   "notes.txt", MediaType: "text/plain", CreatedBy: "owner",
 		ExpiresAt: time.Now().UTC().Add(24 * time.Hour), Data: []byte("upload-payload-bytes"),
 	}, 0)
 	if err != nil {

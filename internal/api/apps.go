@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
@@ -166,6 +166,15 @@ func (s *Server) handlePublishedApps(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		slug := strings.TrimSpace(req.Slug)
+		bindings, err := s.snapshotAppBindings(ctx, tv.Spec.RequiredConnections, inst.ConnectionBindings)
+		if err != nil {
+			if errors.Is(err, store.ErrUnavailable) {
+				s.writeStoreError(w, err)
+			} else {
+				writeError(w, http.StatusConflict, err.Error())
+			}
+			return
+		}
 		_, existingErr := s.store.GetPublishedApp(ctx, slug)
 		rawToken := ""
 		digest := ""
@@ -202,15 +211,16 @@ func (s *Server) handlePublishedApps(w http.ResponseWriter, r *http.Request) {
 				CreatedBy:   actor,
 			},
 			store.AppRelease{
-				Slug:            slug,
-				TemplateID:      inst.TemplateID,
-				TemplateVersion: inst.TemplateVersion,
-				WorkflowID:      inst.WorkflowID,
-				AllowedInputs:   allowedInputs,
-				AllowedOutputs:  cleanOuts,
-				AllowArtifacts:  allowArt,
-				AllowFiles:      allowFiles,
-				CreatedBy:       actor,
+				Slug:               slug,
+				TemplateID:         inst.TemplateID,
+				TemplateVersion:    inst.TemplateVersion,
+				WorkflowID:         inst.WorkflowID,
+				ConnectionBindings: bindings,
+				AllowedInputs:      allowedInputs,
+				AllowedOutputs:     cleanOuts,
+				AllowArtifacts:     allowArt,
+				AllowFiles:         allowFiles,
+				CreatedBy:          actor,
 			},
 		)
 		if err != nil {
@@ -378,14 +388,18 @@ func (s *Server) handleAppRuns(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "app release template version is not published")
 			return
 		}
-		var bindings map[string]string
-		if instances, lErr := s.store.ListTemplateInstances(ctx, rel.TemplateID); lErr == nil {
-			for _, inst := range instances {
-				if inst.WorkflowID == rel.WorkflowID {
-					bindings = inst.ConnectionBindings
-					break
-				}
+		if rel.ConnectionBindings == nil {
+			writeError(w, http.StatusConflict, "app release needs to be republished to verify its connection bindings")
+			return
+		}
+		bindings, err := s.appRunBindings(ctx, tv.Spec.RequiredConnections, rel.ConnectionBindings)
+		if err != nil {
+			if errors.Is(err, store.ErrUnavailable) {
+				s.writeStoreError(w, err)
+			} else {
+				writeError(w, http.StatusConflict, "an enrolled app connection is unavailable")
 			}
+			return
 		}
 		wfReq := templateSpecToWorkflowRequest(rel.WorkflowID, app.Title, tv.Spec, bindings)
 		def, err := makeDefinition(rel.WorkflowID, wfReq)
@@ -399,11 +413,6 @@ func (s *Server) handleAppRuns(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "app workflow is not executable")
 			return
 		}
-		curApp, curErr := s.store.GetPublishedApp(ctx, slug)
-		if curErr != nil || curApp.Status != store.AppStatusActive || curApp.ActiveVersion != rel.ReleaseVersion {
-			writeError(w, http.StatusConflict, "app release changed or was revoked before run admission")
-			return
-		}
 		runID := "app-" + core.NewID()
 		reservation, err := s.executor.ReserveExecution(s.ctx, wf.ID)
 		if err != nil {
@@ -411,19 +420,11 @@ func (s *Server) handleAppRuns(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		runCtx := executor.WithActor(executor.WithRunInput(ctx, runInput), "app:"+app.Slug)
-		run, err := reservation.PrepareRun(runCtx, runID, wf)
+		admission := store.RunAdmission{App: &store.AppAdmission{
+			Slug: app.Slug, ReleaseVersion: rel.ReleaseVersion, TokenDigest: app.TokenDigest, AppUpdatedAt: app.UpdatedAt,
+		}}
+		run, err := reservation.PrepareRunWithAdmission(runCtx, runID, wf, admission)
 		if err != nil {
-			reservation.Release()
-			s.writeStoreError(w, err)
-			return
-		}
-		if err := s.store.RecordAppRun(ctx, store.AppRun{RunID: run.ID, Slug: app.Slug, ReleaseVersion: rel.ReleaseVersion}); err != nil {
-			now := time.Now().UTC()
-			wfRec := store.WorkflowToRecord(wf)
-			wfRec.RunID, wfRec.Status, wfRec.FinishedAt = run.ID, store.RunCanceled, &now
-			pCtx, pCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = s.store.FinishRun(pCtx, wfRec, store.RunCanceled, "app run registration failed")
-			pCancel()
 			reservation.Release()
 			s.writeStoreError(w, err)
 			return
@@ -502,7 +503,7 @@ func filterArtifactForApp(art store.ArtifactRecord, allowedOutputs []string) (an
 	for _, name := range allowedOutputs {
 		allowSet[name] = true
 	}
-	var parsed any = art.Data
+	var parsed = art.Data
 	if s, ok := art.Data.(string); ok {
 		var tmp any
 		if json.Unmarshal([]byte(s), &tmp) == nil {
@@ -578,23 +579,39 @@ func collectArtifactFileHandles(v any, workspaceID string, out map[string]core.F
 	}
 }
 
+func (s *Server) appRunRelease(w http.ResponseWriter, r *http.Request, slug, runID string) (store.AppRelease, bool) {
+	if _, _, ok := s.authenticateApp(w, r, slug); !ok {
+		return store.AppRelease{}, false
+	}
+	run, err := s.store.GetAppRun(r.Context(), slug, runID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "run not found for this app")
+		} else {
+			s.writeStoreError(w, err)
+		}
+		return store.AppRelease{}, false
+	}
+	if run.ReleaseVersion < 1 {
+		writeError(w, http.StatusNotFound, "run release not found")
+		return store.AppRelease{}, false
+	}
+	release, err := s.store.GetAppRelease(r.Context(), slug, run.ReleaseVersion)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return store.AppRelease{}, false
+	}
+	return release, true
+}
+
 func (s *Server) handleAppRunDetail(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := r.Context()
 	slug := r.PathValue("slug")
 	runID := r.PathValue("runId")
-	_, rel, ok := s.authenticateApp(w, r, slug)
+	rel, ok := s.appRunRelease(w, r, slug, runID)
 	if !ok {
 		return
-	}
-	ar, err := s.store.GetAppRun(ctx, slug, runID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "run not found for this app")
-		return
-	}
-	// Use the release that created this run so policy stays consistent across rollbacks.
-	if runRel, rErr := s.store.GetAppRelease(ctx, slug, ar.ReleaseVersion); rErr == nil {
-		rel = runRel
 	}
 	detail, err := s.store.GetRun(ctx, runID)
 	if err != nil {
@@ -646,7 +663,7 @@ func (s *Server) handleAppRunDetail(w http.ResponseWriter, r *http.Request) {
 
 	resp := map[string]any{
 		"runId":          runID,
-		"releaseVersion": ar.ReleaseVersion,
+		"releaseVersion": rel.ReleaseVersion,
 		"status":         detail.Status,
 		"progress":       appRunProgress(detail.Tasks),
 		"outputs":        outputs,
@@ -663,17 +680,9 @@ func (s *Server) handleAppArtifactDownload(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := r.Context()
 	slug, runID, artID := r.PathValue("slug"), r.PathValue("runId"), r.PathValue("artifactId")
-	_, rel, ok := s.authenticateApp(w, r, slug)
+	rel, ok := s.appRunRelease(w, r, slug, runID)
 	if !ok {
 		return
-	}
-	ar, err := s.store.GetAppRun(ctx, slug, runID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "run not found for this app")
-		return
-	}
-	if runRel, rErr := s.store.GetAppRelease(ctx, slug, ar.ReleaseVersion); rErr == nil {
-		rel = runRel
 	}
 	if !rel.AllowArtifacts {
 		writeError(w, http.StatusForbidden, "artifact download is disabled for this app release")
@@ -718,17 +727,9 @@ func (s *Server) handleAppFileDownload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid file revision")
 		return
 	}
-	_, rel, ok := s.authenticateApp(w, r, slug)
+	rel, ok := s.appRunRelease(w, r, slug, runID)
 	if !ok {
 		return
-	}
-	ar, err := s.store.GetAppRun(ctx, slug, runID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "run not found for this app")
-		return
-	}
-	if runRel, rErr := s.store.GetAppRelease(ctx, slug, ar.ReleaseVersion); rErr == nil {
-		rel = runRel
 	}
 	if !rel.AllowFiles {
 		writeError(w, http.StatusForbidden, "file download is disabled for this app release")
@@ -767,4 +768,49 @@ func (s *Server) handleAppFileDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.Itoa(len(f.Data)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(f.Data)
+}
+
+func (s *Server) snapshotAppBindings(ctx context.Context, requirements []core.TemplateConnectionRequirement, instance map[string]string) (map[string]store.AppConnectionBinding, error) {
+	bindings := make(map[string]store.AppConnectionBinding, len(requirements))
+	for _, req := range requirements {
+		grant, err := s.resolveAppBinding(ctx, req, strings.TrimSpace(instance[req.Alias]))
+		if err != nil {
+			return nil, err
+		}
+		bindings[req.Alias] = store.AppConnectionBinding{
+			ConnectorID: grant.ID, CreatedAt: grant.CreatedAt, CredentialID: grant.CredentialID, Provider: grant.Provider,
+			RequiredScopes: slices.Clone(req.Scopes),
+		}
+	}
+	return bindings, nil
+}
+
+func (s *Server) appRunBindings(ctx context.Context, requirements []core.TemplateConnectionRequirement, release map[string]store.AppConnectionBinding) (map[string]string, error) {
+	bindings := make(map[string]string, len(requirements))
+	for _, req := range requirements {
+		binding := release[req.Alias]
+		grant, err := s.resolveAppBinding(ctx, req, binding.ConnectorID)
+		if err != nil {
+			return nil, err
+		}
+		if !binding.Matches(grant) {
+			return nil, store.ErrConflict
+		}
+		bindings[req.Alias] = binding.ConnectorID
+	}
+	return bindings, nil
+}
+
+func (s *Server) resolveAppBinding(ctx context.Context, req core.TemplateConnectionRequirement, id string) (store.ConnectorGrant, error) {
+	if id == "" {
+		return store.ConnectorGrant{}, fmt.Errorf("missing connection binding for %q", req.Alias)
+	}
+	grant, err := s.store.GetConnectorGrant(ctx, id)
+	if err != nil {
+		return store.ConnectorGrant{}, fmt.Errorf("load connection binding for %q: %w", req.Alias, err)
+	}
+	if err := s.validateTemplateConnector(ctx, "app", "", req, grant); err != nil {
+		return store.ConnectorGrant{}, err
+	}
+	return grant, nil
 }

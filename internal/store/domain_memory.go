@@ -18,6 +18,8 @@ import (
 
 const MaxMemoryDataBytes = 64 << 10
 
+var ErrMemoryExists = fmt.Errorf("%w: memory key in use", ErrConflict)
+
 type DomainMemoryStore interface {
 	PutMemory(ctx context.Context, rec core.MemoryRecord, expectedVersion int) (core.MemoryRecord, error)
 	GetMemory(ctx context.Context, id string) (core.MemoryRecord, error)
@@ -158,7 +160,7 @@ func (m *MemoryStore) PutMemory(ctx context.Context, rec core.MemoryRecord, expe
 	}
 	if expectedVersion == 0 {
 		if existing != nil && !isMemoryExpired(*existing, now) {
-			return core.MemoryRecord{}, fmt.Errorf("%w: memory record %s/%s already exists at version %d", ErrConflict, rec.Kind, rec.Key, existing.Version)
+			return core.MemoryRecord{}, fmt.Errorf("%w: memory record %s/%s already exists at version %d", ErrMemoryExists, rec.Kind, rec.Key, existing.Version)
 		}
 		if rec.ID == "" {
 			rec.ID = core.NewID()
@@ -300,7 +302,7 @@ func (s *PostgresStore) PutMemory(ctx context.Context, rec core.MemoryRecord, ex
 		exists := gErr == nil
 		if expectedVersion == 0 {
 			if exists && !isMemoryExpired(cur, now) {
-				return fmt.Errorf("%w: memory record %s/%s already exists at version %d", ErrConflict, rec.Kind, rec.Key, cur.Version)
+				return fmt.Errorf("%w: memory record %s/%s already exists at version %d", ErrMemoryExists, rec.Kind, rec.Key, cur.Version)
 			}
 			if !exists {
 				if rec.ID == "" {
@@ -309,8 +311,12 @@ func (s *PostgresStore) PutMemory(ctx context.Context, rec core.MemoryRecord, ex
 				saved, err = scanDomainMemory(tx.QueryRow(ctx, `INSERT INTO domain_memories
 					(id, scope, scope_id, kind, record_key, version, data, tags, provenance, dedupe_hash, created_at, updated_at, expires_at)
 					VALUES ($1,$2,$3,$4,$5,1,$6::jsonb,$7::jsonb,$8::jsonb,$9,$10,$10,$11)
+					ON CONFLICT (scope,scope_id,kind,record_key) DO NOTHING
 					RETURNING id, scope, scope_id, kind, record_key, version, data, tags, provenance, dedupe_hash, created_at, updated_at, expires_at`,
 					rec.ID, rec.Scope, rec.ScopeID, rec.Kind, rec.Key, dataRaw, tagsRaw, provRaw, rec.DedupeHash, now, rec.ExpiresAt), s.WorkspaceID())
+				if errors.Is(err, ErrNotFound) {
+					return ErrMemoryExists
+				}
 				return err
 			}
 			saved, err = scanDomainMemory(tx.QueryRow(ctx, `UPDATE domain_memories
@@ -413,4 +419,3 @@ func (s *PostgresStore) PruneExpiredMemories(ctx context.Context, now time.Time)
 	})
 	return n, err
 }
-

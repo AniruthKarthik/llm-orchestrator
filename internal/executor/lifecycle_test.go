@@ -41,12 +41,14 @@ func TestContinueOnFailureSkipsDescendants(t *testing.T) {
 			s := store.NewMemoryStore()
 			e := newLifecycleExecutor(s, nil)
 			failure := errors.New("fake provider failed")
-			e.registry.Register("work", testWorker(func(_ context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
+			if err := e.registry.Register("work", testWorker(func(_ context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
 				if task.ID == "bad" {
 					return nil, failure
 				}
 				return map[string]any{"response": task.ID}, nil
-			}))
+			})); err != nil {
+				t.Fatal(err)
+			}
 			wf := testWorkflow(t, "diamond",
 				core.NewTask("start", "diamond", "work", "", nil, nil),
 				core.NewTask("good", "diamond", "work", "", nil, []string{"start"}),
@@ -87,10 +89,12 @@ func TestApprovalRejectionAndStaleDecision(t *testing.T) {
 		waiting <- event.Payload["approvalId"].(string)
 	})
 	var calls atomic.Int32
-	e.registry.Register("work", testWorker(func(_ context.Context, _ *ExecutionContext, _ *core.Task) (map[string]any, error) {
+	if err := e.registry.Register("work", testWorker(func(_ context.Context, _ *ExecutionContext, _ *core.Task) (map[string]any, error) {
 		calls.Add(1)
 		return map[string]any{"ok": true}, nil
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 	start := func() <-chan error {
 		done := make(chan error, 1)
 		wf := testWorkflow(t, "approval", core.NewTask("task", "approval", "work", "", nil, nil).WithApproval(true))
@@ -142,7 +146,7 @@ func TestResumeRetainsCommittedTasksAndUsesLatestOutput(t *testing.T) {
 	s := store.NewMemoryStore()
 	e := newLifecycleExecutor(s, nil)
 	var rootCount, downstreamCount int
-	e.registry.Register("work", testWorker(func(_ context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
+	if err := e.registry.Register("work", testWorker(func(_ context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
 		if task.ID == "start" {
 			rootCount++
 			return map[string]any{"attempt": rootCount}, nil
@@ -153,7 +157,9 @@ func TestResumeRetainsCommittedTasksAndUsesLatestOutput(t *testing.T) {
 		}
 		deps := task.Input["dep_outputs"].(map[string]any)
 		return deps["start"].(map[string]any), nil
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 	wf := testWorkflow(t, "resume", core.NewTask("start", "resume", "work", "", nil, nil),
 		core.NewTask("end", "resume", "work", "", nil, []string{"start"}))
 	if err := e.Execute(context.Background(), wf); err == nil {
@@ -190,9 +196,11 @@ func (s completionFailureStore) CompleteTask(context.Context, store.TaskRecord, 
 func TestCompletionFailureProducesFailedTask(t *testing.T) {
 	s := completionFailureStore{store.NewMemoryStore()}
 	e := newLifecycleExecutor(s, nil)
-	e.registry.Register("work", testWorker(func(_ context.Context, _ *ExecutionContext, _ *core.Task) (map[string]any, error) {
+	if err := e.registry.Register("work", testWorker(func(_ context.Context, _ *ExecutionContext, _ *core.Task) (map[string]any, error) {
 		return map[string]any{"result": "draft"}, nil
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 	wf := testWorkflow(t, "atomic", core.NewTask("task", "atomic", "work", "", nil, nil))
 	if err := e.Execute(context.Background(), wf); err == nil {
 		t.Fatal("expected atomic completion to fail")

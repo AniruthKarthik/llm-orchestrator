@@ -31,49 +31,58 @@ const (
 )
 
 type ScheduleRecord struct {
-	ID              string         `json:"id"`
-	WorkflowID      string         `json:"workflowId"`
-	Name            string         `json:"name"`
-	Kind            string         `json:"kind"`
-	CronExpr        string         `json:"cronExpr,omitempty"`
-	IntervalSeconds int            `json:"intervalSeconds,omitempty"`
-	Timezone        string         `json:"timezone"`
-	Enabled         bool           `json:"enabled"`
-	MissedPolicy    string         `json:"missedPolicy"`
-	OverlapPolicy   string         `json:"overlapPolicy"`
-	Input           map[string]any `json:"input,omitempty"`
-	PollCursor      string         `json:"pollCursor,omitempty"`
-	NextRunAt       *time.Time     `json:"nextRunAt,omitempty"`
-	LastRunAt       *time.Time     `json:"lastRunAt,omitempty"`
-	LastStatus      string         `json:"lastStatus,omitempty"`
-	LastError       string         `json:"lastError,omitempty"`
-	CreatedBy       string         `json:"createdBy,omitempty"`
-	CreatedAt       time.Time      `json:"createdAt"`
-	UpdatedAt       time.Time      `json:"updatedAt"`
+	ID                string            `json:"id"`
+	WorkflowID        string            `json:"workflowId"`
+	Name              string            `json:"name"`
+	Kind              string            `json:"kind"`
+	CronExpr          string            `json:"cronExpr,omitempty"`
+	IntervalSeconds   int               `json:"intervalSeconds,omitempty"`
+	Timezone          string            `json:"timezone"`
+	Enabled           bool              `json:"enabled"`
+	MissedPolicy      string            `json:"missedPolicy"`
+	OverlapPolicy     string            `json:"overlapPolicy"`
+	Input             map[string]any    `json:"input,omitempty"`
+	PollCursor        string            `json:"pollCursor,omitempty"`
+	NextRunAt         *time.Time        `json:"nextRunAt,omitempty"`
+	LastRunAt         *time.Time        `json:"lastRunAt,omitempty"`
+	LastStatus        string            `json:"lastStatus,omitempty"`
+	LastError         string            `json:"lastError,omitempty"`
+	CreatedBy         string            `json:"createdBy,omitempty"`
+	CreatedAt         time.Time         `json:"createdAt"`
+	UpdatedAt         time.Time         `json:"updatedAt"`
+	ExecutionIdentity AdmissionIdentity `json:"-"`
+	KeepCadence       bool              `json:"-"`
 }
 
 type ScheduleStatePatch struct {
-	HasNextRun  bool
-	NextRunAt   *time.Time
-	LastRunAt   *time.Time
-	LastStatus  string
-	LastError   string
-	SetCursor   bool
-	PollCursor  string
-	HasEnabled  bool
-	Enabled     bool
+	HasNextRun bool
+	NextRunAt  *time.Time
+	LastRunAt  *time.Time
+	LastStatus string
+	LastError  string
+	SetCursor  bool
+	PollCursor string
+	HasEnabled bool
+	Enabled    bool
 }
 
 type ScheduleDelivery struct {
-	ID           string    `json:"id"`
-	ScheduleID   string    `json:"scheduleId"`
-	ScheduledFor time.Time `json:"scheduledFor"`
-	RunID        string    `json:"runId,omitempty"`
-	Status       string    `json:"status"`
-	Error        string    `json:"error,omitempty"`
-	CursorBefore string    `json:"cursorBefore,omitempty"`
-	CursorAfter  string    `json:"cursorAfter,omitempty"`
-	CreatedAt    time.Time `json:"createdAt"`
+	ID                string     `json:"id"`
+	ScheduleID        string     `json:"scheduleId"`
+	ScheduledFor      time.Time  `json:"scheduledFor"`
+	RunID             string     `json:"runId,omitempty"`
+	Status            string     `json:"status"`
+	Error             string     `json:"error,omitempty"`
+	CursorBefore      string     `json:"cursorBefore,omitempty"`
+	CursorAfter       string     `json:"cursorAfter,omitempty"`
+	CreatedAt         time.Time  `json:"createdAt"`
+	ScheduleUpdatedAt *time.Time `json:"-"`
+}
+
+type ScheduleAdmission struct {
+	Delivery          ScheduleDelivery
+	ScheduleUpdatedAt time.Time
+	ManualActor       *AdmissionIdentity
 }
 
 type ScheduleStore interface {
@@ -84,6 +93,9 @@ type ScheduleStore interface {
 	UpdateScheduleState(ctx context.Context, id string, patch ScheduleStatePatch) error
 	RecordScheduleDelivery(ctx context.Context, d ScheduleDelivery) (bool, error)
 	UpdateScheduleDelivery(ctx context.Context, id, runID, status, errMsg, cursorAfter string) error
+	GetScheduleDelivery(ctx context.Context, scheduleID string, slot time.Time) (ScheduleDelivery, error)
+	CommitScheduleOutcome(ctx context.Context, d ScheduleDelivery, updatedAt time.Time, next *time.Time) error
+	PendingScheduleDeliveries(ctx context.Context, scheduleID string) ([]ScheduleDelivery, error)
 	ListScheduleDeliveries(ctx context.Context, scheduleID string, limit int) ([]ScheduleDelivery, error)
 }
 
@@ -148,6 +160,7 @@ func validateSchedule(rec *ScheduleRecord) ([]byte, error) {
 }
 
 func cloneSchedule(rec ScheduleRecord) ScheduleRecord {
+	rec.KeepCadence = false
 	rec.NextRunAt = copyTime(rec.NextRunAt)
 	rec.LastRunAt = copyTime(rec.LastRunAt)
 	if rec.Input != nil {
@@ -172,6 +185,14 @@ func (m *MemoryStore) PutSchedule(ctx context.Context, rec ScheduleRecord) (Sche
 	if prev, ok := m.schedules[rec.ID]; ok {
 		rec.CreatedAt = prev.CreatedAt
 		rec.CreatedBy = prev.CreatedBy
+		if rec.KeepCadence && prev.NextRunAt != nil && rec.WorkflowID == prev.WorkflowID && rec.Kind == prev.Kind &&
+			rec.CronExpr == prev.CronExpr && rec.IntervalSeconds == prev.IntervalSeconds && rec.Timezone == prev.Timezone &&
+			rec.Enabled == prev.Enabled {
+			rec.NextRunAt = copyTime(prev.NextRunAt)
+		}
+		if rec.ExecutionIdentity.MemberID == "" {
+			rec.ExecutionIdentity = prev.ExecutionIdentity
+		}
 		if rec.PollCursor == "" {
 			rec.PollCursor = prev.PollCursor
 		}
@@ -246,6 +267,12 @@ func (m *MemoryStore) UpdateScheduleState(ctx context.Context, id string, patch 
 	if !ok {
 		return ErrNotFound
 	}
+	applyScheduleState(&rec, patch)
+	m.schedules[rec.ID] = rec
+	return nil
+}
+
+func applyScheduleState(rec *ScheduleRecord, patch ScheduleStatePatch) {
 	if patch.HasNextRun {
 		rec.NextRunAt = copyTime(patch.NextRunAt)
 	}
@@ -263,8 +290,6 @@ func (m *MemoryStore) UpdateScheduleState(ctx context.Context, id string, patch 
 		rec.Enabled = patch.Enabled
 	}
 	rec.UpdatedAt = time.Now().UTC()
-	m.schedules[rec.ID] = rec
-	return nil
 }
 
 func (m *MemoryStore) RecordScheduleDelivery(ctx context.Context, d ScheduleDelivery) (bool, error) {
@@ -276,18 +301,42 @@ func (m *MemoryStore) RecordScheduleDelivery(ctx context.Context, d ScheduleDeli
 	if _, ok := m.schedules[d.ScheduleID]; !ok {
 		return false, ErrNotFound
 	}
-	slot := d.ScheduledFor.UTC()
-	for _, existing := range m.scheduleDeliveries {
-		if existing.ScheduleID == d.ScheduleID && existing.ScheduledFor.Equal(slot) {
-			return false, nil
-		}
+	return m.insertScheduleDelivery(d)
+}
+
+func (m *MemoryStore) insertScheduleDelivery(d ScheduleDelivery) (bool, error) {
+	if _, err := m.findScheduleDelivery(d.ScheduleID, d.ScheduledFor); err == nil {
+		return false, nil
 	}
-	d.ScheduledFor = slot
+	if _, exists := m.scheduleDeliveries[d.ID]; exists {
+		return false, ErrConflict
+	}
+	d.ScheduledFor = d.ScheduledFor.UTC()
+	d.ScheduleUpdatedAt = copyTime(d.ScheduleUpdatedAt)
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = time.Now().UTC()
 	}
 	m.scheduleDeliveries[d.ID] = d
 	return true, nil
+}
+
+func (m *MemoryStore) findScheduleDelivery(scheduleID string, slot time.Time) (ScheduleDelivery, error) {
+	for _, d := range m.scheduleDeliveries {
+		if d.ScheduleID == scheduleID && d.ScheduledFor.Equal(slot) {
+			d.ScheduleUpdatedAt = copyTime(d.ScheduleUpdatedAt)
+			return d, nil
+		}
+	}
+	return ScheduleDelivery{}, ErrNotFound
+}
+
+func (m *MemoryStore) GetScheduleDelivery(ctx context.Context, scheduleID string, slot time.Time) (ScheduleDelivery, error) {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return ScheduleDelivery{}, err
+	}
+	return m.findScheduleDelivery(scheduleID, slot)
 }
 
 func (m *MemoryStore) UpdateScheduleDelivery(ctx context.Context, id, runID, status, errMsg, cursorAfter string) error {
@@ -326,6 +375,7 @@ func (m *MemoryStore) ListScheduleDeliveries(ctx context.Context, scheduleID str
 	out := []ScheduleDelivery{}
 	for _, d := range m.scheduleDeliveries {
 		if scheduleID == "" || d.ScheduleID == scheduleID {
+			d.ScheduleUpdatedAt = copyTime(d.ScheduleUpdatedAt)
 			out = append(out, d)
 		}
 	}
@@ -341,6 +391,8 @@ func (m *MemoryStore) ListScheduleDeliveries(ctx context.Context, scheduleID str
 	return out, nil
 }
 
+const scheduleColumns = "id, workflow_id, name, kind, cron_expr, interval_seconds, timezone, enabled, missed_policy, overlap_policy, input, poll_cursor, next_run_at, last_run_at, last_status, last_error, created_by, created_at, updated_at, execution_actor, execution_actor_digest"
+
 func scanSchedule(row pgx.Row) (ScheduleRecord, error) {
 	var rec ScheduleRecord
 	var raw []byte
@@ -348,7 +400,7 @@ func scanSchedule(row pgx.Row) (ScheduleRecord, error) {
 		&rec.ID, &rec.WorkflowID, &rec.Name, &rec.Kind, &rec.CronExpr, &rec.IntervalSeconds,
 		&rec.Timezone, &rec.Enabled, &rec.MissedPolicy, &rec.OverlapPolicy, &raw,
 		&rec.PollCursor, &rec.NextRunAt, &rec.LastRunAt, &rec.LastStatus, &rec.LastError,
-		&rec.CreatedBy, &rec.CreatedAt, &rec.UpdatedAt,
+		&rec.CreatedBy, &rec.CreatedAt, &rec.UpdatedAt, &rec.ExecutionIdentity.MemberID, &rec.ExecutionIdentity.KeyDigest,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ScheduleRecord{}, ErrNotFound
@@ -371,8 +423,8 @@ func (s *PostgresStore) PutSchedule(ctx context.Context, rec ScheduleRecord) (_ 
 	var saved ScheduleRecord
 	err = s.writeTx(ctx, func(tx pgx.Tx) error {
 		saved, err = scanSchedule(tx.QueryRow(ctx, `INSERT INTO schedules
-			(id, workflow_id, name, kind, cron_expr, interval_seconds, timezone, enabled, missed_policy, overlap_policy, input, poll_cursor, next_run_at, last_run_at, last_status, last_error, created_by, created_at, updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16,$17,$18,$18)
+			(`+scheduleColumns+`)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16,$17,$18,$18,$19,$20)
 			ON CONFLICT (id) DO UPDATE SET
 				workflow_id=EXCLUDED.workflow_id,
 				name=EXCLUDED.name,
@@ -385,12 +437,17 @@ func (s *PostgresStore) PutSchedule(ctx context.Context, rec ScheduleRecord) (_ 
 				overlap_policy=EXCLUDED.overlap_policy,
 				input=EXCLUDED.input,
 				poll_cursor=CASE WHEN EXCLUDED.poll_cursor='' THEN schedules.poll_cursor ELSE EXCLUDED.poll_cursor END,
-				next_run_at=EXCLUDED.next_run_at,
+				next_run_at=CASE WHEN $21 AND schedules.next_run_at IS NOT NULL
+					AND (EXCLUDED.workflow_id, EXCLUDED.kind, EXCLUDED.cron_expr, EXCLUDED.interval_seconds, EXCLUDED.timezone, EXCLUDED.enabled) =
+					    (schedules.workflow_id, schedules.kind, schedules.cron_expr, schedules.interval_seconds, schedules.timezone, schedules.enabled)
+					THEN schedules.next_run_at ELSE EXCLUDED.next_run_at END,
+				execution_actor=COALESCE(NULLIF(EXCLUDED.execution_actor,''), schedules.execution_actor),
+				execution_actor_digest=CASE WHEN EXCLUDED.execution_actor='' THEN schedules.execution_actor_digest ELSE EXCLUDED.execution_actor_digest END,
 				updated_at=EXCLUDED.updated_at
-			RETURNING id, workflow_id, name, kind, cron_expr, interval_seconds, timezone, enabled, missed_policy, overlap_policy, input, poll_cursor, next_run_at, last_run_at, last_status, last_error, created_by, created_at, updated_at`,
+			RETURNING `+scheduleColumns,
 			rec.ID, rec.WorkflowID, rec.Name, rec.Kind, rec.CronExpr, rec.IntervalSeconds, rec.Timezone,
 			rec.Enabled, rec.MissedPolicy, rec.OverlapPolicy, raw, rec.PollCursor, rec.NextRunAt, rec.LastRunAt,
-			rec.LastStatus, rec.LastError, rec.CreatedBy, now))
+			rec.LastStatus, rec.LastError, rec.CreatedBy, now, rec.ExecutionIdentity.MemberID, rec.ExecutionIdentity.KeyDigest, rec.KeepCadence))
 		return err
 	})
 	return saved, err
@@ -400,16 +457,14 @@ func (s *PostgresStore) GetSchedule(ctx context.Context, id string) (_ ScheduleR
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return scanSchedule(s.pool.QueryRow(ctx, `SELECT id, workflow_id, name, kind, cron_expr, interval_seconds, timezone, enabled, missed_policy, overlap_policy, input, poll_cursor, next_run_at, last_run_at, last_status, last_error, created_by, created_at, updated_at
-		FROM schedules WHERE id=$1`, strings.TrimSpace(id)))
+	return scanSchedule(s.pool.QueryRow(ctx, `SELECT `+scheduleColumns+` FROM schedules WHERE id=$1`, strings.TrimSpace(id)))
 }
 
 func (s *PostgresStore) ListSchedules(ctx context.Context) (_ []ScheduleRecord, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, err := s.pool.Query(ctx, `SELECT id, workflow_id, name, kind, cron_expr, interval_seconds, timezone, enabled, missed_policy, overlap_policy, input, poll_cursor, next_run_at, last_run_at, last_status, last_error, created_by, created_at, updated_at
-		FROM schedules ORDER BY id`)
+	rows, err := s.pool.Query(ctx, `SELECT `+scheduleColumns+` FROM schedules ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -443,23 +498,27 @@ func (s *PostgresStore) UpdateScheduleState(ctx context.Context, id string, patc
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return s.writeTx(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE schedules SET
-			next_run_at = CASE WHEN $2 THEN $3 ELSE next_run_at END,
-			last_run_at = COALESCE($4, last_run_at),
-			last_status = CASE WHEN $5='' THEN last_status ELSE $5 END,
-			last_error  = CASE WHEN $5='' THEN last_error ELSE $6 END,
-			poll_cursor = CASE WHEN $7 THEN $8 ELSE poll_cursor END,
-			enabled     = CASE WHEN $9 THEN $10 ELSE enabled END,
-			updated_at  = $11
-			WHERE id=$1`,
-			strings.TrimSpace(id), patch.HasNextRun, patch.NextRunAt, patch.LastRunAt,
-			patch.LastStatus, patch.LastError, patch.SetCursor, patch.PollCursor,
-			patch.HasEnabled, patch.Enabled, time.Now().UTC())
-		if err == nil && tag.RowsAffected() == 0 {
-			return ErrNotFound
-		}
-		return err
+		return updatePostgresScheduleState(ctx, tx, id, patch)
 	})
+}
+
+func updatePostgresScheduleState(ctx context.Context, tx pgx.Tx, id string, patch ScheduleStatePatch) error {
+	tag, err := tx.Exec(ctx, `UPDATE schedules SET
+		next_run_at = CASE WHEN $2 THEN $3 ELSE next_run_at END,
+		last_run_at = COALESCE($4, last_run_at),
+		last_status = CASE WHEN $5='' THEN last_status ELSE $5 END,
+		last_error  = CASE WHEN $5='' THEN last_error ELSE $6 END,
+		poll_cursor = CASE WHEN $7 THEN $8 ELSE poll_cursor END,
+		enabled     = CASE WHEN $9 THEN $10 ELSE enabled END,
+		updated_at  = $11
+		WHERE id=$1`,
+		strings.TrimSpace(id), patch.HasNextRun, patch.NextRunAt, patch.LastRunAt,
+		patch.LastStatus, patch.LastError, patch.SetCursor, patch.PollCursor,
+		patch.HasEnabled, patch.Enabled, time.Now().UTC())
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
 }
 
 func (s *PostgresStore) RecordScheduleDelivery(ctx context.Context, d ScheduleDelivery) (_ bool, storeErr error) {
@@ -468,17 +527,41 @@ func (s *PostgresStore) RecordScheduleDelivery(ctx context.Context, d ScheduleDe
 	defer cancel()
 	var fresh bool
 	err := s.writeTx(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `INSERT INTO schedule_deliveries
-			(id, schedule_id, scheduled_for, run_id, status, error, cursor_before, cursor_after, created_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-			ON CONFLICT (schedule_id, scheduled_for) DO NOTHING`,
-			d.ID, d.ScheduleID, d.ScheduledFor.UTC(), d.RunID, d.Status, d.Error, d.CursorBefore, d.CursorAfter, time.Now().UTC())
-		if err == nil {
-			fresh = tag.RowsAffected() == 1
-		}
+		var err error
+		fresh, err = insertPostgresScheduleDelivery(ctx, tx, d)
 		return err
 	})
 	return fresh, err
+}
+
+func insertPostgresScheduleDelivery(ctx context.Context, tx pgx.Tx, d ScheduleDelivery) (bool, error) {
+	if d.CreatedAt.IsZero() {
+		d.CreatedAt = time.Now().UTC()
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO schedule_deliveries
+		(`+scheduleDeliveryColumns+`)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		ON CONFLICT (schedule_id, scheduled_for) DO NOTHING`,
+		d.ID, d.ScheduleID, d.ScheduledFor.UTC(), d.RunID, d.Status, d.Error, d.CursorBefore, d.CursorAfter, d.CreatedAt, d.ScheduleUpdatedAt)
+	return tag.RowsAffected() == 1, err
+}
+
+const scheduleDeliveryColumns = "id, schedule_id, scheduled_for, run_id, status, error, cursor_before, cursor_after, created_at, schedule_updated_at"
+
+func scanScheduleDelivery(row pgx.Row) (ScheduleDelivery, error) {
+	var d ScheduleDelivery
+	err := row.Scan(&d.ID, &d.ScheduleID, &d.ScheduledFor, &d.RunID, &d.Status, &d.Error, &d.CursorBefore, &d.CursorAfter, &d.CreatedAt, &d.ScheduleUpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return d, err
+}
+
+func (s *PostgresStore) GetScheduleDelivery(ctx context.Context, scheduleID string, slot time.Time) (_ ScheduleDelivery, storeErr error) {
+	defer func() { storeErr = classifyPostgresError(storeErr) }()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return scanScheduleDelivery(s.pool.QueryRow(ctx, "SELECT "+scheduleDeliveryColumns+" FROM schedule_deliveries WHERE schedule_id=$1 AND scheduled_for=$2", scheduleID, slot))
 }
 
 func (s *PostgresStore) UpdateScheduleDelivery(ctx context.Context, id, runID, status, errMsg, cursorAfter string) (storeErr error) {
@@ -506,8 +589,7 @@ func (s *PostgresStore) ListScheduleDeliveries(ctx context.Context, scheduleID s
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, err := s.pool.Query(ctx, `SELECT id, schedule_id, scheduled_for, run_id, status, error, cursor_before, cursor_after, created_at
-		FROM schedule_deliveries
+	rows, err := s.pool.Query(ctx, `SELECT `+scheduleDeliveryColumns+` FROM schedule_deliveries
 		WHERE ($1='' OR schedule_id=$1)
 		ORDER BY scheduled_for DESC, id ASC LIMIT $2`, strings.TrimSpace(scheduleID), limit)
 	if err != nil {
@@ -516,12 +598,11 @@ func (s *PostgresStore) ListScheduleDeliveries(ctx context.Context, scheduleID s
 	defer rows.Close()
 	out := []ScheduleDelivery{}
 	for rows.Next() {
-		var d ScheduleDelivery
-		if err := rows.Scan(&d.ID, &d.ScheduleID, &d.ScheduledFor, &d.RunID, &d.Status, &d.Error, &d.CursorBefore, &d.CursorAfter, &d.CreatedAt); err != nil {
+		d, err := scanScheduleDelivery(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, d)
 	}
 	return out, rows.Err()
 }
-

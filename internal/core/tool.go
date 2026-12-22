@@ -2,9 +2,16 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 )
+
+// ErrActionOutcomeUncertain prevents retry or fallback after an ambiguous external effect.
+var ErrActionOutcomeUncertain = errors.New("external action outcome is uncertain")
+
+// ErrToolApprovalBlocked stops the model turn when write approval is unavailable.
+var ErrToolApprovalBlocked = errors.New("tool approval did not authorize dispatch")
 
 // Tool defines the interface for external capabilities an agent can use.
 type Tool interface {

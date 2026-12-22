@@ -40,7 +40,7 @@ func openPostgres(ctx context.Context, connString string, migrationsPath string)
 	}
 	var schema string
 	err = conn.QueryRow(ctx, "SELECT current_schema()").Scan(&schema)
-	conn.Close(ctx)
+	_ = conn.Close(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace schema: %w", err)
 	}
@@ -775,21 +775,23 @@ func (s *PostgresStore) DeleteWorkflow(ctx context.Context, workflowID string) (
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return s.writeTx(ctx, func(tx pgx.Tx) error {
+		if err := lockWorkflow(ctx, tx, workflowID); err != nil {
+			return err
+		}
 		if err := clearExecution(ctx, tx, workflowID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, "DELETE FROM event_logs WHERE workflow_id = $1 AND run_id IS NULL", workflowID); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, "DELETE FROM workflows WHERE id = $1", workflowID)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return fmt.Errorf("%w: workflow %s", ErrNotFound, workflowID)
-		}
-		return nil
+		_, err := tx.Exec(ctx, "DELETE FROM workflows WHERE id = $1", workflowID)
+		return err
 	})
+}
+
+func lockWorkflow(ctx context.Context, tx pgx.Tx, id string) error {
+	var locked string
+	return tx.QueryRow(ctx, "SELECT id FROM workflows WHERE id=$1 FOR UPDATE", id).Scan(&locked)
 }
 
 func (s *PostgresStore) SaveEvent(ctx context.Context, event EventRecord) (storeErr error) {

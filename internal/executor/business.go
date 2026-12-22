@@ -18,10 +18,10 @@ import (
 )
 
 const (
-	crmReadScope       = "crm.read"
-	crmWriteScope      = "crm.write"
-	maxBusinessResp    = 1 << 20
-	maxReportSources   = 10
+	crmReadScope     = "crm.read"
+	crmWriteScope    = "crm.write"
+	maxBusinessResp  = 1 << 20
+	maxReportSources = 10
 )
 
 func hasCRMScope(scopes []string, requireWrite bool) bool {
@@ -103,7 +103,7 @@ func parseCRMParams(input map[string]any, operation string) (crmParams, error) {
 	if err != nil || u.Host == "" {
 		return p, fmt.Errorf("%w: invalid crm baseUrl", ErrNotApplied)
 	}
-	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
+	if u.Scheme != "https" && (u.Scheme != "http" || !isLoopbackHost(u.Hostname())) {
 		return p, fmt.Errorf("%w: crm baseUrl must use HTTPS (or loopback HTTP for tests)", ErrNotApplied)
 	}
 	if isDisallowedPrivateIP(u.Hostname(), true) {
@@ -201,7 +201,9 @@ func (w crmWorker) Execute(ctx context.Context, execCtx *ExecutionContext, task 
 		}
 		return nil, fmt.Errorf("%w: crm lookup failed: %s", ErrNotApplied, msg)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	raw, rErr := io.ReadAll(io.LimitReader(resp.Body, maxBusinessResp+1))
 	if rErr != nil || len(raw) > maxBusinessResp {
 		if requireWrite {
@@ -295,6 +297,17 @@ func diffSchema(expected, actual map[string]string) []map[string]any {
 	return changes
 }
 
+func reportSourceFreshness(asOf string, maxAgeSeconds int, now time.Time) string {
+	timestamp, err := time.Parse(time.RFC3339, strings.TrimSpace(asOf))
+	if err != nil || timestamp.After(now) || maxAgeSeconds <= 0 {
+		return "unknown"
+	}
+	if now.Sub(timestamp).Seconds() > float64(maxAgeSeconds) {
+		return "stale"
+	}
+	return "fresh"
+}
+
 type reportWorker struct {
 	executor *Executor
 }
@@ -320,7 +333,6 @@ func (w reportWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 		title = "Combined Business Report"
 	}
 
-	now := time.Now().UTC()
 	sourceResults := make([]map[string]any, 0, len(rawSources))
 	healthyCount, failedCount := 0, 0
 	hasDrift, hasStale := false, false
@@ -351,10 +363,10 @@ func (w reportWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 		}
 
 		entry := map[string]any{
-			"name":        name,
-			"kind":        kind,
-			"sourceUrl":   srcURL,
-			"retrievedAt": now.Format(time.RFC3339),
+			"name":      name,
+			"kind":      kind,
+			"sourceUrl": srcURL,
+			"freshness": "unknown",
 		}
 
 		var rows []map[string]any
@@ -365,7 +377,7 @@ func (w reportWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 				fetchErr = fmt.Errorf("invalid source URL")
 			} else if isDisallowedPrivateIP(u.Hostname(), allowLoopback) {
 				fetchErr = fmt.Errorf("destination host blocked by network policy")
-			} else if u.Scheme != "https" && !(u.Scheme == "http" && allowLoopback && isLoopbackHost(u.Hostname())) {
+			} else if u.Scheme != "https" && (u.Scheme != "http" || !allowLoopback || !isLoopbackHost(u.Hostname())) {
 				fetchErr = fmt.Errorf("source URL must use HTTPS")
 			} else if len(allowedHosts) > 0 && !hostAllowed(u, allowedHosts) {
 				fetchErr = fmt.Errorf("source host not in allowedHosts")
@@ -388,7 +400,7 @@ func (w reportWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 						fetchErr = fmt.Errorf("source returned HTTP %d", resp.StatusCode)
 					} else {
 						var parsed struct {
-							AsOf string           `json:"asOf"`
+							AsOf json.RawMessage  `json:"asOf"`
 							Rows []map[string]any `json:"rows"`
 						}
 						if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -400,8 +412,9 @@ func (w reportWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 							}
 						} else {
 							rows = parsed.Rows
-							if parsed.AsOf != "" {
-								asOf = parsed.AsOf
+							if len(parsed.AsOf) != 0 {
+								asOf = ""
+								_ = json.Unmarshal(parsed.AsOf, &asOf)
 							}
 						}
 					}
@@ -417,6 +430,8 @@ func (w reportWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 			fetchErr = fmt.Errorf("source requires url or inline rows")
 		}
 
+		receivedAt := time.Now().UTC()
+		entry["retrievedAt"] = receivedAt.Format(time.RFC3339)
 		if fetchErr != nil {
 			failedCount++
 			entry["status"] = "error"
@@ -441,15 +456,12 @@ func (w reportWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 				hasDrift = true
 			}
 		}
-		stale := false
-		if asOf != "" {
-			if parsed, pErr := time.Parse(time.RFC3339, asOf); pErr == nil && maxAgeSec > 0 && now.Sub(parsed) > time.Duration(maxAgeSec)*time.Second {
-				stale = true
-				hasStale = true
-			}
-		}
+		freshness := reportSourceFreshness(asOf, maxAgeSec, receivedAt)
+		stale := freshness == "stale"
+		hasStale = hasStale || stale
 		entry["status"] = "ok"
 		entry["asOf"] = asOf
+		entry["freshness"] = freshness
 		entry["stale"] = stale
 		entry["rowCount"] = len(cleanRows)
 		entry["rows"] = cleanRows
@@ -458,6 +470,7 @@ func (w reportWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 		sourceResults = append(sourceResults, entry)
 	}
 
+	now := time.Now().UTC()
 	report := map[string]any{
 		"title":              title,
 		"generatedAt":        now.Format(time.RFC3339),
@@ -496,4 +509,3 @@ func (w reportWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 	w.executor.emitInteropEvent(ctx, execCtx, events.ToolInvoked, task, "report", title, fmt.Sprintf("%d/%d", healthyCount, len(rawSources)), "")
 	return report, nil
 }
-

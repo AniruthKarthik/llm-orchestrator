@@ -3,9 +3,10 @@ package events
 type EventType string
 
 const (
-	WorkflowStarted   EventType = "WORKFLOW_STARTED"
-	WorkflowCompleted EventType = "WORKFLOW_COMPLETED"
-	WorkflowFailed    EventType = "WORKFLOW_FAILED"
+	WorkflowStarted     EventType = "WORKFLOW_STARTED"
+	WorkflowCompleted   EventType = "WORKFLOW_COMPLETED"
+	WorkflowFailed      EventType = "WORKFLOW_FAILED"
+	WorkflowInterrupted EventType = "WORKFLOW_INTERRUPTED"
 
 	TaskStarted            EventType = "TASK_STARTED"
 	TaskWaitingForApproval EventType = "TASK_WAITING_FOR_APPROVAL"

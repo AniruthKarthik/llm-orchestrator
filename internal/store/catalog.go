@@ -268,8 +268,43 @@ func scanAgentVersion(row pgx.Row) (AgentVersion, error) {
 	return v, json.Unmarshal(raw, &v.Spec)
 }
 
+type catalogQuery interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+type transactionCatalog struct {
+	tx pgx.Tx
+}
+
+// Serializing catalog writers per workspace keeps version allocation and
+// multi-entry template materialization consistent across connections.
+func lockCatalogWriter(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('catalog-writer:' || current_schema(), 0))")
+	return err
+}
+
+func (s *PostgresStore) writeCatalogTx(ctx context.Context, write func(transactionCatalog) error) error {
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
+		if err := lockCatalogWriter(ctx, tx); err != nil {
+			return err
+		}
+		return write(transactionCatalog{tx: tx})
+	})
+}
+
 func (s *PostgresStore) SaveSkillVersion(ctx context.Context, spec core.SkillSpec, createdBy string) (out SkillVersion, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := s.writeCatalogTx(ctx, func(c transactionCatalog) error {
+		var err error
+		out, err = c.SaveSkillVersion(ctx, spec, createdBy)
+		return err
+	})
+	return out, err
+}
+
+func (c transactionCatalog) SaveSkillVersion(ctx context.Context, spec core.SkillSpec, createdBy string) (SkillVersion, error) {
 	if err := spec.Validate(); err != nil {
 		return SkillVersion{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
@@ -277,39 +312,37 @@ func (s *PostgresStore) SaveSkillVersion(ctx context.Context, spec core.SkillSpe
 	if err != nil {
 		return SkillVersion{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	err = s.writeTx(ctx, func(tx pgx.Tx) error {
-		var next int
-		if err := tx.QueryRow(ctx, "SELECT COALESCE(max(version),0)+1 FROM skill_versions WHERE id=$1", spec.ID).Scan(&next); err != nil {
-			return err
-		}
-		var scanErr error
-		out, scanErr = scanSkillVersion(tx.QueryRow(ctx, `INSERT INTO skill_versions (id,version,status,spec,created_by,created_at)
-			VALUES ($1,$2,'DRAFT',$3,$4,$5)
-			RETURNING id,version,status,spec,created_by,created_at,published_at`,
-			spec.ID, next, raw, createdBy, time.Now().UTC()))
-		return scanErr
-	})
-	return out, err
+	var next int
+	if err := c.tx.QueryRow(ctx, "SELECT COALESCE(max(version),0)+1 FROM skill_versions WHERE id=$1", spec.ID).Scan(&next); err != nil {
+		return SkillVersion{}, err
+	}
+	return scanSkillVersion(c.tx.QueryRow(ctx, `INSERT INTO skill_versions (id,version,status,spec,created_by,created_at)
+		VALUES ($1,$2,'DRAFT',$3,$4,$5)
+		RETURNING id,version,status,spec,created_by,created_at,published_at`,
+		spec.ID, next, raw, createdBy, time.Now().UTC()))
 }
 
 func (s *PostgresStore) PublishSkillVersion(ctx context.Context, id string, version int) (out SkillVersion, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	err := s.writeTx(ctx, func(tx pgx.Tx) error {
+	err := s.writeCatalogTx(ctx, func(c transactionCatalog) error {
 		var err error
-		out, err = scanSkillVersion(tx.QueryRow(ctx, `UPDATE skill_versions SET status='PUBLISHED', published_at=COALESCE(published_at,$3)
-			WHERE id=$1 AND version=$2
-			RETURNING id,version,status,spec,created_by,created_at,published_at`, id, version, time.Now().UTC()))
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(ctx, `INSERT INTO skill_heads (id,published_version) VALUES ($1,$2)
-			ON CONFLICT (id) DO UPDATE SET published_version=EXCLUDED.published_version`, id, version)
+		out, err = c.PublishSkillVersion(ctx, id, version)
 		return err
 	})
+	return out, err
+}
+
+func (c transactionCatalog) PublishSkillVersion(ctx context.Context, id string, version int) (SkillVersion, error) {
+	out, err := scanSkillVersion(c.tx.QueryRow(ctx, `UPDATE skill_versions SET status='PUBLISHED', published_at=COALESCE(published_at,$3)
+		WHERE id=$1 AND version=$2
+		RETURNING id,version,status,spec,created_by,created_at,published_at`, id, version, time.Now().UTC()))
+	if err != nil {
+		return SkillVersion{}, err
+	}
+	_, err = c.tx.Exec(ctx, `INSERT INTO skill_heads (id,published_version) VALUES ($1,$2)
+		ON CONFLICT (id) DO UPDATE SET published_version=EXCLUDED.published_version`, id, version)
 	return out, err
 }
 
@@ -317,12 +350,20 @@ func (s *PostgresStore) GetSkillVersion(ctx context.Context, id string, version 
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	return getSkillVersion(ctx, s.pool, id, version)
+}
+
+func (c transactionCatalog) GetSkillVersion(ctx context.Context, id string, version int) (SkillVersion, error) {
+	return getSkillVersion(ctx, c.tx, id, version)
+}
+
+func getSkillVersion(ctx context.Context, query catalogQuery, id string, version int) (SkillVersion, error) {
 	if version == 0 {
-		return scanSkillVersion(s.pool.QueryRow(ctx, `SELECT v.id,v.version,v.status,v.spec,v.created_by,v.created_at,v.published_at
+		return scanSkillVersion(query.QueryRow(ctx, `SELECT v.id,v.version,v.status,v.spec,v.created_by,v.created_at,v.published_at
 			FROM skill_versions v JOIN skill_heads h ON h.id=v.id AND h.published_version=v.version
 			WHERE v.id=$1`, id))
 	}
-	return scanSkillVersion(s.pool.QueryRow(ctx, `SELECT id,version,status,spec,created_by,created_at,published_at
+	return scanSkillVersion(query.QueryRow(ctx, `SELECT id,version,status,spec,created_by,created_at,published_at
 		FROM skill_versions WHERE id=$1 AND version=$2`, id, version))
 }
 
@@ -357,6 +398,17 @@ func (s *PostgresStore) ListSkillVersions(ctx context.Context, id string) (_ []S
 
 func (s *PostgresStore) SaveAgentVersion(ctx context.Context, spec core.AgentSpec, createdBy string) (out AgentVersion, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := s.writeCatalogTx(ctx, func(c transactionCatalog) error {
+		var err error
+		out, err = c.SaveAgentVersion(ctx, spec, createdBy)
+		return err
+	})
+	return out, err
+}
+
+func (c transactionCatalog) SaveAgentVersion(ctx context.Context, spec core.AgentSpec, createdBy string) (AgentVersion, error) {
 	if err := spec.Validate(); err != nil {
 		return AgentVersion{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
@@ -364,68 +416,75 @@ func (s *PostgresStore) SaveAgentVersion(ctx context.Context, spec core.AgentSpe
 	if err != nil {
 		return AgentVersion{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	err = s.writeTx(ctx, func(tx pgx.Tx) error {
-		for _, ref := range spec.SkillRefs {
-			var exists bool
-			if ref.Version == 0 {
-				err = tx.QueryRow(ctx, "SELECT EXISTS (SELECT FROM skill_heads WHERE id=$1)", ref.ID).Scan(&exists)
-			} else {
-				err = tx.QueryRow(ctx, "SELECT EXISTS (SELECT FROM skill_versions WHERE id=$1 AND version=$2)", ref.ID, ref.Version).Scan(&exists)
-			}
-			if err != nil {
-				return err
-			}
-			if !exists {
-				return fmt.Errorf("%w: referenced skill %q not found", ErrInvalid, ref.ID)
-			}
+	for _, ref := range spec.SkillRefs {
+		var exists bool
+		var err error
+		if ref.Version == 0 {
+			err = c.tx.QueryRow(ctx, "SELECT EXISTS (SELECT FROM skill_heads WHERE id=$1)", ref.ID).Scan(&exists)
+		} else {
+			err = c.tx.QueryRow(ctx, "SELECT EXISTS (SELECT FROM skill_versions WHERE id=$1 AND version=$2)", ref.ID, ref.Version).Scan(&exists)
 		}
-		var next int
-		if err := tx.QueryRow(ctx, "SELECT COALESCE(max(version),0)+1 FROM agent_versions WHERE id=$1", spec.ID).Scan(&next); err != nil {
-			return err
+		if err != nil {
+			return AgentVersion{}, err
 		}
-		var scanErr error
-		out, scanErr = scanAgentVersion(tx.QueryRow(ctx, `INSERT INTO agent_versions (id,version,status,spec,created_by,created_at)
-			VALUES ($1,$2,'DRAFT',$3,$4,$5)
-			RETURNING id,version,status,spec,created_by,created_at,published_at`,
-			spec.ID, next, raw, createdBy, time.Now().UTC()))
-		return scanErr
-	})
-	return out, err
+		if !exists {
+			return AgentVersion{}, fmt.Errorf("%w: referenced skill %q not found", ErrInvalid, ref.ID)
+		}
+	}
+	var next int
+	if err := c.tx.QueryRow(ctx, "SELECT COALESCE(max(version),0)+1 FROM agent_versions WHERE id=$1", spec.ID).Scan(&next); err != nil {
+		return AgentVersion{}, err
+	}
+	return scanAgentVersion(c.tx.QueryRow(ctx, `INSERT INTO agent_versions (id,version,status,spec,created_by,created_at)
+		VALUES ($1,$2,'DRAFT',$3,$4,$5)
+		RETURNING id,version,status,spec,created_by,created_at,published_at`,
+		spec.ID, next, raw, createdBy, time.Now().UTC()))
 }
 
 func (s *PostgresStore) PublishAgentVersion(ctx context.Context, id string, version int) (out AgentVersion, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	err := s.writeTx(ctx, func(tx pgx.Tx) error {
+	err := s.writeCatalogTx(ctx, func(c transactionCatalog) error {
 		var err error
-		out, err = scanAgentVersion(tx.QueryRow(ctx, `UPDATE agent_versions SET status='PUBLISHED', published_at=COALESCE(published_at,$3)
-			WHERE id=$1 AND version=$2
-			RETURNING id,version,status,spec,created_by,created_at,published_at`, id, version, time.Now().UTC()))
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO agent_heads (id,published_version) VALUES ($1,$2)
-			ON CONFLICT (id) DO UPDATE SET published_version=EXCLUDED.published_version`, id, version); err != nil {
-			return err
-		}
-		return saveAgent(ctx, tx, agentVersionToRecord(out))
+		out, err = c.PublishAgentVersion(ctx, id, version)
+		return err
 	})
 	return out, err
+}
+
+func (c transactionCatalog) PublishAgentVersion(ctx context.Context, id string, version int) (AgentVersion, error) {
+	out, err := scanAgentVersion(c.tx.QueryRow(ctx, `UPDATE agent_versions SET status='PUBLISHED', published_at=COALESCE(published_at,$3)
+		WHERE id=$1 AND version=$2
+		RETURNING id,version,status,spec,created_by,created_at,published_at`, id, version, time.Now().UTC()))
+	if err != nil {
+		return AgentVersion{}, err
+	}
+	if _, err := c.tx.Exec(ctx, `INSERT INTO agent_heads (id,published_version) VALUES ($1,$2)
+		ON CONFLICT (id) DO UPDATE SET published_version=EXCLUDED.published_version`, id, version); err != nil {
+		return AgentVersion{}, err
+	}
+	return out, saveAgent(ctx, c.tx, agentVersionToRecord(out))
 }
 
 func (s *PostgresStore) GetAgentVersion(ctx context.Context, id string, version int) (_ AgentVersion, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	return getAgentVersion(ctx, s.pool, id, version)
+}
+
+func (c transactionCatalog) GetAgentVersion(ctx context.Context, id string, version int) (AgentVersion, error) {
+	return getAgentVersion(ctx, c.tx, id, version)
+}
+
+func getAgentVersion(ctx context.Context, query catalogQuery, id string, version int) (AgentVersion, error) {
 	if version == 0 {
-		return scanAgentVersion(s.pool.QueryRow(ctx, `SELECT v.id,v.version,v.status,v.spec,v.created_by,v.created_at,v.published_at
+		return scanAgentVersion(query.QueryRow(ctx, `SELECT v.id,v.version,v.status,v.spec,v.created_by,v.created_at,v.published_at
 			FROM agent_versions v JOIN agent_heads h ON h.id=v.id AND h.published_version=v.version
 			WHERE v.id=$1`, id))
 	}
-	return scanAgentVersion(s.pool.QueryRow(ctx, `SELECT id,version,status,spec,created_by,created_at,published_at
+	return scanAgentVersion(query.QueryRow(ctx, `SELECT id,version,status,spec,created_by,created_at,published_at
 		FROM agent_versions WHERE id=$1 AND version=$2`, id, version))
 }
 
@@ -457,4 +516,3 @@ func (s *PostgresStore) ListAgentVersions(ctx context.Context, id string) (_ []A
 	}
 	return out, rows.Err()
 }
-

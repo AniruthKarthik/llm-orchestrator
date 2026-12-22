@@ -1,6 +1,6 @@
 # LLM Orchestrator roadmap
 
-The implementation plan tracks the completed stabilization and architecture work. This roadmap records the next design decisions and extensions. [Implementation plan](plan.md)
+This roadmap distinguishes shipped workflow features from proposed extensions and deployment acceptance. [Testing and evidence](docs/testing.md#scope-of-evidence)
 
 ## Shipped foundations
 
@@ -13,6 +13,10 @@ The implementation plan tracks the completed stabilization and architecture work
 | History and analytics | Recorded attempts, approvals and artifacts, read-only trace/replay, recorded token cost estimates and provider latency |
 | CLI | Offline workflow lint and workflow scaffolding |
 | CI | Scoped workflow start, idempotency and status polling, with a reproducible test pilot |
+| Shared runtime | One fenced executor per PostgreSQL workspace schema, durable schedules and isolated run history |
+| Remote work | Registered external workers with typed assignments, deadlines, lease epochs and durable results |
+| Media and retrieval | Audio transcription and synthesis, document and video tasks, and source-authorized knowledge retrieval |
+| Tools and messaging | Governed model-selected tools, Slack and Discord notifications, and signed event triggers |
 
 ## Proposed extensions
 
@@ -20,11 +24,11 @@ The implementation plan tracks the completed stabilization and architecture work
 | --- | --- |
 | Dynamic graph execution | Runtime insertion of tasks or edges and condition-driven repeat loops. Define deterministic plans and replay semantics before introducing runtime mutations |
 | Recovery and replay | Choose a task/stage checkpoint for continuation, or execute a selected step again using recorded inputs. Define approval and side-effect behavior before automatically reissuing work |
-| Richer inputs and context | Audio input and output, approved retrieval corpora, and relevance-ranked context across run history. Define access rules, data ownership and retention |
+| Richer inputs and context | Broader relevance-ranked context across run history and new source types. Define access rules, data ownership and retention |
 | Agent behavior | Bounded self-refinement and model-driven tool discovery. Define tool authorization and how decisions and calls are recorded |
 | Debugging and forecasting | Step-through inspection, editable paused state, pre-run cost forecasting and task-level bottleneck visualization |
 | Templates | Scaffolding for agents and embedded workers alongside workflow templates |
-| Remote and shared execution | Remote workers, distributed leases, serverless tasks and a Kubernetes operator. Establish isolation, fencing and durable ownership before enabling multiple executors per schema |
-| External integrations | Evaluate Slack or Discord triggers and approval notifications after choosing an identity and authorization model for each platform |
+| Remote and shared execution | Serverless tasks, a Kubernetes operator and multiple executors per schema. Define per-run ownership and lease recovery for concurrent executors |
+| External integrations | Pilot inbound Slack or Discord events with platform-specific identity mapping and authorization |
 
 The [deployment evaluation](docs/r4-deployment-evaluation.md) defines pilot and acceptance criteria for external workers, multi-executor deployment, retrieval and chat. Those choices need a target workload and operating environment.

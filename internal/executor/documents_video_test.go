@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -162,29 +163,41 @@ func TestM03DocumentsSpreadsheetsOCRAndACLNarrowing(t *testing.T) {
 		t.Fatalf("unexpected gdoc output: %+v", gdocOut)
 	}
 
-	// 4. Real OCR via tesseract on an ffmpeg-rendered PNG (skips only if drawtext font unavailable).
-	if _, err := exec.LookPath("tesseract"); err == nil {
-		if _, err := exec.LookPath("ffmpeg"); err == nil {
-			tmpDir := t.TempDir()
-			pngPath := filepath.Join(tmpDir, "ocr.png")
-			cmd := exec.Command("ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=white:s=640x160",
-				"-vf", "drawtext=text='INVOICE 42':fontsize=56:fontcolor=black:x=40:y=50", "-frames:v", "1", pngPath)
-			if cmd.Run() == nil {
-				if pngRaw, rErr := os.ReadFile(pngPath); rErr == nil {
-					imgHandle := putTestFile(t, db, "src-ocr", "invoice.png", "image/png", pngRaw)
-					ocrTask := core.NewTask("ocr", "wf-ocr", "document.ocr", "", map[string]any{"file": imgHandle, "language": "eng"}, nil)
-					wfOCR := testWorkflow(t, "wf-ocr", ocrTask)
-					if err := e.Execute(ctx, wfOCR); err != nil {
-						t.Fatalf("document.ocr failed: %v", err)
-					}
-					ocrText, _ := wfOCR.Tasks["ocr"].GetOutput()["text"].(string)
-					if !strings.Contains(strings.ToUpper(ocrText), "INVOICE") {
-						t.Fatalf("expected OCR to read INVOICE, got %q", ocrText)
-					}
+	// 4. Real OCR on an FFmpeg-rendered PNG.
+	t.Run("image_ocr", func(t *testing.T) {
+		strict := os.Getenv("TEST_REQUIRE_MEDIA") == "1"
+		for _, program := range []string{"tesseract", "ffmpeg"} {
+			if _, err := exec.LookPath(program); err != nil {
+				if strict {
+					t.Fatal(err)
 				}
+				t.Skip(err)
 			}
 		}
-	}
+		pngPath := filepath.Join(t.TempDir(), "ocr.png")
+		cmd := exec.CommandContext(ctx, "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=white:s=640x160",
+			"-vf", "drawtext=text='INVOICE 42':fontsize=56:fontcolor=black:x=40:y=50", "-frames:v", "1", "-threads", "1", pngPath)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			if strict {
+				t.Fatalf("render OCR fixture: %v: %s", err, output)
+			}
+			t.Skipf("failed to render OCR fixture: %v: %s", err, output)
+		}
+		pngRaw, err := os.ReadFile(pngPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		imgHandle := putTestFile(t, db, "src-ocr", "invoice.png", "image/png", pngRaw)
+		ocrTask := core.NewTask("ocr", "wf-ocr", "document.ocr", "", map[string]any{"file": imgHandle, "language": "eng"}, nil)
+		wfOCR := testWorkflow(t, "wf-ocr", ocrTask)
+		if err := e.Execute(ctx, wfOCR); err != nil {
+			t.Fatalf("document.ocr failed: %v", err)
+		}
+		ocrText, _ := wfOCR.Tasks["ocr"].GetOutput()["text"].(string)
+		if !strings.Contains(strings.ToUpper(ocrText), "INVOICE") {
+			t.Fatalf("expected OCR to read INVOICE, got %q", ocrText)
+		}
+	})
 
 	// 5. Malformed inputs and injection attempts fail visibly with no derived files.
 	badXLSX := putTestFile(t, db, "bad-xlsx", "corrupt.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", []byte("not-a-zip"))
@@ -328,4 +341,92 @@ func TestM03VideoFramesAudioTranscriptAndValidation(t *testing.T) {
 			t.Fatalf("%s: expected ErrNotApplied, got %v", tc.id, err)
 		}
 	}
+}
+
+func TestPDFOCRUsesBoundedRasterSize(t *testing.T) {
+	for _, program := range []string{"pdftoppm", "tesseract"} {
+		if _, err := exec.LookPath(program); err != nil {
+			t.Skipf("%s required for the PDF OCR fixture", program)
+		}
+	}
+	pdf, err := writeSimplePDF("INVOICE 12345")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks, err := runOCRPDF(t.Context(), pdf, "eng", 1)
+	if err != nil {
+		t.Fatalf("OCR of a standard-size PDF failed: %v", err)
+	}
+	if len(chunks) != 1 || chunks[0].Location != "page:1:ocr" || !strings.Contains(strings.ToUpper(chunks[0].Text), "INVOICE") {
+		t.Fatalf("incorrect OCR result: %+v", chunks)
+	}
+}
+
+func TestMediaProcessBounds(t *testing.T) {
+	scratch := t.TempDir()
+	if _, err := runMediaCommand(t.Context(), scratch, 4, "sh", "-c", "printf 01234"); !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("unbounded command output: %v", err)
+	}
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := runMediaCommand(ctx, scratch, 4, "sh", "-c", "sleep 5 & wait"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("command with child process returned %v after timeout", err)
+	}
+	if elapsed := time.Since(started); elapsed >= 2*time.Second {
+		t.Fatalf("subprocess waited %s despite a 200 ms deadline", elapsed)
+	}
+	if err := os.WriteFile(filepath.Join(scratch, "data"), []byte("12345"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readMediaFile(scratch, "data", 4); !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("oversized generated file accepted: %v", err)
+	}
+	if err := os.Symlink("data", filepath.Join(scratch, "other")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readMediaFile(scratch, "other", 6); !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("media output was read through a symlink: %v", err)
+	}
+	if data, err := readMediaFile(scratch, "data", 5); err != nil || string(data) != "12345" {
+		t.Fatalf("output within limit = %q (%v)", data, err)
+	}
+}
+
+func TestDerivedKnowledgeFollowsSourceState(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewMemoryStore()
+	e := newLifecycleExecutor(db, nil)
+	parentChunks := store.ChunkKnowledgeText("Original reference material", "section", 900)
+	parent, err := db.PutKnowledgeDocument(ctx, store.KnowledgeDocument{
+		SourceType: "manual", SourceID: "parent", Title: "Parent", Revision: "revision-1",
+	}, parentChunks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := putTestFile(t, db, "source", "source.txt", "text/plain", []byte("Derivative result"))
+	if _, err := indexDerivedKnowledge(ctx, e,
+		map[string]any{"indexToKnowledge": true, "parentDocumentId": parent.ID},
+		"file", source.ID, "Child", "v1", source, []extractedChunk{{Location: "page:1", Text: "Derivative result"}}); err != nil {
+		t.Fatal(err)
+	}
+	assertHits := func(member string, want int) {
+		t.Helper()
+		hits, err := db.SearchKnowledge(ctx, store.KnowledgeQuery{Query: "Derivative", MemberID: member, Role: "reader", IncludeStale: true})
+		if err != nil || len(hits) != want {
+			t.Fatalf("search by %s found %+v (%v), want %d", member, hits, err, want)
+		}
+	}
+	assertHits("bob", 1)
+	parent.AllowedMembers = []string{"alice"}
+	if _, err := db.PutKnowledgeDocument(ctx, parent, parentChunks); err != nil {
+		t.Fatal(err)
+	}
+	assertHits("bob", 0)
+	assertHits("alice", 1)
+	parent.Revision = "revision-2"
+	if _, err := db.PutKnowledgeDocument(ctx, parent, parentChunks); err != nil {
+		t.Fatal(err)
+	}
+	assertHits("alice", 0)
 }

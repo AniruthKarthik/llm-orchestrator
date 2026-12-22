@@ -550,6 +550,11 @@ func (m *MemoryStore) DeleteWorkflow(ctx context.Context, workflowID string) err
 
 	delete(m.workflows, workflowID)
 	delete(m.tasks, workflowID)
+	for id, instance := range m.templateInstances {
+		if instance.WorkflowID == workflowID {
+			delete(m.templateInstances, id)
+		}
+	}
 	m.clearExecutionLocked(workflowID)
 	filteredEvents := m.events[:0]
 	for _, event := range m.events {

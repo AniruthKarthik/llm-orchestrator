@@ -3,10 +3,12 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"time"
 
+	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
@@ -17,9 +19,13 @@ import (
 type executorBudgetHook struct {
 	executor *Executor
 	actor    string
+	goal     *goalTokenBudget
 }
 
-var errModelUsageAccounting = errors.New("model usage accounting failed")
+var (
+	errModelUsageAccounting = errors.New("model usage accounting failed")
+	errUsageSettlement      = fmt.Errorf("%w: dispatched text call could not be settled", errModelUsageAccounting)
+)
 
 func (e *Executor) Alerts() *observer.AlertTracker {
 	e.mu.RLock()
@@ -68,13 +74,58 @@ func computeMicros(inTokens, outTokens int64, rate observer.ModelRate) int64 {
 	return int64(math.Ceil(usd * 1_000_000))
 }
 
-func (h executorBudgetHook) Reserve(ctx context.Context, provider, model string, task *core.Task, req providers.GenerateRequest) (string, error) {
+func (h executorBudgetHook) Reserve(ctx context.Context, provider, model string, task *core.Task, req *providers.GenerateRequest) (agents.FinishUsage, error) {
 	if task.RunID == "" {
-		return "", nil
+		return nil, nil
+	}
+	goalReservation, err := h.goal.reserve(req)
+	if err != nil {
+		h.executor.recordBudgetAlert(ctx, task.WorkflowID, task.RunID, task.ID, h.actor, provider, model, task.Attempt, err.Error())
+		return nil, err
 	}
 	rate, priced := h.executor.textModelRate(provider, model)
-	saved, err := h.reserveText(ctx, task, provider, req, rate, priced)
-	return saved.ID, err
+	reservation, err := h.reserveText(ctx, task, provider, *req, rate, priced)
+	if err != nil {
+		return nil, errors.Join(err, h.goal.finish(goalReservation, 0, false))
+	}
+	return func(ctx context.Context, usage providers.TokenUsage, callErr error) error {
+		input, output, total := usageTokens(usage)
+		var micros int64
+		if priced && total > 0 {
+			// A provider may report only a total. Charge unclassified tokens at the higher rate.
+			unclassified := total - input - output
+			if rate.InputUSDPerMillion > rate.OutputUSDPerMillion {
+				input += unclassified
+			} else {
+				output += unclassified
+			}
+			micros = computeMicros(input, output, rate)
+		}
+		if usage.TotalTokens <= 0 && (input == 0 || output == 0) && total > 0 {
+			total = max(total, reservation.ReservedTokens)
+			micros = max(micros, reservation.ReservedUSDMicros)
+		}
+		var goalCharge int64
+		switch {
+		case total == 0 && providerRequestRejected(callErr):
+		case usage.TotalTokens <= 0 && (usage.PromptTokens <= 0 || usage.CompletionTokens <= 0):
+			goalCharge = max(total, goalReservation)
+		default:
+			goalCharge = total
+		}
+		var goalErr error
+		held := goalReservation
+		if held > 0 && goalCharge > held {
+			// Charge any excess as soon as it is known. A slow workspace
+			// settlement must not let other specialists spend that capacity.
+			goalErr = h.goal.finish(held, goalCharge, false)
+			held, goalCharge = 0, 0
+		}
+		if err := h.finishProviderUsage(ctx, reservation, total, micros, callErr); err != nil {
+			return errors.Join(errUsageSettlement, err, goalErr, h.goal.finish(held, max(goalCharge, held), true))
+		}
+		return errors.Join(goalErr, h.goal.finish(held, goalCharge, false))
+	}, nil
 }
 
 func (h executorBudgetHook) reserveText(ctx context.Context, task *core.Task, provider string, req providers.GenerateRequest, rate observer.ModelRate, priced bool) (store.UsageReservation, error) {
@@ -115,36 +166,13 @@ func usageTokens(usage providers.TokenUsage) (input, output, total int64) {
 func (h executorBudgetHook) finishProviderUsage(ctx context.Context, reservation store.UsageReservation, tokens, micros int64, callErr error) error {
 	persist, cancel := persistenceContext(ctx)
 	defer cancel()
-	if providerRequestRejected(callErr) {
+	if tokens <= 0 && providerRequestRejected(callErr) {
 		return h.executor.store.ReleaseUsage(persist, reservation.ID)
 	}
 	if tokens <= 0 {
 		tokens, micros = reservation.ReservedTokens, reservation.ReservedUSDMicros
 	}
 	return h.executor.store.SettleUsage(persist, reservation.ID, tokens, micros, reservation.Priced)
-}
-
-func (h executorBudgetHook) Settle(ctx context.Context, reservationID, provider, model string, usage providers.TokenUsage) {
-	inTokens := int64(max(0, usage.PromptTokens))
-	outTokens := int64(max(0, usage.CompletionTokens))
-	total := int64(max(0, usage.TotalTokens))
-	if total == 0 {
-		total = inTokens + outTokens
-	}
-	rate, priced := h.executor.textModelRate(provider, model)
-	var micros int64
-	if priced {
-		micros = computeMicros(inTokens, outTokens, rate)
-	}
-	persist, cancel := persistenceContext(ctx)
-	defer cancel()
-	_ = h.executor.store.SettleUsage(persist, reservationID, total, micros, priced)
-}
-
-func (h executorBudgetHook) Release(ctx context.Context, reservationID string) {
-	persist, cancel := persistenceContext(ctx)
-	defer cancel()
-	_ = h.executor.store.ReleaseUsage(persist, reservationID)
 }
 
 func (e *Executor) recordBudgetAlert(ctx context.Context, wfID, runID, taskID, actor, provider, model string, attempt int, reason string) {

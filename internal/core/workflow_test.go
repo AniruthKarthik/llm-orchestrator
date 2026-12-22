@@ -12,10 +12,18 @@ func TestWorkflow_ReadyTasks(t *testing.T) {
 	t3 := NewTask("t3", w.ID, "task 3", "", nil, []string{"t1"})
 	t4 := NewTask("t4", w.ID, "task 4", "", nil, []string{"t2", "t3"})
 
-	w.AddTask(t1)
-	w.AddTask(t2)
-	w.AddTask(t3)
-	w.AddTask(t4)
+	if err := w.AddTask(t1); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AddTask(t2); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AddTask(t3); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.AddTask(t4); err != nil {
+		t.Fatal(err)
+	}
 
 	// Initially, only t1 should be ready
 	ready := w.ReadyTasks()
@@ -25,7 +33,9 @@ func TestWorkflow_ReadyTasks(t *testing.T) {
 
 	// Complete t1
 	t1.Status = TaskRunning
-	t1.Complete(nil)
+	if err := t1.Complete(nil); err != nil {
+		t.Fatal(err)
+	}
 
 	// Now t2 and t3 should be ready
 	ready = w.ReadyTasks()
@@ -48,7 +58,9 @@ func TestWorkflow_ReadyTasks(t *testing.T) {
 
 	// Complete t2
 	t2.Status = TaskRunning
-	t2.Complete(nil)
+	if err := t2.Complete(nil); err != nil {
+		t.Fatal(err)
+	}
 
 	// Still only t3 should be ready (t4 needs t3 too)
 	ready = w.ReadyTasks()
@@ -58,7 +70,9 @@ func TestWorkflow_ReadyTasks(t *testing.T) {
 
 	// Complete t3
 	t3.Status = TaskRunning
-	t3.Complete(nil)
+	if err := t3.Complete(nil); err != nil {
+		t.Fatal(err)
+	}
 
 	// Now t4 should be ready
 	ready = w.ReadyTasks()

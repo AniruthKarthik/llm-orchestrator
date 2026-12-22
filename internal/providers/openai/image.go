@@ -47,7 +47,9 @@ func (p *OpenAIProvider) GenerateImage(ctx context.Context, req providers.ImageG
 	if err != nil {
 		return nil, providers.RequestFailure(ctx, err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return nil, providers.GenerationError(p.Name(), resp)
 	}

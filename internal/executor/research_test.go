@@ -96,3 +96,51 @@ func TestResearchCollectAllowlistRatePolicyDedupMemoryAndCSVExport(t *testing.T)
 	}
 }
 
+func TestResearchDistinctKeysStayDistinct(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewMemoryStore()
+	e := newLifecycleExecutor(db, nil)
+	run := func(id string, inputRecords ...string) {
+		t.Helper()
+		var records []any
+		for _, email := range inputRecords {
+			records = append(records, map[string]any{"email": email, "company": "Acme"})
+		}
+		task := core.NewTask("research", id, "research.collect", "", map[string]any{
+			"records": records, "storeInMemory": true, "dedupeBy": "email",
+		}, nil)
+		if err := e.Execute(ctx, testWorkflow(t, id, task)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("collect", "ada+b@acme.test", "ada-b@acme.test")
+	run("repeat", "ADA+B@acme.test", "ada-b@acme.test")
+	mems, err := db.ListMemories(ctx, core.MemoryQuery{Kind: core.MemoryKindResearch})
+	if err != nil || len(mems) != 2 || mems[0].Key == mems[1].Key {
+		t.Fatalf("distinct identities did not persist separately: %+v (%v)", mems, err)
+	}
+	if _, err := db.PutMemory(ctx, core.MemoryRecord{
+		Scope: core.MemoryScopeWorkspace, Kind: core.MemoryKindResearch,
+		Key: "research:email-old-a-acme-test", Data: map[string]any{"email": "old+a@acme.test"},
+		Tags: []string{"research"},
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	run("with-legacy", "old+a@acme.test", "old-a@acme.test")
+	mems, err = db.ListMemories(ctx, core.MemoryQuery{Kind: core.MemoryKindResearch})
+	if err != nil || len(mems) != 4 {
+		t.Fatalf("a legacy slug suppressed a distinct identity or duplicated an exact match: %+v (%v)", mems, err)
+	}
+}
+
+func TestResearchLegacyUnicodeURL(t *testing.T) {
+	record := map[string]any{"sourceUrl": "https://acme.test/café"}
+	key := researchDedupeKey(record, "sourceurl")
+	if got := key.legacyMemoryKey(record); got != "research:url-https-acme-test-caf" {
+		t.Fatalf("legacy Unicode locator produces %q", got)
+	}
+	other := researchDedupeKey(map[string]any{"sourceUrl": "https://ACME.test/Café"}, "sourceurl")
+	if other == key {
+		t.Fatal("case-sensitive path was deduplicated with another path")
+	}
+}

@@ -137,8 +137,13 @@ func parseCalendarParams(input map[string]any, operation string) (calendarParams
 	p.TimeMax, _ = input["timeMax"].(string)
 	p.TimeZone, _ = input["timeZone"].(string)
 	p.TimeZone = strings.TrimSpace(p.TimeZone)
-	p.ExpectedETag, _ = input["expectedEtag"].(string)
-	p.ExpectedETag = strings.TrimSpace(p.ExpectedETag)
+	if raw, exists := input["expectedEtag"]; exists && raw != nil {
+		etag, ok := raw.(string)
+		if !ok || strings.ContainsAny(etag, "\r\n\x00") {
+			return p, fmt.Errorf("%w: invalid calendar expectedEtag", ErrNotApplied)
+		}
+		p.ExpectedETag = strings.TrimSpace(etag)
+	}
 	p.ProposeOnly, _ = input["proposeOnly"].(bool)
 	p.SendUpdates, _ = input["sendUpdates"].(string)
 	if p.SendUpdates == "" {
@@ -269,7 +274,9 @@ func (w calendarWorker) doJSON(ctx context.Context, execCtx *ExecutionContext, t
 		}
 		return nil, fmt.Errorf("calendar transport failure: %s", msg)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCalendarJSONBytes+1))
 	if err != nil || len(raw) > maxCalendarJSONBytes {
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "google_calendar", dest, "", "invalid or oversized calendar response")
@@ -456,10 +463,12 @@ func (w calendarWorker) execCancel(ctx context.Context, execCtx *ExecutionContex
 	if err != nil {
 		return nil, err
 	}
+	if p.ExpectedETag != "" {
+		req.Header.Set("If-Match", p.ExpectedETag)
+	}
 	if _, err := w.doJSON(ctx, execCtx, task, client, token, req, dest, true); err != nil {
 		return nil, err
 	}
 	w.executor.emitInteropEvent(ctx, execCtx, events.ToolInvoked, task, "google_calendar", dest, p.EventID, "")
 	return map[string]any{"connectorId": p.ConnectorID, "calendarId": p.CalendarID, "eventId": p.EventID, "canceled": true, "sendUpdates": p.SendUpdates}, nil
 }
-

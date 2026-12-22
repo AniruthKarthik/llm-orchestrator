@@ -3,8 +3,10 @@ package executor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -202,7 +204,7 @@ func parseResearchParams(input map[string]any) (researchParams, error) {
 			return p, fmt.Errorf("%w: destination host %q is blocked by network policy", ErrNotApplied, u.Hostname())
 		}
 		isLocal := isLoopbackHost(u.Hostname()) && p.AllowLoopbackTest
-		if u.Scheme != "https" && !(u.Scheme == "http" && isLocal) {
+		if u.Scheme != "https" && (u.Scheme != "http" || !isLocal) {
 			return p, fmt.Errorf("%w: only HTTPS destinations are allowed (%q)", ErrNotApplied, src.URL)
 		}
 		if !hostAllowed(u, p.AllowedHosts) {
@@ -266,36 +268,55 @@ func normalizeResearchRecord(raw map[string]any, sourceURL, retrievedAt, dataUse
 	}
 }
 
-func researchDedupeKey(rec map[string]any, mode string) string {
-	email, _ := rec["email"].(string)
-	domain, _ := rec["domain"].(string)
-	company, _ := rec["company"].(string)
-	name, _ := rec["name"].(string)
-	src, _ := rec["sourceUrl"].(string)
-	switch mode {
-	case "email":
-		if email != "" {
-			return "email:" + strings.ToLower(email)
-		}
-	case "domain":
-		if domain != "" {
-			return "domain:" + strings.ToLower(domain)
-		}
-	case "sourceurl":
-		if src != "" {
-			return "url:" + strings.ToLower(src)
-		}
+type researchIdentity struct {
+	kind   string
+	first  string
+	second string
+}
+
+func researchDedupeKey(rec map[string]any, mode string) researchIdentity {
+	read := func(key string) string {
+		value, _ := rec[key].(string)
+		return strings.TrimSpace(value)
+	}
+	email := strings.ToLower(read("email"))
+	domain := strings.ToLower(read("domain"))
+	company := strings.ToLower(read("company"))
+	name := strings.ToLower(read("name"))
+	src := read("sourceUrl")
+	if endpoint, err := url.Parse(src); err == nil && endpoint.Host != "" {
+		endpoint.Scheme = strings.ToLower(endpoint.Scheme)
+		endpoint.Host = strings.ToLower(endpoint.Host)
+		src = endpoint.String()
+	}
+	if mode == "domain" && domain != "" {
+		return researchIdentity{kind: "domain", first: domain}
+	}
+	if mode == "sourceurl" && src != "" {
+		return researchIdentity{kind: "url", first: src}
 	}
 	if email != "" {
-		return "email:" + strings.ToLower(email)
+		return researchIdentity{kind: "email", first: email}
 	}
 	if company != "" || domain != "" {
-		return "org:" + strings.ToLower(company) + "|" + strings.ToLower(domain)
+		return researchIdentity{kind: "org", first: company, second: domain}
 	}
 	if name != "" {
-		return "name:" + strings.ToLower(name) + "|" + strings.ToLower(domain)
+		return researchIdentity{kind: "name", first: name, second: domain}
 	}
-	return "url:" + strings.ToLower(src)
+	return researchIdentity{kind: "url", first: src}
+}
+
+func (r researchIdentity) memoryKey() string {
+	return fmt.Sprintf("research:v2:%x", sha256.Sum256(fmt.Appendf(nil, "%q:%q:%q", r.kind, r.first, r.second)))
+}
+
+func (r researchIdentity) legacyMemoryKey(record map[string]any) string {
+	first := r.first
+	if r.kind == "url" {
+		first, _ = record["sourceUrl"].(string)
+	}
+	return "research:" + slugKey(r.kind+":"+first+"|"+r.second)
 }
 
 type researchWorker struct {
@@ -381,7 +402,7 @@ func (w researchWorker) Execute(ctx context.Context, execCtx *ExecutionContext, 
 	}
 
 	// Deduplicate deterministically while tracking alternate source links.
-	seen := map[string]int{}
+	seen := map[researchIdentity]int{}
 	unique := make([]map[string]any, 0, len(collected))
 	skipped := 0
 	for _, rec := range collected {
@@ -415,16 +436,22 @@ func (w researchWorker) Execute(ctx context.Context, execCtx *ExecutionContext, 
 			t := time.Now().UTC().Add(time.Duration(params.MemoryTTLSeconds) * time.Second)
 			expiresAt = &t
 		}
-		for i, rec := range unique {
-			key := slugKey(researchDedupeKey(rec, params.DedupeBy))
-			if key == "" {
-				key = fmt.Sprintf("rec-%d", i)
+		for _, rec := range unique {
+			identity := researchDedupeKey(rec, params.DedupeBy)
+			legacy, err := w.executor.store.ListMemories(ctx, core.MemoryQuery{
+				Scope: core.MemoryScopeWorkspace, Kind: params.MemoryKind, Key: identity.legacyMemoryKey(rec), Limit: 1,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if len(legacy) != 0 && researchDedupeKey(legacy[0].Data, params.DedupeBy) == identity {
+				continue
 			}
 			srcURL, _ := rec["sourceUrl"].(string)
 			saved, err := w.executor.store.PutMemory(ctx, core.MemoryRecord{
 				Scope: core.MemoryScopeWorkspace,
 				Kind:  params.MemoryKind,
-				Key:   "research:" + key,
+				Key:   identity.memoryKey(),
 				Data:  rec,
 				Tags:  []string{"research", params.DataUse},
 				Provenance: core.MemoryProvenance{
@@ -436,7 +463,7 @@ func (w researchWorker) Execute(ctx context.Context, execCtx *ExecutionContext, 
 			}, 0)
 			if err != nil {
 				// Conflict means an earlier run already captured this logical key; keep going idempotently.
-				if !strings.Contains(err.Error(), "already exists") {
+				if !errors.Is(err, store.ErrMemoryExists) {
 					return nil, err
 				}
 				continue
@@ -500,4 +527,3 @@ func (w researchWorker) Execute(ctx context.Context, execCtx *ExecutionContext, 
 	w.executor.emitInteropEvent(ctx, execCtx, events.ToolInvoked, task, "research", params.DataUse, fmt.Sprintf("%d", len(unique)), "")
 	return out, nil
 }
-

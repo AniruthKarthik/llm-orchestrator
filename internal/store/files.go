@@ -23,17 +23,43 @@ import (
 const MaxFileBytes = 8 << 20
 
 type FileRecord struct {
-	Handle    core.FileHandle `json:"handle"`
-	Name      string          `json:"name"`
-	MediaType string          `json:"mediaType"`
-	Size      int             `json:"size"`
-	SHA256    string          `json:"sha256"`
-	CreatedBy string          `json:"createdBy"`
-	RunID     string          `json:"runId,omitempty"`
-	TaskID    string          `json:"taskId,omitempty"`
-	CreatedAt time.Time       `json:"createdAt"`
-	ExpiresAt time.Time       `json:"expiresAt"`
-	Data      []byte          `json:"-"`
+	Handle         core.FileHandle  `json:"handle"`
+	Name           string           `json:"name"`
+	MediaType      string           `json:"mediaType"`
+	Size           int              `json:"size"`
+	SHA256         string           `json:"sha256"`
+	CreatedBy      string           `json:"createdBy"`
+	RunID          string           `json:"runId,omitempty"`
+	TaskID         string           `json:"taskId,omitempty"`
+	CreatedAt      time.Time        `json:"createdAt"`
+	ExpiresAt      time.Time        `json:"expiresAt"`
+	Data           []byte           `json:"-"`
+	SourceFile     *core.FileHandle `json:"-"`
+	SourceRecorded bool             `json:"-"`
+}
+
+type fileVersionMetadata struct {
+	FileRecord
+	Source   *core.FileHandle `json:"sourceFile,omitempty"`
+	Recorded bool             `json:"sourceRecorded,omitempty"`
+}
+
+func decodeFileMetadata(raw []byte) (FileRecord, error) {
+	var meta fileVersionMetadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return FileRecord{}, err
+	}
+	meta.SourceFile = meta.Source
+	meta.SourceRecorded = meta.Recorded
+	return meta.FileRecord, nil
+}
+
+func copyFileSource(h *core.FileHandle) *core.FileHandle {
+	if h == nil {
+		return nil
+	}
+	copied := *h
+	return &copied
 }
 
 type FileStore interface {
@@ -58,6 +84,11 @@ func prepareFile(f FileRecord, workspace string, expected int) (FileRecord, erro
 	if f.Data == nil {
 		f.Data = []byte{}
 	}
+	if h := f.SourceFile; h != nil && (h.WorkspaceID != workspace || h.ID == "" || h.ID == f.Handle.ID || h.Version < 1) {
+		return FileRecord{}, fmt.Errorf("%w: invalid input file lineage", ErrInvalid)
+	}
+	f.SourceFile = copyFileSource(f.SourceFile)
+	f.SourceRecorded = true
 	f.Handle.Version = expected + 1
 	f.MediaType = media
 	f.CreatedAt = time.Now().UTC()
@@ -95,6 +126,7 @@ func (m *MemoryStore) PutFile(ctx context.Context, f FileRecord, expected int) (
 	f.Data = bytes.Clone(f.Data)
 	m.files[f.Handle.ID] = append(versions, f)
 	f.Data = nil
+	f.SourceFile = copyFileSource(f.SourceFile)
 	return f, nil
 }
 
@@ -113,6 +145,7 @@ func (m *MemoryStore) ReadFile(ctx context.Context, h core.FileHandle) (FileReco
 		return FileRecord{}, ErrNotFound
 	}
 	f.Data = bytes.Clone(f.Data)
+	f.SourceFile = copyFileSource(f.SourceFile)
 	return checkFile(f)
 }
 
@@ -127,6 +160,7 @@ func (m *MemoryStore) ListFiles(ctx context.Context) ([]FileRecord, error) {
 		f := versions[len(versions)-1]
 		if !m.revokedFiles[id] && f.Data != nil && time.Now().Before(f.ExpiresAt) {
 			f.Data = nil
+			f.SourceFile = copyFileSource(f.SourceFile)
 			result = append(result, f)
 		}
 	}
@@ -176,7 +210,7 @@ func (s *PostgresStore) PutFile(ctx context.Context, f FileRecord, expected int)
 	if err != nil {
 		return FileRecord{}, err
 	}
-	metadata, err := json.Marshal(f)
+	metadata, err := json.Marshal(fileVersionMetadata{FileRecord: f, Source: f.SourceFile, Recorded: f.SourceRecorded})
 	if err != nil {
 		return FileRecord{}, err
 	}
@@ -211,8 +245,8 @@ func (s *PostgresStore) ReadFile(ctx context.Context, h core.FileHandle) (FileRe
 	if err != nil {
 		return FileRecord{}, classifyPostgresError(err)
 	}
-	var f FileRecord
-	if err := json.Unmarshal(raw, &f); err != nil {
+	f, err := decodeFileMetadata(raw)
+	if err != nil {
 		return FileRecord{}, err
 	}
 	f.Data = data

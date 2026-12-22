@@ -2,9 +2,9 @@
 
 ## Purpose and capabilities
 
-LLM Orchestrator runs dependency graphs from a React workflow builder, a REST API, or the `orch` CLI. It plans deterministic stages, executes independent tasks concurrently, and routes tasks to an in-process worker or an agent backed by OpenAI, Anthropic, Gemini, or Groq. Definitions can express failure policies, approval gates, conditional branches, joins, bounded iteration, prompt budgets, and inline image inputs. Project README (repository reference `README.md`)
+LLM Orchestrator runs dependency graphs from a React workflow builder, a REST API, or the `orch` CLI. It plans deterministic stages, executes independent tasks concurrently, and routes tasks to an in-process worker or an agent backed by OpenAI, Anthropic, Gemini, or Groq. Definitions can express failure policies, approval gates, conditional branches, joins, bounded iteration, prompt budgets, and inline image inputs. [Project README](../README.md)
 
-The execution monitor shows run history, approvals, attempts, artifacts, provider usage and latency. PostgreSQL preserves immutable run definitions and results across restarts. Memory mode provides the same run model for one process lifetime. Restart reconciliation marks unfinished runs `INTERRUPTED`. Explicit continuation reuses completed work and creates a new run. [Architecture](architecture.md) · [Execution flows](execution-flows.md)
+The execution monitor shows run history, approvals, attempts, artifacts, provider usage and latency. PostgreSQL preserves immutable run definitions and results across restarts. Memory mode provides the same run model for one process lifetime. On startup, previously running executions become `INTERRUPTED` and eligible queued workflows launch from their saved definitions. Explicit continuation of an interrupted run reuses completed work under a new run ID. [Architecture](architecture.md) · [Execution flows](execution-flows.md)
 
 ## Technology and entry points
 
@@ -25,4 +25,4 @@ The server binds to loopback and uses memory storage by default. Configure `DATA
 
 ## Evidence
 
-These guides describe the tree merged at `18c17dd`. The merged implementation passed Go race tests with PostgreSQL 16, startup smoke checks, UI lint and tests, and a production build. Local Chromium and provider-fixture evidence is recorded separately from open deployment questions. [Verification](testing.md) · [Evidence limits](testing.md#scope-of-evidence)
+The earlier architecture snapshot at `18c17dd` passed Go race tests on PostgreSQL 16, startup smoke, UI lint and tests, and a production build. The current verification guide records PostgreSQL 16 and 17 checks, the forced restart and restore drill, and local Chromium and provider fixtures. Production acceptance depends on the deployment environment. [Verification](testing.md) · [Evidence limits](testing.md#scope-of-evidence)

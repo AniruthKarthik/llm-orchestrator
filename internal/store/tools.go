@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -50,10 +51,12 @@ type ToolAction struct {
 	CreatedBy        string           `json:"createdBy,omitempty"`
 	CreatedAt        time.Time        `json:"createdAt"`
 	UpdatedAt        time.Time        `json:"updatedAt"`
+	ActionRevision   string           `json:"actionRevision"`
 }
 
 type ToolStore interface {
 	PutToolAction(context.Context, ToolAction) (ToolAction, error)
+	EnrollToolCredential(ctx context.Context, name, revision string, credential CredentialRecord) error
 	PutPublicToolAction(context.Context, ToolAction) (ToolAction, error)
 	DeletePublicToolAction(context.Context, string) error
 	GetToolAction(ctx context.Context, name string) (ToolAction, error)
@@ -195,6 +198,7 @@ func (m *MemoryStore) putToolAction(ctx context.Context, t ToolAction, publicOnl
 		t.CreatedAt = now
 	}
 	t.UpdatedAt = now
+	t.ActionRevision = core.NewID()
 	m.tools[t.Name] = cloneToolAction(t)
 	return cloneToolAction(t), nil
 }
@@ -249,7 +253,7 @@ func (m *MemoryStore) deleteToolAction(ctx context.Context, name string, publicO
 	return nil
 }
 
-const toolColumns = `name, description, method, base_url, path_template, allowed_hosts, input_schema, output_schema, credential_id, auth_header, auth_scheme, side_effect, category, allowed_agents, max_response_bytes, timeout_ms, created_by, created_at, updated_at`
+const toolColumns = `name, description, method, base_url, path_template, allowed_hosts, input_schema, output_schema, credential_id, auth_header, auth_scheme, side_effect, category, allowed_agents, max_response_bytes, timeout_ms, created_by, created_at, updated_at, action_revision`
 
 func scanToolAction(row pgx.Row) (ToolAction, error) {
 	var t ToolAction
@@ -258,7 +262,7 @@ func scanToolAction(row pgx.Row) (ToolAction, error) {
 		&t.Name, &t.Description, &t.Method, &t.BaseURL, &t.PathTemplate,
 		&hostsRaw, &inRaw, &outRaw, &t.CredentialID, &t.AuthHeader, &t.AuthScheme,
 		&t.SideEffect, &t.Category, &agentsRaw, &t.MaxResponseBytes, &t.TimeoutMs,
-		&t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
+		&t.CreatedBy, &t.CreatedAt, &t.UpdatedAt, &t.ActionRevision,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ToolAction{}, ErrNotFound
@@ -319,8 +323,8 @@ func (s *PostgresStore) putToolAction(ctx context.Context, t ToolAction, publicO
 		now := time.Now().UTC()
 		var scanErr error
 		out, scanErr = scanToolAction(tx.QueryRow(ctx, `INSERT INTO tool_actions
-			(name, description, method, base_url, path_template, allowed_hosts, input_schema, output_schema, credential_id, auth_header, auth_scheme, side_effect, category, allowed_agents, max_response_bytes, timeout_ms, created_by, created_at, updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$18)
+			(name, description, method, base_url, path_template, allowed_hosts, input_schema, output_schema, credential_id, auth_header, auth_scheme, side_effect, category, allowed_agents, max_response_bytes, timeout_ms, created_by, created_at, updated_at, action_revision)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$18,$19)
 			ON CONFLICT (name) DO UPDATE SET
 				description=EXCLUDED.description, method=EXCLUDED.method, base_url=EXCLUDED.base_url,
 				path_template=EXCLUDED.path_template, allowed_hosts=EXCLUDED.allowed_hosts,
@@ -328,12 +332,12 @@ func (s *PostgresStore) putToolAction(ctx context.Context, t ToolAction, publicO
 				credential_id=EXCLUDED.credential_id, auth_header=EXCLUDED.auth_header, auth_scheme=EXCLUDED.auth_scheme,
 				side_effect=EXCLUDED.side_effect, category=EXCLUDED.category, allowed_agents=EXCLUDED.allowed_agents,
 				max_response_bytes=EXCLUDED.max_response_bytes, timeout_ms=EXCLUDED.timeout_ms,
-				updated_at=EXCLUDED.updated_at
-			WHERE NOT $19::boolean OR tool_actions.credential_id=''
+				updated_at=EXCLUDED.updated_at, action_revision=EXCLUDED.action_revision
+			WHERE NOT $20::boolean OR tool_actions.credential_id=''
 			RETURNING `+toolColumns,
 			t.Name, t.Description, t.Method, t.BaseURL, t.PathTemplate,
 			hostsRaw, inRaw, outRaw, t.CredentialID, t.AuthHeader, t.AuthScheme,
-			t.SideEffect, t.Category, agentsRaw, t.MaxResponseBytes, t.TimeoutMs, t.CreatedBy, now, publicOnly))
+			t.SideEffect, t.Category, agentsRaw, t.MaxResponseBytes, t.TimeoutMs, t.CreatedBy, now, core.NewID(), publicOnly))
 		if publicOnly && errors.Is(scanErr, ErrNotFound) {
 			return ErrManagedTool
 		}
@@ -393,6 +397,47 @@ func (s *PostgresStore) deleteToolAction(ctx context.Context, name string, publi
 			}
 			return ErrNotFound
 		}
+		return err
+	})
+}
+
+// HTTPOrigin gives the scheme and authority used for outbound authorization.
+func HTTPOrigin(u *url.URL) string {
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}
+
+func (m *MemoryStore) EnrollToolCredential(ctx context.Context, name, revision string, credential CredentialRecord) error {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	action, exists := m.tools[name]
+	if !exists || action.ActionRevision != revision || action.CredentialID != credential.ID {
+		return ErrConflict
+	}
+	m.credentials[credential.ID] = bytes.Clone(credential.Ciphertext)
+	return nil
+}
+
+func (s *PostgresStore) EnrollToolCredential(ctx context.Context, name, revision string, credential CredentialRecord) (storeErr error) {
+	defer func() { storeErr = classifyPostgresError(storeErr) }()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
+		var storedID, storedRevision string
+		err := tx.QueryRow(ctx, "SELECT credential_id,action_revision FROM tool_actions WHERE name=$1 FOR SHARE", name).Scan(&storedID, &storedRevision)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrConflict
+		}
+		if err != nil {
+			return err
+		}
+		if storedID != credential.ID || storedRevision != revision {
+			return ErrConflict
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO credentials (id,ciphertext) VALUES ($1,$2)
+			ON CONFLICT (id) DO UPDATE SET ciphertext=EXCLUDED.ciphertext`, credential.ID, credential.Ciphertext)
 		return err
 	})
 }

@@ -484,14 +484,15 @@ func (w audioTranscribeWorker) Execute(ctx context.Context, execCtx *ExecutionCo
 		name += ".json"
 	}
 	rec, err := w.executor.store.PutFile(ctx, store.FileRecord{
-		Handle:    core.FileHandle{ID: "tr-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
-		Name:      name,
-		MediaType: "application/json",
-		Data:      rawJSON,
-		CreatedBy: actor,
-		RunID:     task.RunID,
-		TaskID:    task.ID,
-		ExpiresAt: time.Now().UTC().Add(time.Duration(params.RetentionDays) * 24 * time.Hour),
+		Handle:     core.FileHandle{ID: "tr-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
+		SourceFile: &audioFile.Handle,
+		Name:       name,
+		MediaType:  "application/json",
+		Data:       rawJSON,
+		CreatedBy:  actor,
+		RunID:      task.RunID,
+		TaskID:     task.ID,
+		ExpiresAt:  time.Now().UTC().Add(time.Duration(params.RetentionDays) * 24 * time.Hour),
 	}, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%w: store transcript file: %v", ErrOutcomeUncertain, err)

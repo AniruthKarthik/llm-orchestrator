@@ -28,7 +28,11 @@ func TestSharedHosts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer service.close(context.Background())
+	defer func() {
+		if err := service.close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
 	request := func(host, key, method, body string, want int) string {
 		t.Helper()
 		req := httptest.NewRequest(method, "https://"+host+"/api/v1/workflows", strings.NewReader(body))
@@ -60,13 +64,19 @@ func TestFailedSharedStartupPreservesQueuedWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close(context.Background())
+	defer func() {
+		_ = conn.Close(context.Background())
+	}()
 	schema := "startup_" + strings.ReplaceAll(core.NewID(), "-", "")
 	quoted := pgx.Identifier{schema}.Sanitize()
 	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+quoted); err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Exec(context.Background(), "DROP SCHEMA "+quoted+" CASCADE")
+	defer func() {
+		if _, err := conn.Exec(context.Background(), "DROP SCHEMA "+quoted+" CASCADE"); err != nil {
+			t.Error(err)
+		}
+	}()
 	target, err := url.Parse(dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +113,9 @@ func TestFailedSharedStartupPreservesQueuedWork(t *testing.T) {
 	t.Setenv("DEPLOYMENT_MODE", "development")
 	t.Setenv("MIGRATIONS_PATH", "../../migrations")
 	if svc, err := openService(config.Load()); err == nil {
-		svc.close(ctx)
+		if err := svc.close(ctx); err != nil {
+			t.Error(err)
+		}
 		t.Fatal("expected late workspace setup failure")
 	}
 	db, err = store.OpenWorkspace(ctx, dsn, "../../migrations", "red")

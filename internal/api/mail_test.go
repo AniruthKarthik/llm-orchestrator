@@ -23,7 +23,9 @@ func TestSMTPSendApprovalGateAndUncertainResolutionAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() {
+		_ = ln.Close()
+	}()
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -31,7 +33,9 @@ func TestSMTPSendApprovalGateAndUncertainResolutionAPI(t *testing.T) {
 				return
 			}
 			go func(conn net.Conn) {
-				defer conn.Close()
+				defer func() {
+					_ = conn.Close()
+				}()
 				_, _ = io.WriteString(conn, "220 localhost ESMTP\r\n")
 				br := bufio.NewReader(conn)
 				for {
@@ -100,8 +104,9 @@ func TestSMTPSendApprovalGateAndUncertainResolutionAPI(t *testing.T) {
 	const pass = "smtp-api-password-secret"
 	exp := time.Now().UTC().Add(time.Hour)
 	scopes := []string{"smtp.send"}
+	destinations := map[string]string{"smtp.send": "smtp://127.0.0.1:" + port}
 	if err := server.vault.PutConnectorGrant(t.Context(), "conn-smtp", "", "imap_smtp", secrets.OAuthTokenBundle{
-		AccessToken: fmt.Sprintf(`{"username":"ops@company.test","password":%q}`, pass), ExpiresAt: exp, Scopes: scopes,
+		AccessToken: fmt.Sprintf(`{"username":"ops@company.test","password":%q}`, pass), ExpiresAt: exp, Scopes: scopes, MailDestinations: destinations,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +114,7 @@ func TestSMTPSendApprovalGateAndUncertainResolutionAPI(t *testing.T) {
 		ID: "mail-1", Provider: "imap_smtp", GrantType: store.GrantTeam, AccountLabel: "ops@company.test",
 		AuthURL: "https://mail.test/auth", TokenURL: "https://mail.test/token",
 		ClientID: "cid", CredentialID: "conn-smtp", RequestedScopes: scopes, GrantedScopes: scopes,
-		Status: store.ConnectorConnected, ExpiresAt: &exp,
+		Status: store.ConnectorConnected, ExpiresAt: &exp, MailDestinations: destinations,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +124,9 @@ func TestSMTPSendApprovalGateAndUncertainResolutionAPI(t *testing.T) {
 	wfBody := fmt.Sprintf(`{"id":"wf-smtp-api","name":"SMTP Gate","tasks":[{"id":"s1","name":"smtp.send","requiresApproval":true,"input":{"connectorId":"mail-1","host":"127.0.0.1","port":%s,"useTLS":false,"allowInsecureLocal":true,"from":"ops@company.test","to":"lead@company.test","subject":"Notice","body":"Hello Bearer %s"},"options":{"action":{"category":"message","idempotencyKey":"smtp-api-key-1"}}}]}`, port, pass)
 	call("owner-key", "POST", "/api/v1/workflows", wfBody, 201)
 	execRes := call("owner-key", "POST", "/api/v1/workflows/wf-smtp-api/execute", "", 202)
-	var started struct{ RunID string `json:"runId"` }
+	var started struct {
+		RunID string `json:"runId"`
+	}
 	_ = json.Unmarshal(execRes.Body.Bytes(), &started)
 
 	var pending []store.ApprovalRecord

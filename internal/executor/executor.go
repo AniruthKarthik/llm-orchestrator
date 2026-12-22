@@ -26,26 +26,28 @@ import (
 const maxStageWorkers = 100
 
 type Executor struct {
-	waiting          map[string][]*Reservation
-	overlapPolicies  map[string]string
-	managedProviders   bool
-	providerResolver    agents.ProviderResolver
-	modelSecretResolver ModelSecretResolver
+	waiting                map[string][]*Reservation
+	overlapPolicies        map[string]string
+	managedProviders       bool
+	providerResolver       agents.ProviderResolver
+	modelSecretResolver    ModelSecretResolver
 	modelPool              *ModelPool
 	toolSecretResolver     ToolSecretResolver
 	connectorTokenResolver ConnectorTokenResolver
-	registry           *WorkerRegistry
-	agentRegistry    *agents.AgentRegistry
-	memoryRegistry   *core.MemoryRegistry
-	toolRegistry     *core.ToolRegistry
-	toolPolicy       *core.ToolPolicy
-	pluginRegistry   plugin.Registry
-	eventBus         *events.EventBus
-	store            store.Store
-	router           Router
-	alerts           *observer.AlertTracker
-	tracer           observer.TracingProvider
-	modelPricing     map[string]observer.ModelRate
+	registry               *WorkerRegistry
+	agentRegistry          *agents.AgentRegistry
+	memoryRegistry         *core.MemoryRegistry
+	toolRegistry           *core.ToolRegistry
+	toolPolicy             *core.ToolPolicy
+	pluginRegistry         plugin.Registry
+	eventBus               *events.EventBus
+	store                  store.Store
+	router                 Router
+	alerts                 *observer.AlertTracker
+	tracer                 observer.TracingProvider
+	modelPricing           map[string]observer.ModelRate
+
+	activeSchedules sync.Map
 
 	taskMiddlewares     []TaskMiddleware
 	workflowMiddlewares []WorkflowMiddleware
@@ -73,8 +75,14 @@ func NewExecutor(
 	eventBus *events.EventBus,
 	store store.Store,
 ) *Executor {
+	registerBuiltin := func(name string, worker Worker) {
+		// Callers can pre-register a worker to override a built-in.
+		if err := registry.Register(name, worker); err != nil {
+			slog.Debug("using pre-registered worker", "name", name)
+		}
+	}
 	for _, name := range []string{"file.create", "file.read", "file.write"} {
-		registry.Register(name, fileWorker{store, name})
+		registerBuiltin(name, fileWorker{store, name})
 	}
 	exec := &Executor{
 		registry:            registry,
@@ -97,62 +105,62 @@ func NewExecutor(
 		reservations:        make(map[string]*Reservation),
 		approvals:           make(map[string]*pendingApproval),
 	}
-	registry.Register("tool.invoke", toolStepWorker{executor: exec})
-	registry.Register("mcp.call", mcpWorker{executor: exec})
-	registry.Register("a2a.invoke", a2aWorker{executor: exec})
-	registry.Register("decision.classify", decisionWorker{executor: exec})
-	registry.Register("decision.evaluate", decisionEvalWorker{executor: exec})
-	registry.Register("sheets.read", sheetsWorker{executor: exec, operation: "sheets.read"})
-	registry.Register("sheets.update", sheetsWorker{executor: exec, operation: "sheets.update"})
-	registry.Register("sheets.append", sheetsWorker{executor: exec, operation: "sheets.append"})
-	registry.Register("drive.search", driveWorker{executor: exec, operation: "drive.search"})
-	registry.Register("drive.mkdir", driveWorker{executor: exec, operation: "drive.mkdir"})
-	registry.Register("drive.upload", driveWorker{executor: exec, operation: "drive.upload"})
-	registry.Register("drive.download", driveWorker{executor: exec, operation: "drive.download"})
-	registry.Register("drive.delete", driveWorker{executor: exec, operation: "drive.delete"})
-	registry.Register("gmail.search", gmailWorker{executor: exec, operation: "gmail.search"})
-	registry.Register("gmail.fetch", gmailWorker{executor: exec, operation: "gmail.fetch"})
-	registry.Register("gmail.draft", gmailWorker{executor: exec, operation: "gmail.draft"})
-	registry.Register("gmail.send", gmailWorker{executor: exec, operation: "gmail.send"})
-	registry.Register("docs.create", docsWorker{executor: exec, operation: "docs.create"})
-	registry.Register("docs.read", docsWorker{executor: exec, operation: "docs.read"})
-	registry.Register("docs.edit", docsWorker{executor: exec, operation: "docs.edit"})
-	registry.Register("docs.export", docsWorker{executor: exec, operation: "docs.export"})
-	registry.Register("calendar.list", calendarWorker{executor: exec, operation: "calendar.list"})
-	registry.Register("calendar.freebusy", calendarWorker{executor: exec, operation: "calendar.freebusy"})
-	registry.Register("calendar.create", calendarWorker{executor: exec, operation: "calendar.create"})
-	registry.Register("calendar.update", calendarWorker{executor: exec, operation: "calendar.update"})
-	registry.Register("calendar.cancel", calendarWorker{executor: exec, operation: "calendar.cancel"})
-	registry.Register("slack.post", slackWorker{executor: exec, operation: "slack.post"})
-	registry.Register("slack.notify_approval", slackWorker{executor: exec, operation: "slack.notify_approval"})
-	registry.Register("discord.post", discordWorker{executor: exec, operation: "discord.post"})
-	registry.Register("discord.notify_approval", discordWorker{executor: exec, operation: "discord.notify_approval"})
-	registry.Register("whatsapp.send_text", whatsAppWorker{executor: exec, operation: "whatsapp.send_text"})
-	registry.Register("whatsapp.send_template", whatsAppWorker{executor: exec, operation: "whatsapp.send_template"})
-	registry.Register("imap.poll", mailWorker{executor: exec, operation: "imap.poll"})
-	registry.Register("smtp.send", mailWorker{executor: exec, operation: "smtp.send"})
-	registry.Register("memory.write", memoryWorker{executor: exec, operation: "memory.write"})
-	registry.Register("memory.read", memoryWorker{executor: exec, operation: "memory.read"})
-	registry.Register("memory.delete", memoryWorker{executor: exec, operation: "memory.delete"})
-	registry.Register("knowledge.index", knowledgeWorker{executor: exec, operation: "knowledge.index"})
-	registry.Register("knowledge.search", knowledgeWorker{executor: exec, operation: "knowledge.search"})
-	registry.Register("knowledge.status", knowledgeWorker{executor: exec, operation: "knowledge.status"})
-	registry.Register("research.collect", researchWorker{executor: exec})
-	registry.Register("crm.lookup", crmWorker{executor: exec, operation: "crm.lookup"})
-	registry.Register("crm.upsert", crmWorker{executor: exec, operation: "crm.upsert"})
-	registry.Register("report.combine", reportWorker{executor: exec})
-	registry.Register("social.capabilities", socialWorker{executor: exec, operation: "social.capabilities"})
-	registry.Register("social.read", socialWorker{executor: exec, operation: "social.read"})
-	registry.Register("social.publish", socialWorker{executor: exec, operation: "social.publish"})
-	registry.Register("automation.invoke", automationWorker{executor: exec})
-	registry.Register("sandbox.run", sandboxWorker{executor: exec})
-	registry.Register("image.generate", imageGenerateWorker{executor: exec})
-	registry.Register("audio.transcribe", audioTranscribeWorker{executor: exec})
-	registry.Register("audio.synthesize", audioSynthesizeWorker{executor: exec})
-	registry.Register("document.extract", documentExtractWorker{executor: exec})
-	registry.Register("document.convert", documentConvertWorker{executor: exec})
-	registry.Register("document.ocr", documentOCRWorker{executor: exec})
-	registry.Register("video.process", videoProcessWorker{executor: exec})
+	registerBuiltin("tool.invoke", toolStepWorker{executor: exec})
+	registerBuiltin("mcp.call", mcpWorker{executor: exec})
+	registerBuiltin("a2a.invoke", a2aWorker{executor: exec})
+	registerBuiltin("decision.classify", decisionWorker{executor: exec})
+	registerBuiltin("decision.evaluate", decisionEvalWorker{executor: exec})
+	registerBuiltin("sheets.read", sheetsWorker{executor: exec, operation: "sheets.read"})
+	registerBuiltin("sheets.update", sheetsWorker{executor: exec, operation: "sheets.update"})
+	registerBuiltin("sheets.append", sheetsWorker{executor: exec, operation: "sheets.append"})
+	registerBuiltin("drive.search", driveWorker{executor: exec, operation: "drive.search"})
+	registerBuiltin("drive.mkdir", driveWorker{executor: exec, operation: "drive.mkdir"})
+	registerBuiltin("drive.upload", driveWorker{executor: exec, operation: "drive.upload"})
+	registerBuiltin("drive.download", driveWorker{executor: exec, operation: "drive.download"})
+	registerBuiltin("drive.delete", driveWorker{executor: exec, operation: "drive.delete"})
+	registerBuiltin("gmail.search", gmailWorker{executor: exec, operation: "gmail.search"})
+	registerBuiltin("gmail.fetch", gmailWorker{executor: exec, operation: "gmail.fetch"})
+	registerBuiltin("gmail.draft", gmailWorker{executor: exec, operation: "gmail.draft"})
+	registerBuiltin("gmail.send", gmailWorker{executor: exec, operation: "gmail.send"})
+	registerBuiltin("docs.create", docsWorker{executor: exec, operation: "docs.create"})
+	registerBuiltin("docs.read", docsWorker{executor: exec, operation: "docs.read"})
+	registerBuiltin("docs.edit", docsWorker{executor: exec, operation: "docs.edit"})
+	registerBuiltin("docs.export", docsWorker{executor: exec, operation: "docs.export"})
+	registerBuiltin("calendar.list", calendarWorker{executor: exec, operation: "calendar.list"})
+	registerBuiltin("calendar.freebusy", calendarWorker{executor: exec, operation: "calendar.freebusy"})
+	registerBuiltin("calendar.create", calendarWorker{executor: exec, operation: "calendar.create"})
+	registerBuiltin("calendar.update", calendarWorker{executor: exec, operation: "calendar.update"})
+	registerBuiltin("calendar.cancel", calendarWorker{executor: exec, operation: "calendar.cancel"})
+	registerBuiltin("slack.post", slackWorker{executor: exec, operation: "slack.post"})
+	registerBuiltin("slack.notify_approval", slackWorker{executor: exec, operation: "slack.notify_approval"})
+	registerBuiltin("discord.post", discordWorker{executor: exec, operation: "discord.post"})
+	registerBuiltin("discord.notify_approval", discordWorker{executor: exec, operation: "discord.notify_approval"})
+	registerBuiltin("whatsapp.send_text", whatsAppWorker{executor: exec, operation: "whatsapp.send_text"})
+	registerBuiltin("whatsapp.send_template", whatsAppWorker{executor: exec, operation: "whatsapp.send_template"})
+	registerBuiltin("imap.poll", mailWorker{executor: exec, operation: "imap.poll"})
+	registerBuiltin("smtp.send", mailWorker{executor: exec, operation: "smtp.send"})
+	registerBuiltin("memory.write", memoryWorker{executor: exec, operation: "memory.write"})
+	registerBuiltin("memory.read", memoryWorker{executor: exec, operation: "memory.read"})
+	registerBuiltin("memory.delete", memoryWorker{executor: exec, operation: "memory.delete"})
+	registerBuiltin("knowledge.index", knowledgeWorker{executor: exec, operation: "knowledge.index"})
+	registerBuiltin("knowledge.search", knowledgeWorker{executor: exec, operation: "knowledge.search"})
+	registerBuiltin("knowledge.status", knowledgeWorker{executor: exec, operation: "knowledge.status"})
+	registerBuiltin("research.collect", researchWorker{executor: exec})
+	registerBuiltin("crm.lookup", crmWorker{executor: exec, operation: "crm.lookup"})
+	registerBuiltin("crm.upsert", crmWorker{executor: exec, operation: "crm.upsert"})
+	registerBuiltin("report.combine", reportWorker{executor: exec})
+	registerBuiltin("social.capabilities", socialWorker{executor: exec, operation: "social.capabilities"})
+	registerBuiltin("social.read", socialWorker{executor: exec, operation: "social.read"})
+	registerBuiltin("social.publish", socialWorker{executor: exec, operation: "social.publish"})
+	registerBuiltin("automation.invoke", automationWorker{executor: exec})
+	registerBuiltin("sandbox.run", sandboxWorker{executor: exec})
+	registerBuiltin("image.generate", imageGenerateWorker{executor: exec})
+	registerBuiltin("audio.transcribe", audioTranscribeWorker{executor: exec})
+	registerBuiltin("audio.synthesize", audioSynthesizeWorker{executor: exec})
+	registerBuiltin("document.extract", documentExtractWorker{executor: exec})
+	registerBuiltin("document.convert", documentConvertWorker{executor: exec})
+	registerBuiltin("document.ocr", documentOCRWorker{executor: exec})
+	registerBuiltin("video.process", videoProcessWorker{executor: exec})
 	return exec
 }
 
@@ -270,13 +278,13 @@ func (e *Executor) executeWithRetry(
 			return output, nil
 		}
 		lastErr = err
+		if errors.Is(err, ErrOutcomeUncertain) || errors.Is(err, core.ErrToolApprovalBlocked) || errors.Is(err, errUsageSettlement) {
+			return nil, errors.Join(err, ctx.Err())
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if errors.Is(err, ErrOutcomeUncertain) {
-			break
-		}
-		if governed, _ := ctx.Value(governedActionKey{}).(bool); governed && !errors.Is(err, ErrNotApplied) {
+		if effect, _ := ctx.Value(governedActionKey{}).(store.ActionEffect); effect.IdempotencyKey != "" && !errors.Is(err, ErrNotApplied) {
 			break
 		}
 		if providers.IsThrottled(err) && e.alerts != nil {
@@ -346,6 +354,13 @@ func (e *Executor) Resume(ctx context.Context, id string) error {
 }
 
 func (e *Executor) execute(ctx context.Context, workflow *core.Workflow, run store.RunRecord, inherited []store.ArtifactRecord) error {
+	release, publishedApp, err := e.appRunEnrollment(ctx, run)
+	if err != nil {
+		return fmt.Errorf("verify run enrollment: %w", err)
+	}
+	if publishedApp {
+		ctx = store.WithAppConnectorBindings(ctx, release.ConnectionBindings)
+	}
 	if err := dag.ValidateDefinition(workflow); err != nil {
 		return err
 	}
@@ -388,7 +403,7 @@ func (e *Executor) execute(ctx context.Context, workflow *core.Workflow, run sto
 	// Materialize an accepted run even if shutdown canceled it before its goroutine started.
 	prepareCtx, prepareCancel := persistenceContext(ctx)
 	defer prepareCancel()
-	if err := e.claimRun(prepareCtx, store.WorkflowToRecord(workflow), records, execCtx.requestedBy); err != nil {
+	if _, err := e.claimRun(prepareCtx, store.WorkflowToRecord(workflow), records, execCtx.requestedBy); err != nil {
 		if errors.Is(err, store.ErrBudgetExhausted) {
 			for _, task := range workflow.GetTasks() {
 				if !task.IsFinished() {
@@ -455,10 +470,10 @@ func (e *Executor) execute(ctx context.Context, workflow *core.Workflow, run sto
 	return e.finishWorkflow(ctx, workflow, runErr, caller.Err() != nil)
 }
 
-func (e *Executor) claimRun(ctx context.Context, workflow store.WorkflowRecord, tasks []store.TaskRecord, actor string) error {
-	err := e.store.StartRun(ctx, workflow, tasks)
+func (e *Executor) claimRun(ctx context.Context, workflow store.WorkflowRecord, tasks []store.TaskRecord, actor string) (finalized bool, err error) {
+	err = e.store.StartRun(ctx, workflow, tasks)
 	if !errors.Is(err, store.ErrBudgetExhausted) {
-		return err
+		return false, err
 	}
 	persist, cancel := persistenceContext(ctx)
 	now := time.Now().UTC()
@@ -466,13 +481,13 @@ func (e *Executor) claimRun(ctx context.Context, workflow store.WorkflowRecord, 
 	finishErr := e.store.FinishRun(persist, workflow, store.RunFailed, err.Error())
 	cancel()
 	if finishErr != nil {
-		return errors.Join(err, fmt.Errorf("finish quota-rejected run: %w", finishErr))
+		return false, errors.Join(err, fmt.Errorf("finish quota-rejected run: %w", finishErr))
 	}
 	e.broadcastEvent(store.RunTransition(workflow, store.RunFailed, err.Error()))
 	auditCtx, stopAudit := persistenceContext(ctx)
 	defer stopAudit()
 	e.recordBudgetAlert(auditCtx, workflow.ID, workflow.RunID, "", actor, "", "", 0, err.Error())
-	return err
+	return true, err
 }
 
 func (e *Executor) runStage(ctx context.Context, cancel context.CancelFunc, execCtx *ExecutionContext, workflow *core.Workflow, stage dag.ExecutionStage) (error, error) {
@@ -522,11 +537,15 @@ func (e *Executor) runStage(ctx context.Context, cancel context.CancelFunc, exec
 		if errors.Is(err, context.Canceled) {
 			status = core.TaskCanceled
 		}
+		terminal := errors.Is(err, ErrOutcomeUncertain) || errors.Is(err, errUsageSettlement)
+		if terminal {
+			cancel()
+		}
 		persistErr := e.finishTask(taskCtx, workflow.ID, task, status, err)
 		policy := task.GetFailurePolicy()
 		failFast := policy == core.FailurePolicyFailFast ||
 			(policy == "" && workflow.GetFailurePolicy() != core.FailurePolicyContinueOnFailure)
-		outcomes[index] = outcome{err: err, required: policy != core.FailurePolicyContinueOnFailure, stop: persistErr}
+		outcomes[index] = outcome{err: err, required: terminal || policy != core.FailurePolicyContinueOnFailure, stop: persistErr}
 		if failFast || persistErr != nil {
 			cancel()
 		}
@@ -749,10 +768,12 @@ func (e *Executor) runTask(ctx context.Context, execCtx *ExecutionContext, stage
 		return err
 	}
 	runAttempt := func(ctx context.Context, ec *ExecutionContext, attempt *core.Task) (map[string]any, error) {
-		if err := limiter.Acquire(ctx); err != nil {
+		permit := &taskAttemptPermit{limiter: limiter, task: task}
+		if err := permit.acquire(ctx); err != nil {
 			return nil, err
 		}
-		defer limiter.Release()
+		defer permit.release()
+		ctx = context.WithValue(ctx, taskAttemptPermitKey{}, permit)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -945,7 +966,7 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("no worker or agent for task %s", task.ID)
 	}
-	invoker := governedToolInvoker{executor: e, execCtx: execCtx}
+	invoker := governedToolInvoker{executor: e, execCtx: execCtx, modelDirected: true}
 	if len(ids) == 1 && execCtx != nil && (execCtx.runInput != nil || len(execCtx.pinnedSkills) > 0) {
 		if baseAgent, found := registry.Get(ids[0]); found {
 			cloned := baseAgent.Clone()
@@ -992,7 +1013,7 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 		WithEventSink(e.publishEvent).
 		WithProviderResolver(e.providerResolver).
 		WithManagedProviders(e.managedProviders).
-		WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy}).
+		WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy, goal: execCtx.goalBudget}).
 		WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy).
 		WithToolInvoker(invoker)
 	return func(ctx context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
@@ -1035,7 +1056,7 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 				return output, nil
 			}
 			last = err
-			if !providers.CanFallback(err) {
+			if errors.Is(err, ErrOutcomeUncertain) || errors.Is(err, core.ErrToolApprovalBlocked) || !providers.CanFallback(err) {
 				break
 			}
 		}

@@ -1,15 +1,13 @@
 package secrets
 
 import (
-	"os"
 	"testing"
 )
 
 func TestEnvSecretManager(t *testing.T) {
 	sm := NewEnvSecretManager()
 
-	os.Setenv("TEST_KEY", "secret_value")
-	defer os.Unsetenv("TEST_KEY")
+	t.Setenv("TEST_KEY", "secret_value")
 
 	val, err := sm.Get("TEST_KEY")
 	if err != nil {

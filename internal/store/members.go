@@ -2,8 +2,11 @@ package store
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 )
 
 type Member struct {
@@ -102,7 +105,7 @@ func (s *PostgresStore) CreateMember(ctx context.Context, m Member) error {
 
 func (s *PostgresStore) MemberByDigest(ctx context.Context, digest string) (Member, error) {
 	m := Member{KeyDigest: digest}
-	err := s.pool.QueryRow(ctx, "SELECT id,kind,role FROM workspace_members WHERE key_digest=$1", digest).Scan(&m.ID, &m.Kind, &m.Role)
+	err := s.pool.QueryRow(ctx, "SELECT id,kind,role,key_digest FROM workspace_members WHERE key_digest=$1", digest).Scan(&m.ID, &m.Kind, &m.Role, &m.KeyDigest)
 	return m, classifyPostgresError(err)
 }
 
@@ -176,4 +179,39 @@ func (s *PostgresStore) MemberByID(ctx context.Context, id string) (Member, erro
 	var member Member
 	err := s.pool.QueryRow(ctx, "SELECT id,kind,role FROM workspace_members WHERE id=$1", id).Scan(&member.ID, &member.Kind, &member.Role)
 	return member, classifyPostgresError(err)
+}
+
+// ErrAdmissionActor indicates that a background source lacks execution authority.
+var ErrAdmissionActor = errors.New("execution source must be enrolled by an authorized operator")
+
+type AdmissionIdentity struct {
+	MemberID  string
+	KeyDigest string
+}
+
+func (a AdmissionIdentity) IsOwner() bool {
+	return a.MemberID == "owner" && a.KeyDigest == "owner"
+}
+
+func (m *MemoryStore) requireAdmissionActor(actor AdmissionIdentity) error {
+	member := m.members[actor.MemberID]
+	if actor.IsOwner() || (actor.KeyDigest != "" && member.KeyDigest == actor.KeyDigest && member.Role == "operator") {
+		return nil
+	}
+	return ErrAdmissionActor
+}
+
+func requirePostgresAdmissionActor(ctx context.Context, tx pgx.Tx, actor AdmissionIdentity) error {
+	if actor.IsOwner() {
+		return nil
+	}
+	if actor.MemberID == "" || actor.KeyDigest == "" {
+		return ErrAdmissionActor
+	}
+	var id string
+	err := tx.QueryRow(ctx, "SELECT id FROM workspace_members WHERE id=$1 AND key_digest=$2 AND role='operator' FOR SHARE", actor.MemberID, actor.KeyDigest).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrAdmissionActor
+	}
+	return err
 }

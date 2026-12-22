@@ -7,10 +7,13 @@
 | Go race suite | `make test` |
 | PostgreSQL integration | Set `TEST_DB_URL` to a disposable database with schema creation and drop permission, then run `make test` |
 | Startup and health | `make smoke` |
+| Go lint and dependencies | With golangci-lint v2.16.0 on PATH, run `make lint`, `go vet ./...`, `go mod tidy -diff` and `go mod verify` |
+| Forced restart and restore | Set `TEST_DEPLOYMENT_DRILL=1` and `TEST_DB_URL`, then run `go test -race -count=1 -run '^TestDeploymentCrashAndRestore$' ./cmd/server`. Use a disposable PostgreSQL instance and a role that can create and drop test databases. Put `pg_dump`, `pg_restore`, and `psql` on PATH |
+| Required native media checks | `make test-media` requires Poppler, FFmpeg and Tesseract with English data. Install a font such as DejaVu for FFmpeg's image OCR fixture |
 | UI lint, event tests and build | In `ui`, run `npm ci`, `npm run lint`, `node --test tests/*.test.mjs`, and `npm run build` |
 | Planning and prompt benchmarks | Go benchmarks in the DAG, agents and core packages provide deep/wide, multilingual prompt and artifact lookup measurements |
 
-CI runs Go with PostgreSQL 16 and a separate Node 22 UI job. A configured integration endpoint that cannot connect or migrate fails the suite.
+CI runs Go with PostgreSQL 16 and 17, plus dedicated jobs for Go lint and module verification, forced restart and restore, and required native media and image checks. A separate Node 22 job runs UI verification. A configured integration endpoint that cannot connect or migrate fails the suite. [CI workflow](../.github/workflows/ci.yml)
 
 ## What the tests establish
 
@@ -18,12 +21,12 @@ CI runs Go with PostgreSQL 16 and a separate Node 22 UI job. A configured integr
 - Executor tests cover wide stages, concurrency, branch and failure policies, approvals, continuation, timeout and retry budgets.
 - API tests cover session/CSRF, scoped triggers, run history, cancellation, trace analytics, live overflow recovery and shutdown.
 - Provider adapter tests use fake HTTP servers for all four providers, including authentication failures, throttling, malformed or empty responses, timeouts and cancellation.
-- Storage tests check snapshot isolation, PostgreSQL migrations through version 14, durable transitions, query plans, event pages and a read blocked by a table lock.
+- Storage tests check snapshot isolation, PostgreSQL migrations through version 42, durable transitions, query plans, event pages and a read blocked by a table lock.
 - The UI event tests exercise filtering, deduplication and deterministic merging. The recorded local Chromium smoke also covered search and pagination across 51 workflows, authenticated execution, approval/rejection, reconnect and CLI replay after server restart.
 
 ## Scope of evidence
 
-The implementation merge passed the Go race and PostgreSQL 16 suite, startup smoke, UI lint, UI tests and production build. The local browser and provider fixtures validate the repository's integrations with test services. Plan verification evidence (repository reference `plan.md`)
+The December 22 backend hardening run passed the Go race suite, including forced recovery and restore, on disposable PostgreSQL 16.11 and 17.7. Startup smoke verified fail-closed database initialization, explicit development fallback and scoped trigger configuration. The Node 22 UI lint, tests, build and all three Chromium suites passed with local fixtures. The production image passed native media tool checks as its unprivileged user. These checks cover local workloads and simulated providers. [Deployment acceptance criteria](r4-deployment-evaluation.md)
 
 ## Markdown-only retrieval checks
 
@@ -55,4 +58,4 @@ A Markdown-only review exercised combinations across guides. For example, the re
 
 From `ui/`, run `npm ci`, `npm run build`, `npx playwright-core install chromium`, and `npm run test:browser`. The smoke test starts the real server entry point on a temporary loopback port with an in-memory store and a build-tagged fake provider. It verifies browser login, workflow creation and execution, reconnection on reload, approval and rejection, usage display, and historical artifacts for two workflows that share a task ID. CI installs Chromium with its system dependencies. Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` to use an existing Chromium binary for a local run.
 
-Use the Go integration suite to test PostgreSQL persistence, schema migration and restart behavior. The Chromium smoke keeps its test runs in memory.
+Run `npm run test:browser:u01` for the operator workflow and `npm run test:browser:u03` for published apps. The browser suites use in-memory storage. Use the Go integration suite and deployment drill for PostgreSQL persistence, schema upgrades and restart behavior.

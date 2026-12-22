@@ -169,3 +169,8 @@ func (s *Server) identify(ctx context.Context, digest string) (store.Member, err
 	}
 	return s.store.MemberByDigest(ctx, digest)
 }
+
+func requestAdmissionIdentity(ctx context.Context) store.AdmissionIdentity {
+	member, _ := ctx.Value(memberKey{}).(store.Member)
+	return store.AdmissionIdentity{MemberID: member.ID, KeyDigest: member.KeyDigest}
+}

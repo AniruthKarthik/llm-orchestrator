@@ -28,7 +28,11 @@ func TestCredentialLifecycle(t *testing.T) {
 	if err != nil || bytes.Contains(row.Ciphertext, []byte(secret)) {
 		t.Fatal("credential storage", err)
 	}
-	for _, wrong := range []Scope{{"other", "openai", "generate"}, {"agent", "groq", "generate"}, {"agent", "openai", "send"}} {
+	for _, wrong := range []Scope{
+		{AgentID: "other", Provider: "openai", Action: "generate"},
+		{AgentID: "agent", Provider: "groq", Action: "generate"},
+		{AgentID: "agent", Provider: "openai", Action: "send"},
+	} {
 		if _, err := vault.resolve(ctx, "report", wrong); !errors.Is(err, ErrDenied) {
 			t.Fatal("scope", err)
 		}
@@ -94,8 +98,8 @@ func TestVaultCrossActionIsolationAndRedactedErrors(t *testing.T) {
 	if _, err := vault.ResolveModelSecret(ctx, "oauth-cs", "connector:gws", "google_workspace"); !errors.Is(err, ErrDenied) {
 		t.Fatalf("client secret leaked via ResolveModelSecret: %v", err)
 	}
-	if _, err := vault.ResolveToolSecret(ctx, "gen", "ag", "local"); !errors.Is(err, ErrDenied) {
-		t.Fatalf("model secret leaked via ResolveToolSecret: %v", err)
+	if _, err := vault.ResolveBoundToolSecret(ctx, "gen", "ag", "local", "https://fixture.test", "revision"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("model secret leaked via ResolveBoundToolSecret: %v", err)
 	}
 	if _, err := vault.ResolveConnectorClientSecret(ctx, "tool", "gws", "google_workspace"); !errors.Is(err, ErrDenied) {
 		t.Fatalf("tool secret leaked via ResolveConnectorClientSecret: %v", err)

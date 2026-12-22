@@ -20,9 +20,10 @@ import (
 )
 
 func TestAutomationBridgeAndSandboxIsolationBoundsCancellation(t *testing.T) {
-	var autoMode atomic.Int32
+	var autoMode, autoCalls atomic.Int32
 	var gotCorr atomic.Value
 	autoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		autoCalls.Add(1)
 		gotCorr.Store(r.Header.Get("X-Orch-Correlation-ID"))
 		b, _ := io.ReadAll(r.Body)
 		var env map[string]any
@@ -84,8 +85,17 @@ func TestAutomationBridgeAndSandboxIsolationBoundsCancellation(t *testing.T) {
 		"provider": "zapier", "webhookUrl": autoSrv.URL, "allowedHosts": []any{au.Host}, "allowLoopbackTest": true,
 		"callbackUrl": "https://orch.example/api/v1/triggers/tr-1/events",
 	}, nil)
-	if err := exec.Execute(ctx, testWorkflow(t, "wf-a2", asyncTask)); err != nil || asyncTask.Output["status"] != "pending_callback" {
-		t.Fatalf("expected pending_callback on 202, got err=%v out=%#v", err, asyncTask.Output)
+	asyncTask.RetryPolicy = &core.RetryPolicy{MaxRetries: 2}
+	asyncWorkflow := testWorkflow(t, "wf-a2", asyncTask)
+	if err := exec.Execute(ctx, asyncWorkflow); !errors.Is(err, ErrOutcomeUncertain) {
+		t.Fatalf("HTTP 202 completed workflow instead of leaving its effect unresolved: %v", err)
+	}
+	if autoCalls.Load() != 2 || len(asyncTask.GetOutput()) != 0 {
+		t.Fatalf("accepted automation was retried or published as a completed output: %d calls, %#v", autoCalls.Load(), asyncTask.GetOutput())
+	}
+	effects, lookupErr := s.ListActionEffects(ctx, asyncWorkflow.RunID, store.EffectUncertain, 10)
+	if lookupErr != nil || len(effects) != 1 || effects[0].ExternalRef == "" || effects[0].ExternalRef != gotCorr.Load() {
+		t.Fatalf("accepted automation did not retain its correlation: %+v (%v)", effects, lookupErr)
 	}
 	autoMode.Store(2)
 	if err := exec.Execute(ctx, testWorkflow(t, "wf-a3", core.NewTask("a3", "wf-a3", "automation.invoke", "", map[string]any{
@@ -96,10 +106,10 @@ func TestAutomationBridgeAndSandboxIsolationBoundsCancellation(t *testing.T) {
 
 	// 2. Sandbox denies missing allowlist, wrong host, and high-risk writes unless authorized.
 	for name, input := range map[string]map[string]any{
-		"no allowlist":     {"kind": "browser", "fixtureUrl": fixSrv.URL, "allowLoopbackTest": true},
-		"disallowed host":  {"kind": "browser", "fixtureUrl": fixSrv.URL, "allowedHosts": []any{"evil.example"}, "allowLoopbackTest": true},
-		"DELETE denied":    {"kind": "browser", "fixtureUrl": fixSrv.URL, "allowedHosts": []any{fu.Host}, "allowLoopbackTest": true, "method": "DELETE"},
-		"transfer denied":  {"kind": "script", "fixtureUrl": fixSrv.URL, "allowedHosts": []any{fu.Host}, "allowLoopbackTest": true, "action": "transfer"},
+		"no allowlist":    {"kind": "browser", "fixtureUrl": fixSrv.URL, "allowLoopbackTest": true},
+		"disallowed host": {"kind": "browser", "fixtureUrl": fixSrv.URL, "allowedHosts": []any{"evil.example"}, "allowLoopbackTest": true},
+		"DELETE denied":   {"kind": "browser", "fixtureUrl": fixSrv.URL, "allowedHosts": []any{fu.Host}, "allowLoopbackTest": true, "method": "DELETE"},
+		"transfer denied": {"kind": "script", "fixtureUrl": fixSrv.URL, "allowedHosts": []any{fu.Host}, "allowLoopbackTest": true, "action": "transfer"},
 	} {
 		if err := exec.Execute(ctx, testWorkflow(t, "wf-sb", core.NewTask("s", "wf-sb", "sandbox.run", "", input, nil))); !errors.Is(err, ErrNotApplied) {
 			t.Fatalf("%s: expected ErrNotApplied, got %v", name, err)
@@ -130,4 +140,3 @@ func TestAutomationBridgeAndSandboxIsolationBoundsCancellation(t *testing.T) {
 		t.Fatalf("expected fast cancellation, got err=%v elapsed=%v", err, time.Since(start))
 	}
 }
-

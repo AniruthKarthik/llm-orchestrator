@@ -19,34 +19,38 @@ func (s *PostgresStore) SaveDefinition(ctx context.Context, def Definition, repl
 	}
 
 	return s.writeTx(ctx, func(tx pgx.Tx) error {
-		wf := def.Workflow
-		if replace {
-			if err := updateWorkflow(ctx, tx, wf); err != nil {
-				return err
-			}
-			if err := clearExecution(ctx, tx, wf.ID); err != nil {
-				return err
-			}
-		} else {
-			_, err := tx.Exec(ctx, `INSERT INTO workflows
-				(id, name, description, status, created_at, timeout, failure_policy)
-				VALUES ($1,$2,$3,$4,$5,$6,$7)`, wf.ID, wf.Name, wf.Description,
-				wf.Status, wf.CreatedAt, int64(wf.Timeout), wf.FailurePolicy)
-			if err != nil {
-				var pgErr *pgconn.PgError
-				if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-					return fmt.Errorf("%w: workflow %s", ErrConflict, wf.ID)
-				}
-				return err
-			}
-		}
-		for _, agent := range def.Agents {
-			if err := saveAgent(ctx, tx, agent); err != nil {
-				return err
-			}
-		}
-		return replaceTasks(ctx, tx, wf.ID, def.Tasks)
+		return saveDefinition(ctx, tx, def, replace)
 	})
+}
+
+func saveDefinition(ctx context.Context, tx pgx.Tx, def Definition, replace bool) error {
+	wf := def.Workflow
+	if replace {
+		if err := updateWorkflow(ctx, tx, wf); err != nil {
+			return err
+		}
+		if err := clearExecution(ctx, tx, wf.ID); err != nil {
+			return err
+		}
+	} else {
+		_, err := tx.Exec(ctx, `INSERT INTO workflows
+			(id, name, description, status, created_at, timeout, failure_policy)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)`, wf.ID, wf.Name, wf.Description,
+			wf.Status, wf.CreatedAt, int64(wf.Timeout), wf.FailurePolicy)
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return fmt.Errorf("%w: workflow %s", ErrConflict, wf.ID)
+			}
+			return err
+		}
+	}
+	for _, agent := range def.Agents {
+		if err := saveAgent(ctx, tx, agent); err != nil {
+			return err
+		}
+	}
+	return replaceTasks(ctx, tx, wf.ID, def.Tasks)
 }
 
 func (s *PostgresStore) PrepareExecution(ctx context.Context, wf WorkflowRecord, tasks []TaskRecord, resume bool) (storeErr error) {

@@ -27,7 +27,9 @@ func TestEnterpriseTablesSurvivePostgresCloseReopenAndIsolateSchemas(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer admin.Close(ctx)
+	defer func() {
+		_ = admin.Close(ctx)
+	}()
 	for _, sc := range []string{schemaA, schemaB} {
 		if _, err := admin.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{sc}.Sanitize()); err != nil {
 			t.Fatal(err)
@@ -155,4 +157,3 @@ func withSearchPath(t *testing.T, baseURL, schema string) string {
 	u.RawQuery = q.Encode()
 	return u.String()
 }
-

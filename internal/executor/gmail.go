@@ -160,7 +160,7 @@ func parseGmailBaseURL(raw string) (string, error) {
 	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
 		return "", fmt.Errorf("%w: invalid gmail baseUrl", ErrNotApplied)
 	}
-	if u.String() != defaultGmailBaseURL && !(u.Scheme == "http" && isLocalLoopback(u.Hostname())) {
+	if u.String() != defaultGmailBaseURL && (u.Scheme != "http" || !isLocalLoopback(u.Hostname())) {
 		return "", fmt.Errorf("%w: gmail baseUrl override must be loopback HTTP or %s", ErrNotApplied, defaultGmailBaseURL)
 	}
 	return raw, nil
@@ -289,7 +289,9 @@ func (w gmailWorker) doJSON(ctx context.Context, execCtx *ExecutionContext, task
 		}
 		return nil, fmt.Errorf("gmail transport failure: %s", msg)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxGmailRespBytes+1))
 	if err != nil || len(raw) > maxGmailRespBytes {
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "gmail", dest, "", "invalid or oversized gmail response")

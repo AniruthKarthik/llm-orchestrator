@@ -1,6 +1,6 @@
 # R4 deployment and integration evaluation
 
-The disposable local pilot passed against PostgreSQL 16 using a fake provider. A workflow-scoped credential started one approved test workflow, got the same run ID on duplicate delivery, and polled it to completion. Cross-workflow starts and detail reads returned HTTP 403. The pilot exited unsuccessfully on terminal failure and on a polling deadline. External workers, shared deployment, retrieval, and chat remain at evaluation by request. [Trigger configuration](../README.md#scoped-workflow-triggers-for-ci)
+The disposable local pilot passed against PostgreSQL 16 using a fake provider. A workflow-scoped credential started one approved test workflow, got the same run ID on duplicate delivery, and polled it to completion. Cross-workflow starts and detail reads returned HTTP 403. The pilot exited unsuccessfully on terminal failure and on a polling deadline. External workers, shared workspace runtimes, retrieval and outbound chat now have fixture coverage. Production acceptance still depends on an owned deployment and workload. [Trigger configuration](../README.md#scoped-workflow-triggers-for-ci)
 
 Run the same checks against an owned workflow with [the pilot script](../scripts/ci-workflow-pilot.py). Set `WORKFLOW_TRIGGER_KEY` in the job environment. Pass the server origin, the approved workflow ID, a different workflow ID for the denial check, and a stable delivery ID. The approved workflow must complete without operator intervention.
 
@@ -19,7 +19,7 @@ python3 scripts/ci-workflow-pilot.py --url http://127.0.0.1:8080 \
 
 ## Remote worker contract
 
-Today the executor reserves workflows in the current process and resolves worker factories from an in-process registry. Preserve that execution path for local runs. Add a versioned remote transport only after choosing a workload with a defined input and output schema. [Workflow admission](../internal/executor/admission.go#L32) · [Worker interface](../internal/executor/worker.go#L12)
+The executor supports in-process workers and external assignments for registered task types. Registration binds the action, destinations and resource limits. Claims carry a deadline and `leaseEpoch`, and the store validates the worker and lease when accepting a result. Choose an owned workload and use the criteria below to evaluate the deployment. [Worker routes](../internal/api/workers.go) · [Worker interface](../internal/executor/worker.go)
 
 1. Dispatch a typed, immutable request with the authorization scope, workflow and run IDs, task and iteration IDs, attempt number, opaque dispatch ID, payload digest, and deadline. Give the worker credentials limited to claiming, renewing, and reporting its assignment. Bind completion to the dispatch digest and current assignment.
 2. Run a registered worker in an unprivileged environment with a resource limit, isolated scratch space, restricted network egress, and a deadline. Keep the orchestrator database and provider credentials outside the worker. Accept the registered task type and validated input fields. Workflows select a registered worker and its typed inputs.
@@ -28,7 +28,7 @@ Today the executor reserves workflows in the current process and resolves worker
 
 ## Multiple executors on one store
 
-The current server acquires a session-level advisory lock for its schema before marking unfinished runs interrupted. Session-level locks end with their database session. The writes today carry no ownership generation, so startup exclusion alone cannot reject a stale executor's writes after its lock session ends. Run one executor per schema until acquisition, fencing, and reconciliation are implemented together. [Server startup](../cmd/server/main.go#L73) · [PostgreSQL ownership code](../internal/store/postgres_runs.go#L439) · [PostgreSQL advisory locks](https://www.postgresql.org/docs/16/explicit-locking.html#ADVISORY-LOCKS)
+Run one executor per PostgreSQL schema. The runtime holds a session-level advisory lock and advances `owner_epoch` on acquisition. Fenced writes check that generation before committing. Running multiple executors in one schema would require per-run leases and coordination beyond this workspace-level ownership contract. [Server startup](../cmd/server/runtime.go) · [Owner write checks](../internal/store/owner.go)
 
 1. Store an owner, expiry, and monotonically increasing generation for each active run. Claim and renew leases atomically using PostgreSQL's clock. On renewal failure, stop scheduling new work. Make the expiration policy explicit for approval waits and long provider calls.
 2. Require the current generation in the transactions that commit task states, results, checkpoints, approvals, audit records, and terminal run status. Publish from committed transitions. Restrict reconciliation to expired or unowned runs and preserve the interrupted outcome for uncertain billable or side-effecting work.

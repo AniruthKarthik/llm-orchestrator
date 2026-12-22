@@ -25,7 +25,9 @@ func TestConcurrencyStress(t *testing.T) {
 	tp := core.NewToolPolicy()
 
 	// Register a simple worker
-	wr.Register("test-task", &dummyWorker{})
+	if err := wr.Register("test-task", &dummyWorker{}); err != nil {
+		t.Fatal(err)
+	}
 
 	exec := NewExecutor(wr, ar, mem, tr, tp, eb, s)
 	exec.WithConcurrencyLimit(50)
@@ -50,7 +52,10 @@ func TestConcurrencyStress(t *testing.T) {
 					deps = []string{fmt.Sprintf("t-%d-%d", id, j-1)}
 				}
 				task := core.NewTask(taskID, wfID, "test-task", "desc", nil, deps)
-				workflow.AddTask(task)
+				if err := workflow.AddTask(task); err != nil {
+					t.Error(err)
+					return
+				}
 			}
 
 			if err := exec.Execute(context.Background(), workflow); err != nil {
@@ -82,15 +87,23 @@ func TestWideStageCompletesWithBoundedWorkers(t *testing.T) {
 	bus := events.NewEventBus(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	defer bus.Shutdown(ctx)
+	defer func() {
+		if err := bus.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
 	workers := NewWorkerRegistry()
-	workers.Register("constant", constantWorkflowWorker{})
+	if err := workers.Register("constant", constantWorkflowWorker{}); err != nil {
+		t.Fatal(err)
+	}
 	exec := NewExecutor(workers, agents.NewAgentRegistry(), core.NewMemoryRegistry(),
 		core.NewToolRegistry(), core.NewToolPolicy(), bus, db).WithConcurrencyLimit(4)
 	wf := core.NewWorkflow("wide", "Wide", "")
 	for i := range maxStageWorkers*2 + 3 {
 		id := fmt.Sprintf("task-%03d", i)
-		wf.AddTask(core.NewTask(id, wf.ID, "constant", "", nil, nil))
+		if err := wf.AddTask(core.NewTask(id, wf.ID, "constant", "", nil, nil)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := exec.Execute(ctx, wf); err != nil {
 		t.Fatal(err)

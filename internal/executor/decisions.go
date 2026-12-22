@@ -632,7 +632,8 @@ func (e *Executor) ExecuteDecision(ctx context.Context, execCtx *ExecutionContex
 	}
 
 	var retErr error
-	if primary.Outcome == DecisionOutcomeInvalid {
+	switch primary.Outcome {
+	case DecisionOutcomeInvalid:
 		res.Invalid = true
 		res.Decision = nil
 		res.Consensus = false
@@ -646,10 +647,10 @@ func (e *Executor) ExecuteDecision(ctx context.Context, execCtx *ExecutionContex
 		default:
 			retErr = fmt.Errorf("invalid decision output: %s", primary.Error)
 		}
-	} else if primary.Outcome == DecisionOutcomeAbstain {
+	case DecisionOutcomeAbstain:
 		res.Abstained = true
 		res.Decision = nil
-	} else if primary.Outcome == DecisionOutcomeReview {
+	case DecisionOutcomeReview:
 		res.NeedsReview = true
 		res.Decision = nil
 	}

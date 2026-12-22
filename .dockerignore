@@ -2,6 +2,7 @@
 .agents
 .aws
 .codex
+.codex-local
 **/node_modules
 ui/dist
 ui/dist-ssr

@@ -252,7 +252,9 @@ func (w discordWorker) Execute(ctx context.Context, execCtx *ExecutionContext, t
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "discord", dest, "", msg)
 		return nil, fmt.Errorf("%w: discord transport failure: %s", ErrOutcomeUncertain, msg)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscordRespBytes+1))
 	if err != nil || len(raw) > maxDiscordRespBytes {
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "discord", dest, "", "invalid or oversized discord response")

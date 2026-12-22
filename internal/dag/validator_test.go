@@ -14,8 +14,12 @@ func TestValidator_Validate(t *testing.T) {
 		w := core.NewWorkflow("w1", "test", "")
 		t1 := core.NewTask("t1", w.ID, "task 1", "", nil, nil)
 		t2 := core.NewTask("t2", w.ID, "task 2", "", nil, []string{"t1"})
-		w.AddTask(t1)
-		w.AddTask(t2)
+		if err := w.AddTask(t1); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AddTask(t2); err != nil {
+			t.Fatal(err)
+		}
 
 		if err := v.Validate(w); err != nil {
 			t.Errorf("expected no error, got %v", err)
@@ -25,7 +29,9 @@ func TestValidator_Validate(t *testing.T) {
 	t.Run("Unknown dependency", func(t *testing.T) {
 		w := core.NewWorkflow("w1", "test", "")
 		t1 := core.NewTask("t1", w.ID, "task 1", "", nil, []string{"unknown"})
-		w.AddTask(t1)
+		if err := w.AddTask(t1); err != nil {
+			t.Fatal(err)
+		}
 
 		err := v.Validate(w)
 		if err == nil {
@@ -39,7 +45,9 @@ func TestValidator_Validate(t *testing.T) {
 	t.Run("Self dependency", func(t *testing.T) {
 		w := core.NewWorkflow("w1", "test", "")
 		t1 := core.NewTask("t1", w.ID, "task 1", "", nil, []string{"t1"})
-		w.AddTask(t1)
+		if err := w.AddTask(t1); err != nil {
+			t.Fatal(err)
+		}
 
 		err := v.Validate(w)
 		if err == nil {
@@ -54,8 +62,12 @@ func TestValidator_Validate(t *testing.T) {
 		w := core.NewWorkflow("w1", "test", "")
 		t1 := core.NewTask("t1", w.ID, "task 1", "", nil, []string{"t2"})
 		t2 := core.NewTask("t2", w.ID, "task 2", "", nil, []string{"t1"})
-		w.AddTask(t1)
-		w.AddTask(t2)
+		if err := w.AddTask(t1); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AddTask(t2); err != nil {
+			t.Fatal(err)
+		}
 
 		err := v.Validate(w)
 		if err == nil {
@@ -71,9 +83,15 @@ func TestValidator_Validate(t *testing.T) {
 		t1 := core.NewTask("t1", w.ID, "task 1", "", nil, []string{"t2"})
 		t2 := core.NewTask("t2", w.ID, "task 2", "", nil, []string{"t3"})
 		t3 := core.NewTask("t3", w.ID, "task 3", "", nil, []string{"t1"})
-		w.AddTask(t1)
-		w.AddTask(t2)
-		w.AddTask(t3)
+		if err := w.AddTask(t1); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AddTask(t2); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AddTask(t3); err != nil {
+			t.Fatal(err)
+		}
 
 		err := v.Validate(w)
 		if err == nil {

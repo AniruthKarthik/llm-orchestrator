@@ -29,7 +29,9 @@ func loadWorkflow(path string) (*core.Workflow, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() {
+		_ = f.Close()
+	}()
 	data, err := io.ReadAll(io.LimitReader(f, maxDefinitionBytes+1))
 	if err != nil {
 		return nil, err
@@ -217,7 +219,9 @@ func readTracePage(ctx context.Context, client *http.Client, endpoint, key strin
 	if err != nil {
 		return page, err
 	}
-	defer response.Body.Close()
+	defer func() {
+		_ = response.Body.Close()
+	}()
 	if response.StatusCode != http.StatusOK {
 		return page, fmt.Errorf("read execution trace: HTTP %d", response.StatusCode)
 	}

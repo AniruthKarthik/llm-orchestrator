@@ -25,7 +25,7 @@ func testServer(t *testing.T) (*Server, *store.MemoryStore) {
 	return newTestServer(t, s), s
 }
 
-func newTestServer(t *testing.T, s *store.MemoryStore) *Server {
+func newTestServer(t *testing.T, s store.Store) *Server {
 	t.Helper()
 	bus := events.NewEventBus(1)
 	e := executor.NewExecutor(executor.NewWorkerRegistry(), agents.NewAgentRegistry(),

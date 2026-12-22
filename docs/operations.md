@@ -16,7 +16,7 @@
 | Symptom | Check and interpretation |
 | --- | --- |
 | Process starts but LLM tasks fail | Check provider registration and saved task provider/model. Catalog errors may indicate unavailable discovery. A valid catalog alone does not prove generation permission |
-| PostgreSQL server fails startup | Check the connection, migration path, ownership lock and migration version. Explicit memory fallback changes storage mode and durability |
+| PostgreSQL server fails startup | Check the connection, migration path, ownership lock and migration version. Check `storageMode` if development memory fallback is enabled |
 | A run disappeared after restart | Check the storage mode and schema. Memory history ends with the process. PostgreSQL retains interrupted runs and completed results |
 | The user approved but execution is still waiting | Verify approval ID, workflow, task and active run. Check task deadlines. A duplicate or stale decision returns 409 |
 | Run failed after some outputs completed | Read run detail, attempts and trace. Inspect prerequisite skips, rate-limit errors, deadlines and typed provider failures. Resume is explicit and can repeat unfinished work |
@@ -27,7 +27,13 @@
 
 ## Database migration recovery
 
-The server migrates a clean schema through version 14. For a known dirty version 4 from the historical artifact foreign-key issue, stop the server, back up the database and verify both the dirty version marker and the absence of the artifacts table with a valid version 3 schema. With the same target database and migrations directory, run `migrate -path migrations -database "$DATABASE_URL" force 3`, then `migrate -path migrations -database "$DATABASE_URL" up`. For dirty version 8 after validation of legacy foreign keys, back up, verify the version 7 schema, reconcile mismatched artifact/workflow/task ownership, force version 7 and rerun migrations. Investigate other dirty states individually.
+The server migrates a clean schema through version 42. Check the migration marker in each workspace schema. For a known dirty version 4 from the historical artifact foreign-key issue, stop the server, back up the database and verify both the dirty version marker and the absence of the artifacts table with a valid version 3 schema. With the same target database and migrations directory, run `migrate -path migrations -database "$DATABASE_URL" force 3`, then `migrate -path migrations -database "$DATABASE_URL" up`. For dirty version 8 after validation of legacy foreign keys, back up, verify the version 7 schema, reconcile mismatched artifact/workflow/task ownership, force version 7 and rerun migrations. Investigate other dirty states individually.
+
+## Restart and restore checks
+
+Use PostgreSQL run history to distinguish interrupted work from work accepted before the outage. Previously running executions are interrupted and require an explicit continuation. Eligible queued executions dispatch after startup. Compare a retried submission's run ID with the original admission by reusing its idempotency key.
+
+For a backup verification drill, quiesce the source and use a newly created, disposable database as the target. Bring up the restored workspaces only after checking the migration versions and per-schema row counts. Keep the original source database separate while testing recovery. [Backup and restore instructions](build-and-deploy.md#backups-restore-and-retention)
 
 ## Scoped CI workflow trigger
 

@@ -6,12 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
@@ -21,17 +20,18 @@ import (
 )
 
 const (
-	defaultVideoFrames = 3
-	maxVideoFrames     = 8
+	defaultVideoFrames   = 3
+	maxVideoFrames       = 8
+	maxVideoDecodePixels = 8192 * 4320
 )
 
 type videoFrameInfo struct {
-	Index        int          `json:"index"`
-	TimestampSec float64      `json:"timestampSec"`
-	Location     string       `json:"location"`
+	Index        int             `json:"index"`
+	TimestampSec float64         `json:"timestampSec"`
+	Location     string          `json:"location"`
 	File         core.FileHandle `json:"file"`
-	Width        int          `json:"width"`
-	Height       int          `json:"height"`
+	Width        int             `json:"width"`
+	Height       int             `json:"height"`
 }
 
 func validateVideoMagic(mediaType string, data []byte) (string, error) {
@@ -64,27 +64,6 @@ type ffprobeResult struct {
 		Width     int    `json:"width"`
 		Height    int    `json:"height"`
 	} `json:"streams"`
-}
-
-func runIsolatedFFmpeg(ctx context.Context, scratch string, args ...string) error {
-	runCtx, cancel := context.WithTimeout(ctx, mediaCmdTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(runCtx, "ffmpeg", args...)
-	cmd.Dir = scratch
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + scratch, "TMPDIR=" + scratch}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &limitedWriter{w: &stderr, remaining: 4096}
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("ffmpeg failed: %w (%s)", err, observer.RedactString(strings.TrimSpace(stderr.String())))
-	}
-	return nil
 }
 
 type videoProcessWorker struct{ executor *Executor }
@@ -124,11 +103,14 @@ func (w videoProcessWorker) Execute(ctx context.Context, execCtx *ExecutionConte
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(scratch)
+	defer func() {
+		_ = os.RemoveAll(scratch)
+	}()
 	ext := ".mp4"
-	if canonMIME == "video/webm" {
+	switch canonMIME {
+	case "video/webm":
 		ext = ".webm"
-	} else if canonMIME == "video/quicktime" {
+	case "video/quicktime":
 		ext = ".mov"
 	}
 	inPath := filepath.Join(scratch, "input"+ext)
@@ -136,9 +118,12 @@ func (w videoProcessWorker) Execute(ctx context.Context, execCtx *ExecutionConte
 		return nil, err
 	}
 
-	probeOut, _, err := runIsolatedMediaCmd(ctx, mediaCmdTimeout, 1<<20, func(_ string) (string, []string, error) {
-		return "ffprobe", []string{"-v", "error", "-print_format", "json", "-show_format", "-show_streams", inPath}, nil
-	})
+	mediaCtx, stopMedia := context.WithTimeout(ctx, 2*mediaCmdTimeout)
+	defer stopMedia()
+	probeOut, err := runMediaCommand(mediaCtx, scratch, 1<<20, "ffprobe",
+		"-v", "error", "-protocol_whitelist", "file,pipe",
+		"-max_pixels", strconv.Itoa(maxVideoDecodePixels), "-threads", "2",
+		"-print_format", "json", "-show_format", "-show_streams", inPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid or unreadable video: %v", ErrNotApplied, err)
 	}
@@ -147,11 +132,17 @@ func (w videoProcessWorker) Execute(ctx context.Context, execCtx *ExecutionConte
 		return nil, fmt.Errorf("%w: invalid ffprobe output: %v", ErrNotApplied, err)
 	}
 	durationSec, _ := strconv.ParseFloat(strings.TrimSpace(probe.Format.Duration), 64)
+	if math.IsNaN(durationSec) || math.IsInf(durationSec, 0) || durationSec < 0 {
+		return nil, fmt.Errorf("%w: video duration is invalid", ErrNotApplied)
+	}
 	var width, height int
 	var hasVideo, hasAudio bool
 	for _, s := range probe.Streams {
 		switch s.CodecType {
 		case "video":
+			if s.Width < 1 || s.Height < 1 || s.Width > maxVideoDecodePixels/s.Height {
+				return nil, fmt.Errorf("%w: video stream exceeds the supported decode dimensions or has no dimensions", ErrNotApplied)
+			}
 			hasVideo = true
 			if width == 0 {
 				width, height = s.Width, s.Height
@@ -178,15 +169,15 @@ func (w videoProcessWorker) Execute(ctx context.Context, execCtx *ExecutionConte
 		if durationSec > 0 {
 			ts = durationSec * float64(i) / float64(maxFrames)
 		}
-		framePath := filepath.Join(scratch, fmt.Sprintf("frame-%d.jpg", i+1))
-		if err := runIsolatedFFmpeg(ctx, scratch,
-			"-y", "-v", "error", "-ss", fmt.Sprintf("%.3f", ts), "-i", inPath,
-			"-frames:v", "1", "-vf", "scale='min(1024,iw)':'min(1024,ih)':force_original_aspect_ratio=decrease",
-			"-q:v", "4", framePath,
-		); err != nil {
-			continue
+		raw, err := runMediaCommand(mediaCtx, scratch, core.MaxImageFileBytes, "ffmpeg",
+			"-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
+			"-max_pixels", strconv.Itoa(maxVideoDecodePixels), "-threads", "2",
+			"-ss", fmt.Sprintf("%.3f", ts), "-i", inPath,
+			"-frames:v", "1", "-filter_threads", "2", "-vf", "scale='min(1024,iw)':'min(1024,ih)':force_original_aspect_ratio=decrease",
+			"-q:v", "4", "-threads", "2", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1")
+		if err != nil && mediaCtx.Err() != nil {
+			return nil, mediaCtx.Err()
 		}
-		raw, err := os.ReadFile(framePath)
 		if err != nil || len(raw) == 0 {
 			continue
 		}
@@ -205,13 +196,16 @@ func (w videoProcessWorker) Execute(ctx context.Context, execCtx *ExecutionConte
 
 	var audioWAV []byte
 	if extractAudio && hasAudio {
-		wavPath := filepath.Join(scratch, "audio.wav")
-		if err := runIsolatedFFmpeg(ctx, scratch,
-			"-y", "-v", "error", "-i", inPath, "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", wavPath,
+		const audioLimit = min(store.MaxFileBytes, providers.MaxAudioBytes)
+		const wavName = "audio.wav"
+		if _, err := runMediaCommand(mediaCtx, scratch, 4096, "ffmpeg",
+			"-y", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
+			"-max_pixels", strconv.Itoa(maxVideoDecodePixels), "-threads", "2", "-i", inPath, "-vn", "-ac", "1", "-ar", "16000",
+			"-fs", strconv.Itoa(audioLimit+1), "-f", "wav", filepath.Join(scratch, wavName),
 		); err != nil {
 			return nil, fmt.Errorf("%w: video audio extraction failed: %v", ErrNotApplied, err)
 		}
-		raw, err := os.ReadFile(wavPath)
+		raw, err := readMediaFile(scratch, wavName, audioLimit)
 		if err != nil {
 			return nil, fmt.Errorf("%w: read extracted audio: %v", ErrNotApplied, err)
 		}
@@ -234,14 +228,15 @@ func (w videoProcessWorker) Execute(ctx context.Context, execCtx *ExecutionConte
 	chunks := make([]extractedChunk, 0, len(pending))
 	for _, pf := range pending {
 		fRec, err := w.executor.store.PutFile(ctx, store.FileRecord{
-			Handle:    core.FileHandle{ID: "frm-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
-			Name:      filepath.Base(fmt.Sprintf("%s-frame-%d.jpg", strings.TrimSuffix(rec.Name, filepath.Ext(rec.Name)), pf.idx)),
-			MediaType: "image/jpeg",
-			Data:      pf.raw,
-			CreatedBy: actor,
-			RunID:     task.RunID,
-			TaskID:    task.ID,
-			ExpiresAt: expiresAt,
+			Handle:     core.FileHandle{ID: "frm-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
+			SourceFile: &rec.Handle,
+			Name:       filepath.Base(fmt.Sprintf("%s-frame-%d.jpg", strings.TrimSuffix(rec.Name, filepath.Ext(rec.Name)), pf.idx)),
+			MediaType:  "image/jpeg",
+			Data:       pf.raw,
+			CreatedBy:  actor,
+			RunID:      task.RunID,
+			TaskID:     task.ID,
+			ExpiresAt:  expiresAt,
 		}, 0)
 		if err != nil {
 			return nil, fmt.Errorf("%w: store video frame: %v", ErrOutcomeUncertain, err)
@@ -256,14 +251,15 @@ func (w videoProcessWorker) Execute(ctx context.Context, execCtx *ExecutionConte
 	var segments []providers.TranscriptSegment
 	if len(audioWAV) > 0 {
 		aRec, err := w.executor.store.PutFile(ctx, store.FileRecord{
-			Handle:    core.FileHandle{ID: "aud-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
-			Name:      filepath.Base(strings.TrimSuffix(rec.Name, filepath.Ext(rec.Name)) + "-audio.wav"),
-			MediaType: "audio/wav",
-			Data:      audioWAV,
-			CreatedBy: actor,
-			RunID:     task.RunID,
-			TaskID:    task.ID,
-			ExpiresAt: expiresAt,
+			Handle:     core.FileHandle{ID: "aud-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
+			SourceFile: &rec.Handle,
+			Name:       filepath.Base(strings.TrimSuffix(rec.Name, filepath.Ext(rec.Name)) + "-audio.wav"),
+			MediaType:  "audio/wav",
+			Data:       audioWAV,
+			CreatedBy:  actor,
+			RunID:      task.RunID,
+			TaskID:     task.ID,
+			ExpiresAt:  expiresAt,
 		}, 0)
 		if err != nil {
 			return nil, fmt.Errorf("%w: store extracted video audio: %v", ErrOutcomeUncertain, err)
@@ -348,14 +344,15 @@ func (w videoProcessWorker) Execute(ctx context.Context, execCtx *ExecutionConte
 	}
 	rawJSON, _ := json.MarshalIndent(manifest, "", "  ")
 	derived, err := w.executor.store.PutFile(ctx, store.FileRecord{
-		Handle:    core.FileHandle{ID: "vid-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
-		Name:      filepath.Base(strings.TrimSuffix(rec.Name, filepath.Ext(rec.Name)) + "-manifest.json"),
-		MediaType: "application/json",
-		Data:      rawJSON,
-		CreatedBy: actor,
-		RunID:     task.RunID,
-		TaskID:    task.ID,
-		ExpiresAt: expiresAt,
+		Handle:     core.FileHandle{ID: "vid-" + core.NewID(), WorkspaceID: w.executor.store.WorkspaceID()},
+		SourceFile: &rec.Handle,
+		Name:       filepath.Base(strings.TrimSuffix(rec.Name, filepath.Ext(rec.Name)) + "-manifest.json"),
+		MediaType:  "application/json",
+		Data:       rawJSON,
+		CreatedBy:  actor,
+		RunID:      task.RunID,
+		TaskID:     task.ID,
+		ExpiresAt:  expiresAt,
 	}, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%w: store video manifest: %v", ErrOutcomeUncertain, err)
@@ -374,7 +371,7 @@ func (w videoProcessWorker) Execute(ctx context.Context, execCtx *ExecutionConte
 		"segments":     segments,
 		"externalRef":  fmt.Sprintf("%s@v%d", derived.Handle.ID, derived.Handle.Version),
 	}
-	if kRes, kErr := indexDerivedKnowledge(ctx, w.executor, task.Input, "file", derived.Handle.ID, rec.Name, fmt.Sprintf("v%d", derived.Handle.Version), chunks); kErr != nil {
+	if kRes, kErr := indexDerivedKnowledge(ctx, w.executor, task.Input, "file", derived.Handle.ID, rec.Name, fmt.Sprintf("v%d", derived.Handle.Version), rec.Handle, chunks); kErr != nil {
 		return nil, kErr
 	} else if kRes != nil {
 		res["knowledge"] = kRes

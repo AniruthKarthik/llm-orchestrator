@@ -52,9 +52,17 @@ func redactPreviewURL(raw string) string {
 var (
 	ErrApprovalExpired     = store.ErrApprovalExpired
 	ErrApprovalInvalidated = fmt.Errorf("%w: action parameters changed after approval", store.ErrConflict)
-	ErrOutcomeUncertain    = errors.New("external action outcome is uncertain")
+	ErrOutcomeUncertain    = core.ErrActionOutcomeUncertain
 	ErrNotApplied          = errors.New("action did not apply side effect")
 )
+
+type uncertainExternalReceipt struct {
+	reference string
+	message   string
+}
+
+func (e *uncertainExternalReceipt) Error() string { return ErrOutcomeUncertain.Error() + ": " + e.message }
+func (e *uncertainExternalReceipt) Unwrap() error { return ErrOutcomeUncertain }
 
 // SideEffectReconciler lets a worker verify whether an interrupted or ambiguous
 // prior attempt actually applied its external or durable side effect.
@@ -783,9 +791,24 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			digestPayload["iteration_index"] = *iteration
 			previewData["iteration_index"] = *iteration
 		}
+	} else if task.Name == "a2a.invoke" {
+		desc.Governed = true
+		if task.Options == nil || task.Options.Action == nil {
+			desc.Category = "publish"
+			desc.Scope = "workspace:" + ws + ":a2a"
+		}
+		a2aInput := governedTaskInput(task, inputs)
+		if endpoint, ok := a2aInput["endpoint"].(string); ok && (task.Options == nil || task.Options.Action == nil || task.Options.Action.Destination == "") {
+			desc.Destination = redactPreviewURL(endpoint)
+		}
+		if iteration != nil {
+			digestPayload["iteration_index"] = *iteration
+		}
+		digestPayload["input"] = a2aInput
+		previewData = sanitizeMap(a2aInput, 0)
 	} else if task.Name == "automation.invoke" {
 		desc.Governed = true
-		ap, err := parseAutomationParams(task.Input)
+		ap, err := parseAutomationParams(governedTaskInput(task, inputs))
 		if err != nil {
 			return ActionDescriptor{}, err
 		}
@@ -802,12 +825,17 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			"provider":      ap.Provider,
 			"webhookUrl":    redactPreviewURL(ap.WebhookURL),
 			"correlationId": ap.CorrelationID,
+			"callbackUrl":   redactPreviewURL(ap.CallbackURL),
+			"connectorId":   ap.ConnectorID,
 			"payload":       cleanPayload,
 		}
 		digestPayload = map[string]any{
 			"provider":      ap.Provider,
 			"webhookUrl":    ap.WebhookURL,
 			"correlationId": ap.CorrelationID,
+			"callbackUrl":   ap.CallbackURL,
+			"connectorId":   ap.ConnectorID,
+			"allowedHosts":  ap.AllowedHosts,
 			"payload":       ap.Payload,
 		}
 		if iteration != nil {
@@ -816,7 +844,8 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 		}
 	} else if task.Name == "sandbox.run" {
 		desc.Governed = true
-		sp, err := parseSandboxParams(task.Input)
+		sandboxInput := governedTaskInput(task, inputs)
+		sp, err := parseSandboxParams(sandboxInput)
 		if err != nil {
 			return ActionDescriptor{}, err
 		}
@@ -849,6 +878,14 @@ func (e *Executor) describeAction(ctx context.Context, execCtx *ExecutionContext
 			"action":              sp.Action,
 			"allowedHosts":        sp.AllowedHosts,
 			"allowHighRiskWrites": sp.AllowHighRiskWrites,
+		}
+		if sp.WorkerID != "" && sp.FixtureURL == "" {
+			workerInput, err := sanitizeWorkerInput(sandboxInput)
+			if err != nil {
+				return ActionDescriptor{}, err
+			}
+			digestPayload["workerInput"] = workerInput
+			previewData["workerInput"] = sanitizeMap(workerInput, 0)
 		}
 		if iteration != nil {
 			digestPayload["iteration_index"] = *iteration
@@ -1248,6 +1285,11 @@ func (e *Executor) executeGovernedItem(
 	if approval != nil {
 		approvalID = approval.ID
 	}
+	if task.Name == "a2a.invoke" || task.Name == "automation.invoke" {
+		if err := e.checkOutboundContinuation(ctx, task, desc.IdempotencyKey, iteration); err != nil {
+			return nil, err
+		}
+	}
 	effectReq := store.ActionEffect{
 		IdempotencyKey: desc.IdempotencyKey,
 		RunID:          task.RunID,
@@ -1298,22 +1340,31 @@ func (e *Executor) executeGovernedItem(
 	}
 
 	// Execute once under the effect ledger; ambiguous failures stop retries and pause for review.
-	execErrCtx := context.WithValue(ctx, governedActionKey{}, true)
+	execErrCtx := context.WithValue(ctx, governedActionKey{}, existing)
 	output, execErr := e.executeWithRetry(execErrCtx, execCtx, workflow.ID, task, handler, inputs, iteration)
 	persist, cancel := persistenceContext(ctx)
 	defer cancel()
 	if execErr == nil {
 		extRef := extractExternalRef(output)
+		if task.Name == "a2a.invoke" {
+			extRef, _ = output["remoteRunId"].(string)
+		}
 		if _, finErr := e.store.FinishActionEffect(persist, desc.IdempotencyKey, store.EffectSucceeded, extRef, output, ""); finErr != nil {
 			return nil, finErr
 		}
 		return output, nil
 	}
-	if errors.Is(execErr, ErrNotApplied) {
+	approvalBlocked := errors.Is(execErr, core.ErrToolApprovalBlocked) && !errors.Is(execErr, ErrOutcomeUncertain)
+	if errors.Is(execErr, ErrNotApplied) || approvalBlocked {
 		_, finErr := e.store.FinishActionEffect(persist, desc.IdempotencyKey, store.EffectFailed, "", nil, execErr.Error())
 		return nil, errors.Join(execErr, finErr)
 	}
-	updated, finErr := e.store.FinishActionEffect(persist, desc.IdempotencyKey, store.EffectUncertain, "", nil, execErr.Error())
+	externalRef := ""
+	var receipt *uncertainExternalReceipt
+	if errors.As(execErr, &receipt) {
+		externalRef = receipt.reference
+	}
+	updated, finErr := e.store.FinishActionEffect(persist, desc.IdempotencyKey, store.EffectUncertain, externalRef, nil, execErr.Error())
 	if finErr == nil {
 		ev := events.NewEvent(events.ActionUncertain, updated.WorkflowID, updated.TaskID, map[string]any{
 			"workspace_id":   e.store.WorkspaceID(),
@@ -1329,7 +1380,37 @@ func (e *Executor) executeGovernedItem(
 		ev.ID, ev.RunID, ev.Timestamp = core.NewID(), updated.RunID, updated.UpdatedAt
 		e.broadcastEvent(ev)
 	}
-	return nil, errors.Join(fmt.Errorf("%w: %v", store.ErrEffectUncertain, execErr), finErr)
+	return nil, errors.Join(fmt.Errorf("%w: %w", store.ErrEffectUncertain, execErr), finErr)
+}
+
+// A legacy outbound attempt without a matching receipt cannot be replayed safely.
+func (e *Executor) checkOutboundContinuation(ctx context.Context, task *core.Task, key string, iteration *int) error {
+	run, err := e.store.GetRunSummary(ctx, task.RunID)
+	if err != nil || run.ParentID == "" {
+		return err
+	}
+	if _, err := e.store.GetActionEffect(ctx, key); !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	seen := make(map[string]bool)
+	for id := run.ParentID; id != ""; {
+		if seen[id] {
+			return fmt.Errorf("%w: invalid outbound execution lineage", ErrOutcomeUncertain)
+		}
+		seen[id] = true
+		prior, err := e.store.GetRun(ctx, id)
+		if err != nil {
+			return err
+		}
+		for _, record := range prior.Tasks {
+			if record.ID == task.ID && record.Attempt > 0 &&
+				(iteration == nil || record.Iteration == nil || *record.Iteration >= *iteration) {
+				return fmt.Errorf("%w: previous %s attempt has no matching receipt", ErrOutcomeUncertain, task.Name)
+			}
+		}
+		id = prior.ParentID
+	}
+	return nil
 }
 
 type governedActionKey struct{}

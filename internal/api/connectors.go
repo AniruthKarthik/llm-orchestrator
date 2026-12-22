@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -25,10 +26,14 @@ import (
 const connectorCookie = "orch_conn_oauth"
 
 type pendingConnectorOAuth struct {
-	connectorID string
-	verifier    string
-	actor       string
-	expiresAt   time.Time
+	connectorID      string
+	credentialID     string
+	grantCreatedAt   time.Time
+	wasRevoked       bool
+	mailDestinations map[string]string
+	verifier         string
+	actor            string
+	expiresAt        time.Time
 }
 
 type connectorHealthView struct {
@@ -77,6 +82,11 @@ func (s *Server) connectorHealth(ctx context.Context, g store.ConnectorGrant) co
 			if !bundle.ExpiresAt.IsZero() && !now.Before(bundle.ExpiresAt) {
 				status = store.ConnectorExpired
 			}
+			if g.Provider == "imap_smtp" && status == store.ConnectorConnected &&
+				(len(g.MailDestinations) == 0 || !maps.Equal(g.MailDestinations, bundle.MailDestinations)) {
+				g.HealthMessage = "mail credentials require reviewed endpoint enrollment"
+			}
+
 		}
 	}
 	return connectorHealthView{
@@ -137,6 +147,10 @@ func (s *Server) handleConnectors(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "cannot create a delegated grant for another member")
 			return
 		}
+		if len(req.MailDestinations) > 0 && role != "owner" {
+			writeError(w, http.StatusForbidden, "mail endpoints require owner enrollment")
+			return
+		}
 		if req.CredentialID != "" {
 			writeError(w, http.StatusBadRequest, "connector credential ID is assigned by the server")
 			return
@@ -194,6 +208,34 @@ func (s *Server) handleConnectorConnect(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	destinations := g.MailDestinations
+	if r.ContentLength != 0 {
+		var request struct {
+			MailDestinations map[string]string `json:"mailDestinations"`
+		}
+		if !decodeRequest(w, r, &request) {
+			return
+		}
+		if request.MailDestinations != nil {
+			if g.Provider != "imap_smtp" {
+				writeError(w, http.StatusBadRequest, "mailDestinations requires an imap_smtp connector")
+				return
+			}
+			if role != "owner" {
+				writeError(w, http.StatusForbidden, "mail endpoints require owner enrollment")
+				return
+			}
+			destinations, err = store.NormalizeMailDestinations(request.MailDestinations)
+			if err != nil {
+				s.writeStoreError(w, err)
+				return
+			}
+		}
+	}
+	if g.Provider == "imap_smtp" && len(destinations) == 0 {
+		writeError(w, http.StatusBadRequest, "mail consent requires at least one owner-approved endpoint")
+		return
+	}
 	verifier := oauth2.GenerateVerifier()
 	state := rand.Text()
 	expiry := time.Now().UTC().Add(5 * time.Minute)
@@ -212,7 +254,8 @@ func (s *Server) handleConnectorConnect(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.connOAuthStates[state] = pendingConnectorOAuth{
-		connectorID: g.ID, verifier: verifier, actor: callerID, expiresAt: expiry,
+		connectorID: g.ID, credentialID: g.CredentialID, grantCreatedAt: g.CreatedAt,
+		wasRevoked: g.Status == store.ConnectorRevoked, mailDestinations: destinations, verifier: verifier, actor: callerID, expiresAt: expiry,
 	}
 	s.connOAuthMu.Unlock()
 
@@ -279,7 +322,9 @@ func (s *Server) postOAuthToken(ctx context.Context, g store.ConnectorGrant, for
 	if err != nil {
 		return oauthTokenResponse{}, http.StatusBadGateway, errors.New("token exchange transport failed")
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
 		return oauthTokenResponse{}, http.StatusBadGateway, errors.New("failed to read token response")
@@ -371,12 +416,17 @@ func (s *Server) handleConnectorCallback(w http.ResponseWriter, r *http.Request)
 		s.writeStoreError(w, err)
 		return
 	}
+	if g.CredentialID != pending.credentialID || !g.CreatedAt.Equal(pending.grantCreatedAt) ||
+		(g.Status == store.ConnectorRevoked && !pending.wasRevoked) {
+		writeError(w, http.StatusConflict, "connector authorization changed during consent")
+		return
+	}
 	now := time.Now().UTC()
 	g.LastCheckedAt = &now
 	if oauthErr := r.URL.Query().Get("error"); oauthErr != "" {
 		g.Status = store.ConnectorError
 		g.HealthMessage = observer.RedactString("consent denied: " + oauthErr)
-		_, _ = s.store.PutConnectorGrant(r.Context(), g)
+		_, _ = s.store.UpdateConnectorGrant(r.Context(), g)
 		writeError(w, http.StatusBadRequest, g.HealthMessage)
 		return
 	}
@@ -404,7 +454,7 @@ func (s *Server) handleConnectorCallback(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		g.Status = store.ConnectorError
 		g.HealthMessage = observer.RedactString(err.Error())
-		_, _ = s.store.PutConnectorGrant(r.Context(), g)
+		_, _ = s.store.UpdateConnectorGrant(r.Context(), g)
 		writeError(w, http.StatusBadGateway, g.HealthMessage)
 		return
 	}
@@ -415,13 +465,17 @@ func (s *Server) handleConnectorCallback(w http.ResponseWriter, r *http.Request)
 	}
 	granted := parseScopesField(tok.Scope)
 	bundle := secrets.OAuthTokenBundle{
-		AccessToken:  tok.AccessToken,
-		RefreshToken: tok.RefreshToken,
-		TokenType:    tok.TokenType,
-		ExpiresAt:    expiresAt,
-		Scopes:       granted,
+		AccessToken:      tok.AccessToken,
+		RefreshToken:     tok.RefreshToken,
+		TokenType:        tok.TokenType,
+		ExpiresAt:        expiresAt,
+		Scopes:           granted,
+		MailDestinations: pending.mailDestinations,
 	}
-	if err := s.vault.PutConnectorGrant(r.Context(), g.CredentialID, g.OwnerMemberID, g.Provider, bundle); err != nil {
+	g.MailDestinations = pending.mailDestinations
+	g.CredentialID = "conn-" + core.NewID()
+	credential, err := s.vault.SealConnectorGrant(g.CredentialID, g.OwnerMemberID, g.Provider, bundle)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to seal connector credentials")
 		return
 	}
@@ -441,7 +495,9 @@ func (s *Server) handleConnectorCallback(w http.ResponseWriter, r *http.Request)
 		g.Status = store.ConnectorConnected
 		g.HealthMessage = "all requested scopes granted"
 	}
-	saved, err := s.store.PutConnectorGrant(r.Context(), g)
+	s.connOAuthMu.Lock()
+	saved, err := s.store.UpdateConnectorAuthorization(r.Context(), g, &credential)
+	s.connOAuthMu.Unlock()
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
@@ -469,8 +525,13 @@ func (s *Server) handleConnectorHealth(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	g.LastCheckedAt = &now
 	view := s.connectorHealth(r.Context(), g)
-	g.Status = view.ComputedStatus
-	_, _ = s.store.PutConnectorGrant(r.Context(), g)
+	if g.Status != view.ComputedStatus {
+		g.Status = view.ComputedStatus
+		if _, err := s.store.UpdateConnectorGrant(r.Context(), g); err != nil && !errors.Is(err, store.ErrConflict) {
+			s.writeStoreError(w, err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, view)
 }
 
@@ -503,7 +564,7 @@ func (s *Server) handleConnectorRefresh(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		g.Status = store.ConnectorRevoked
 		g.HealthMessage = "stored credential unavailable or revoked"
-		_, _ = s.store.PutConnectorGrant(r.Context(), g)
+		_, _ = s.store.UpdateConnectorGrant(r.Context(), g)
 		writeError(w, http.StatusConflict, g.HealthMessage)
 		return
 	}
@@ -525,7 +586,7 @@ func (s *Server) handleConnectorRefresh(w http.ResponseWriter, r *http.Request) 
 			g.Status = store.ConnectorError
 		}
 		g.HealthMessage = observer.RedactString(err.Error())
-		_, _ = s.store.PutConnectorGrant(r.Context(), g)
+		_, _ = s.store.UpdateConnectorGrant(r.Context(), g)
 		code := http.StatusBadGateway
 		if g.Status == store.ConnectorExpired {
 			code = http.StatusConflict
@@ -546,11 +607,12 @@ func (s *Server) handleConnectorRefresh(w http.ResponseWriter, r *http.Request) 
 		expiresAt = now.Add(time.Duration(tok.ExpiresIn) * time.Second)
 	}
 	newBundle := secrets.OAuthTokenBundle{
-		AccessToken:  tok.AccessToken,
-		RefreshToken: nextRefresh,
-		TokenType:    tok.TokenType,
-		ExpiresAt:    expiresAt,
-		Scopes:       granted,
+		AccessToken:      tok.AccessToken,
+		RefreshToken:     nextRefresh,
+		TokenType:        tok.TokenType,
+		ExpiresAt:        expiresAt,
+		Scopes:           granted,
+		MailDestinations: bundle.MailDestinations,
 	}
 	s.connOAuthMu.Lock()
 	cur, curErr := s.store.GetConnectorGrant(r.Context(), id)
@@ -559,7 +621,8 @@ func (s *Server) handleConnectorRefresh(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusConflict, "connector grant was revoked or replaced during refresh")
 		return
 	}
-	if err := s.vault.PutConnectorGrant(r.Context(), g.CredentialID, g.OwnerMemberID, g.Provider, newBundle); err != nil {
+	credential, err := s.vault.SealConnectorGrant(g.CredentialID, g.OwnerMemberID, g.Provider, newBundle)
+	if err != nil {
 		s.connOAuthMu.Unlock()
 		writeError(w, http.StatusInternalServerError, "failed to rotate connector credentials")
 		return
@@ -579,7 +642,7 @@ func (s *Server) handleConnectorRefresh(w http.ResponseWriter, r *http.Request) 
 		g.Status = store.ConnectorConnected
 		g.HealthMessage = "token refreshed"
 	}
-	saved, err := s.store.PutConnectorGrant(r.Context(), g)
+	saved, err := s.store.UpdateConnectorAuthorization(r.Context(), g, &credential)
 	s.connOAuthMu.Unlock()
 	if err != nil {
 		s.writeStoreError(w, err)
@@ -603,16 +666,13 @@ func (s *Server) handleConnectorRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 	s.connOAuthMu.Lock()
 	defer s.connOAuthMu.Unlock()
-	if g.CredentialID != "" {
-		_ = s.store.DeleteCredential(r.Context(), g.CredentialID)
-	}
 	now := time.Now().UTC()
 	g.Status = store.ConnectorRevoked
 	g.GrantedScopes = nil
 	g.ExpiresAt = nil
 	g.LastCheckedAt = &now
 	g.HealthMessage = "revoked by " + callerID
-	saved, err := s.store.PutConnectorGrant(r.Context(), g)
+	saved, err := s.store.UpdateConnectorAuthorization(r.Context(), g, nil)
 	if err != nil {
 		s.writeStoreError(w, err)
 		return

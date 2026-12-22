@@ -39,14 +39,17 @@ RUN npm run build
 # =============================================================================
 # Stage 3: Minimal production image
 # =============================================================================
-FROM alpine:3.20
+FROM alpine:3.23
 
 WORKDIR /app
 
 # Security: run as non-root
 RUN addgroup -S app && adduser -S app -G app
 
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata poppler-utils tesseract-ocr tesseract-ocr-data-eng font-dejavu ffmpeg \
+    && pdftotext -v && pdftoppm -v \
+    && tesseract --list-langs | grep -qx eng \
+    && ffprobe -version && ffmpeg -version
 
 # Backend binary
 COPY --from=go-builder /app/server /app/server

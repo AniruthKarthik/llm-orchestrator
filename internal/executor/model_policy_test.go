@@ -80,3 +80,10 @@ func TestModelPoolRoutingPoliciesCyclesAndCooldown(t *testing.T) {
 	}
 }
 
+func TestToolUncertaintyKeepsProviderHealthy(t *testing.T) {
+	pool := NewModelPool(store.NewMemoryStore())
+	pool.RecordOutcome("healthy-model", store.ErrEffectUncertain)
+	if !pool.isHealthy("healthy-model") {
+		t.Fatal("tool uncertainty put the model connection in cooldown")
+	}
+}

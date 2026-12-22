@@ -141,7 +141,7 @@ func (s *Server) handleVoiceWebhook(w http.ResponseWriter, r *http.Request) {
 	env.CallID = strings.TrimSpace(env.CallID)
 	env.From = strings.TrimSpace(env.From)
 	env.RoomID = strings.TrimSpace(env.RoomID)
-	if env.DeliveryID == "" || env.CallID == "" || env.From == "" || env.Event == "" {
+	if env.DeliveryID == "" || len(env.DeliveryID) > 512 || strings.ContainsRune(env.DeliveryID, 0) || env.CallID == "" || env.From == "" || env.Event == "" {
 		writeError(w, http.StatusBadRequest, "event, deliveryId, callId, and from are required")
 		return
 	}
@@ -162,8 +162,12 @@ func (s *Server) handleVoiceWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Authenticate caller identity & room permission BEFORE claiming delivery/mutating state.
 	ci, err := s.store.GetChannelIdentity(r.Context(), "voice", env.From)
-	if err != nil || !ci.Enabled {
+	if errors.Is(err, store.ErrNotFound) || (err == nil && !ci.Enabled) {
 		writeError(w, http.StatusForbidden, "voice caller is not mapped to an active workspace identity")
+		return
+	}
+	if err != nil {
+		s.writeStoreError(w, err)
 		return
 	}
 	if env.RoomID != "" && !ci.AllowsRoom(env.RoomID) {
@@ -186,7 +190,8 @@ func (s *Server) handleVoiceWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Check cross-caller isolation before mutating or claiming delivery.
 	existing, existErr := s.store.GetVoiceSession(r.Context(), env.CallID)
-	if existErr == nil && existing.ExternalUserID != env.From {
+	if existErr == nil && (existing.ExternalUserID != env.From || existing.MemberID != ci.MemberID ||
+		(env.Provider != "" && !strings.EqualFold(strings.TrimSpace(env.Provider), existing.Provider))) {
 		writeError(w, http.StatusForbidden, "voice call belongs to a different caller")
 		return
 	}
@@ -195,13 +200,11 @@ func (s *Server) handleVoiceWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fresh, err := s.store.ClaimChannelDelivery(r.Context(), "voice", env.DeliveryID, "PROCESSED")
-	if err != nil {
-		s.writeStoreError(w, err)
+	if s.writeDuplicateVoiceDelivery(w, r, env.CallID, env.DeliveryID) {
 		return
 	}
-	if !fresh {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "duplicate", "deliveryId": env.DeliveryID})
+	if existErr == nil && existing.Terminal() && (env.Event == "call.start" || env.Event == "call.turn") {
+		writeError(w, http.StatusConflict, "voice call is closed")
 		return
 	}
 
@@ -229,6 +232,7 @@ func (s *Server) handleVoiceWebhook(w http.ResponseWriter, r *http.Request) {
 		session.ConsentRecordedAt = &now
 	}
 
+	stopCurrentGoal := env.Event == "call.cancel" || env.Event == "call.end" || env.Event == "call.handoff"
 	switch env.Event {
 	case "call.start":
 		if !session.ConsentGranted {
@@ -236,25 +240,18 @@ func (s *Server) handleVoiceWebhook(w http.ResponseWriter, r *http.Request) {
 			session.Transcript = ""
 			session.ResponseText = "Please confirm consent before we record or process this request."
 		} else {
-			session.Status = store.VoiceStatusActive
-			session.ResponseText = "Consent recorded. How can I help you today?"
+			if session.Status != store.VoiceStatusResponded {
+				session.Status = store.VoiceStatusActive
+				session.ResponseText = "Consent recorded. How can I help you today?"
+			}
 		}
 	case "call.cancel":
-		if session.GoalRunID != "" {
-			s.executor.CancelGoal(session.GoalRunID)
-		}
 		session.Status = store.VoiceStatusCanceled
 		session.ResponseText = "Your request has been canceled."
 	case "call.end":
-		if session.GoalRunID != "" && session.Status == store.VoiceStatusActive {
-			s.executor.CancelGoal(session.GoalRunID)
-		}
 		session.Status = store.VoiceStatusEnded
 		session.ResponseText = "Call ended."
 	case "call.handoff":
-		if session.GoalRunID != "" {
-			s.executor.CancelGoal(session.GoalRunID)
-		}
 		session.Status = store.VoiceStatusHandoffRequested
 		session.HandoffTarget = sanitizeHandoffTarget(env.HandoffTarget)
 		session.HandoffReason = observer.RedactString(strings.TrimSpace(env.HandoffReason))
@@ -272,9 +269,7 @@ func (s *Server) handleVoiceWebhook(w http.ResponseWriter, r *http.Request) {
 		cleanTranscript := observer.RedactString(strings.TrimSpace(env.Transcript))
 		session.Transcript = cleanTranscript
 		if isVoiceEscalationRequest(cleanTranscript, env.Escalate) {
-			if session.GoalRunID != "" {
-				s.executor.CancelGoal(session.GoalRunID)
-			}
+			stopCurrentGoal = true
 			session.Status = store.VoiceStatusHandoffRequested
 			session.HandoffTarget = sanitizeHandoffTarget(env.HandoffTarget)
 			session.HandoffReason = "caller_requested_escalation"
@@ -288,6 +283,17 @@ func (s *Server) handleVoiceWebhook(w http.ResponseWriter, r *http.Request) {
 			session.ResponseText = "I could not hear a request. Transferring you to a human operator."
 			break
 		}
+		if session.GoalRunID != "" {
+			run, err := s.store.GetRunSummary(r.Context(), session.GoalRunID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				s.writeStoreError(w, err)
+				return
+			}
+			if errors.Is(err, store.ErrNotFound) || run.Status == store.RunQueued || run.Status == store.RunRunning {
+				writeError(w, http.StatusConflict, "previous voice goal is still active")
+				return
+			}
+		}
 		maxTasks := env.MaxTasks
 		if maxTasks <= 0 || maxTasks > maxVoiceTasks {
 			maxTasks = maxVoiceTasks
@@ -296,36 +302,103 @@ func (s *Server) handleVoiceWebhook(w http.ResponseWriter, r *http.Request) {
 		if timeoutMs <= 0 || timeoutMs > maxVoiceTimeoutMs {
 			timeoutMs = maxVoiceTimeoutMs
 		}
-		goalCtx := executor.WithActor(s.ctx, ci.MemberID)
-		plan, gErr := s.executor.StartGoal(goalCtx, executor.GoalRequest{
+		session.Status, session.ResponseText = store.VoiceStatusResponded, "Your request is being processed."
+		goalCtx := executor.WithActor(r.Context(), ci.MemberID)
+		plan, gErr := s.executor.StartVoiceGoal(goalCtx, executor.GoalRequest{
 			Goal:                 cleanTranscript,
 			RequiredCapabilities: env.RequiredCapabilities,
 			MaxDepth:             1,
 			MaxTasks:             maxTasks,
 			TimeoutMs:            timeoutMs,
 			FailurePolicy:        core.FailurePolicyContinueOnFailure,
-		})
-		if gErr != nil {
-			session.Status = store.VoiceStatusHandoffRequested
-			session.HandoffTarget = sanitizeHandoffTarget(env.HandoffTarget)
-			reason := "goal_unavailable"
-			if errors.Is(gErr, store.ErrBudgetExhausted) {
-				reason = "budget_exhausted"
+		}, store.VoiceTransition{Session: session, DeliveryID: env.DeliveryID})
+		if plan.RunID != "" {
+			saved, err := s.store.GetVoiceSession(r.Context(), session.CallID)
+			if err != nil {
+				s.writeStoreError(w, err)
+				return
 			}
-			session.HandoffReason = reason
-			session.ResponseText = "I cannot complete that automatically right now. Transferring you to a human operator."
+			if gErr != nil && !saved.Terminal() && saved.GoalRunID == plan.RunID {
+				setVoiceGoalFallback(&saved, env.HandoffTarget, gErr)
+				stored, err := s.store.CommitVoiceTransition(r.Context(), store.VoiceTransition{Session: saved})
+				if errors.Is(err, store.ErrConflict) {
+					stored, err = s.store.GetVoiceSession(r.Context(), session.CallID)
+				}
+				if err != nil {
+					s.writeStoreError(w, err)
+					return
+				}
+				saved = stored
+			}
+			s.writeVoiceSessionResult(w, saved)
+			return
+		}
+		if gErr != nil {
+			if !errors.Is(gErr, store.ErrNotFound) && !errors.Is(gErr, store.ErrInvalid) && !errors.Is(gErr, store.ErrBudgetExhausted) {
+				s.writeVoiceTransitionError(w, r, env.CallID, env.DeliveryID, gErr)
+				return
+			}
+			setVoiceGoalFallback(&session, env.HandoffTarget, gErr)
 			break
 		}
-		session.GoalRunID = plan.RunID
-		session.Status = store.VoiceStatusResponded
-		session.ResponseText = "Your request is being processed."
 	}
 
-	saved, err := s.store.PutVoiceSession(r.Context(), session)
+	saved, err := s.store.CommitVoiceTransition(r.Context(), store.VoiceTransition{Session: session, DeliveryID: env.DeliveryID, StopCurrentGoal: stopCurrentGoal})
 	if err != nil {
-		s.writeStoreError(w, err)
+		s.writeVoiceTransitionError(w, r, env.CallID, env.DeliveryID, err)
 		return
 	}
+	if saved.Terminal() && saved.GoalRunID != "" {
+		s.executor.CancelGoal(saved.GoalRunID)
+	}
+	s.writeVoiceSessionResult(w, saved)
+}
+
+func setVoiceGoalFallback(session *store.VoiceSession, target string, err error) {
+	session.Status = store.VoiceStatusHandoffRequested
+	session.HandoffTarget = sanitizeHandoffTarget(target)
+	session.HandoffReason = "goal_unavailable"
+	if errors.Is(err, store.ErrBudgetExhausted) {
+		session.HandoffReason = "budget_exhausted"
+	}
+	session.ResponseText = "I cannot complete that automatically right now. Transferring you to a human operator."
+}
+
+func (s *Server) writeDuplicateVoiceDelivery(w http.ResponseWriter, r *http.Request, callID, id string) bool {
+	seen, err := s.store.VoiceDeliveryProcessed(r.Context(), id)
+	if err != nil {
+		s.writeStoreError(w, err)
+		return true
+	}
+	if seen {
+		session, err := s.store.GetVoiceSession(r.Context(), callID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.writeStoreError(w, err)
+			return true
+		}
+		if session.Terminal() && session.GoalRunID != "" {
+			s.executor.CancelGoal(session.GoalRunID)
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "duplicate", "deliveryId": id})
+	}
+	return seen
+}
+
+func (s *Server) writeVoiceTransitionError(w http.ResponseWriter, r *http.Request, callID, id string, err error) {
+	if errors.Is(err, store.ErrAdmissionActor) {
+		writeError(w, http.StatusForbidden, "voice caller is no longer authorized")
+		return
+	}
+	switch {
+	case errors.Is(err, store.ErrVoiceDeliveryDuplicate), errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrUnavailable):
+		if s.writeDuplicateVoiceDelivery(w, r, callID, id) {
+			return
+		}
+	}
+	s.writeStoreError(w, err)
+}
+
+func (s *Server) writeVoiceSessionResult(w http.ResponseWriter, saved store.VoiceSession) {
 	s.emitVoiceEvent(saved)
 	fallback := ""
 	switch saved.Status {
@@ -373,15 +446,15 @@ func (s *Server) handleVoiceSessionCancel(w http.ResponseWriter, r *http.Request
 		s.writeStoreError(w, err)
 		return
 	}
-	if vs.GoalRunID != "" {
-		s.executor.CancelGoal(vs.GoalRunID)
-	}
 	vs.Status = store.VoiceStatusCanceled
 	vs.ResponseText = "Canceled by operator."
-	saved, err := s.store.PutVoiceSession(r.Context(), vs)
+	saved, err := s.store.CommitVoiceTransition(r.Context(), store.VoiceTransition{Session: vs, StopCurrentGoal: true})
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	if saved.GoalRunID != "" {
+		s.executor.CancelGoal(saved.GoalRunID)
 	}
 	s.emitVoiceEvent(saved)
 	writeJSON(w, http.StatusOK, saved)
@@ -401,9 +474,6 @@ func (s *Server) handleVoiceSessionHandoff(w http.ResponseWriter, r *http.Reques
 		s.writeStoreError(w, err)
 		return
 	}
-	if vs.GoalRunID != "" {
-		s.executor.CancelGoal(vs.GoalRunID)
-	}
 	vs.Status = store.VoiceStatusHandoffRequested
 	vs.HandoffTarget = sanitizeHandoffTarget(body.Target)
 	vs.HandoffReason = observer.RedactString(strings.TrimSpace(body.Reason))
@@ -411,10 +481,13 @@ func (s *Server) handleVoiceSessionHandoff(w http.ResponseWriter, r *http.Reques
 		vs.HandoffReason = "operator_requested"
 	}
 	vs.ResponseText = "Handed off to " + vs.HandoffTarget + "."
-	saved, err := s.store.PutVoiceSession(r.Context(), vs)
+	saved, err := s.store.CommitVoiceTransition(r.Context(), store.VoiceTransition{Session: vs, StopCurrentGoal: true})
 	if err != nil {
 		s.writeStoreError(w, err)
 		return
+	}
+	if saved.GoalRunID != "" {
+		s.executor.CancelGoal(saved.GoalRunID)
 	}
 	s.emitVoiceEvent(saved)
 	writeJSON(w, http.StatusOK, saved)

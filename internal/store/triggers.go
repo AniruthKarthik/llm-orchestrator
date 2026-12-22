@@ -19,20 +19,21 @@ const (
 )
 
 type EventTrigger struct {
-	ID                    string     `json:"id"`
-	Name                  string     `json:"name"`
-	Source                string     `json:"source"`
-	EventType             string     `json:"eventType,omitempty"`
-	WorkflowID            string     `json:"workflowId"`
-	SecretRef             string     `json:"secretRef"`
-	Enabled               bool       `json:"enabled"`
-	Cursor                string     `json:"cursor,omitempty"`
-	SubscriptionID        string     `json:"subscriptionId,omitempty"`
-	SubscriptionExpiresAt *time.Time `json:"subscriptionExpiresAt,omitempty"`
-	MaxSkewSeconds        int        `json:"maxSkewSeconds"`
-	CreatedBy             string     `json:"createdBy,omitempty"`
-	CreatedAt             time.Time  `json:"createdAt"`
-	UpdatedAt             time.Time  `json:"updatedAt"`
+	ID                    string            `json:"id"`
+	Name                  string            `json:"name"`
+	Source                string            `json:"source"`
+	EventType             string            `json:"eventType,omitempty"`
+	WorkflowID            string            `json:"workflowId"`
+	SecretRef             string            `json:"secretRef"`
+	Enabled               bool              `json:"enabled"`
+	Cursor                string            `json:"cursor,omitempty"`
+	SubscriptionID        string            `json:"subscriptionId,omitempty"`
+	SubscriptionExpiresAt *time.Time        `json:"subscriptionExpiresAt,omitempty"`
+	MaxSkewSeconds        int               `json:"maxSkewSeconds"`
+	CreatedBy             string            `json:"createdBy,omitempty"`
+	CreatedAt             time.Time         `json:"createdAt"`
+	UpdatedAt             time.Time         `json:"updatedAt"`
+	ExecutionIdentity     AdmissionIdentity `json:"-"`
 }
 
 type TriggerDelivery struct {
@@ -47,6 +48,14 @@ type TriggerDelivery struct {
 	ReceivedAt time.Time `json:"receivedAt"`
 }
 
+type TriggerAdmission struct {
+	Delivery              TriggerDelivery
+	TriggerUpdatedAt      time.Time
+	Cursor                string
+	SubscriptionID        string
+	SubscriptionExpiresAt *time.Time
+}
+
 type EventTriggerStore interface {
 	PutEventTrigger(ctx context.Context, t EventTrigger) (EventTrigger, error)
 	GetEventTrigger(ctx context.Context, id string) (EventTrigger, error)
@@ -55,6 +64,7 @@ type EventTriggerStore interface {
 	UpdateTriggerCursorAndSubscription(ctx context.Context, id, cursor, subID string, subExpiresAt *time.Time) error
 	RecordTriggerDelivery(ctx context.Context, d TriggerDelivery) (bool, error)
 	UpdateTriggerDelivery(ctx context.Context, id, runID, status, errMsg string) error
+	GetTriggerDelivery(ctx context.Context, triggerID, deliveryID string) (TriggerDelivery, error)
 	ListTriggerDeliveries(ctx context.Context, triggerID, status string, limit int) ([]TriggerDelivery, error)
 }
 
@@ -111,6 +121,9 @@ func (m *MemoryStore) PutEventTrigger(ctx context.Context, t EventTrigger) (Even
 	if prev, ok := m.eventTriggers[t.ID]; ok {
 		t.CreatedAt = prev.CreatedAt
 		t.CreatedBy = prev.CreatedBy
+		if t.ExecutionIdentity.MemberID == "" {
+			t.ExecutionIdentity = prev.ExecutionIdentity
+		}
 		if t.Cursor == "" {
 			t.Cursor = prev.Cursor
 		}
@@ -187,6 +200,12 @@ func (m *MemoryStore) UpdateTriggerCursorAndSubscription(ctx context.Context, id
 	if !ok {
 		return ErrNotFound
 	}
+	applyTriggerCursor(&t, cursor, subID, subExpiresAt)
+	m.eventTriggers[t.ID] = t
+	return nil
+}
+
+func applyTriggerCursor(t *EventTrigger, cursor, subID string, subExpiresAt *time.Time) {
 	if cursor != "" {
 		t.Cursor = cursor
 	}
@@ -197,8 +216,6 @@ func (m *MemoryStore) UpdateTriggerCursorAndSubscription(ctx context.Context, id
 		t.SubscriptionExpiresAt = copyTime(subExpiresAt)
 	}
 	t.UpdatedAt = time.Now().UTC()
-	m.eventTriggers[t.ID] = t
-	return nil
 }
 
 func (m *MemoryStore) RecordTriggerDelivery(ctx context.Context, d TriggerDelivery) (bool, error) {
@@ -210,16 +227,32 @@ func (m *MemoryStore) RecordTriggerDelivery(ctx context.Context, d TriggerDelive
 	if _, ok := m.eventTriggers[d.TriggerID]; !ok {
 		return false, ErrNotFound
 	}
-	for _, existing := range m.triggerDeliveries {
-		if existing.TriggerID == d.TriggerID && existing.DeliveryID == d.DeliveryID {
-			return false, nil
-		}
+	if _, err := m.findTriggerDelivery(d.TriggerID, d.DeliveryID); err == nil {
+		return false, nil
 	}
 	if d.ReceivedAt.IsZero() {
 		d.ReceivedAt = time.Now().UTC()
 	}
 	m.triggerDeliveries[d.ID] = d
 	return true, nil
+}
+
+func (m *MemoryStore) GetTriggerDelivery(ctx context.Context, triggerID, deliveryID string) (TriggerDelivery, error) {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return TriggerDelivery{}, err
+	}
+	return m.findTriggerDelivery(triggerID, deliveryID)
+}
+
+func (m *MemoryStore) findTriggerDelivery(triggerID, deliveryID string) (TriggerDelivery, error) {
+	for _, d := range m.triggerDeliveries {
+		if d.TriggerID == triggerID && d.DeliveryID == deliveryID {
+			return d, nil
+		}
+	}
+	return TriggerDelivery{}, ErrNotFound
 }
 
 func (m *MemoryStore) UpdateTriggerDelivery(ctx context.Context, id, runID, status, errMsg string) error {
@@ -271,12 +304,14 @@ func (m *MemoryStore) ListTriggerDeliveries(ctx context.Context, triggerID, stat
 	return out, nil
 }
 
+const eventTriggerColumns = "id, name, source, event_type, workflow_id, secret_ref, enabled, cursor, subscription_id, subscription_expires_at, max_skew_seconds, created_by, created_at, updated_at, execution_actor, execution_actor_digest"
+
 func scanEventTrigger(row pgx.Row) (EventTrigger, error) {
 	var t EventTrigger
 	if err := row.Scan(
 		&t.ID, &t.Name, &t.Source, &t.EventType, &t.WorkflowID, &t.SecretRef,
 		&t.Enabled, &t.Cursor, &t.SubscriptionID, &t.SubscriptionExpiresAt,
-		&t.MaxSkewSeconds, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
+		&t.MaxSkewSeconds, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt, &t.ExecutionIdentity.MemberID, &t.ExecutionIdentity.KeyDigest,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return EventTrigger{}, ErrNotFound
@@ -298,8 +333,8 @@ func (s *PostgresStore) PutEventTrigger(ctx context.Context, t EventTrigger) (_ 
 	err := s.writeTx(ctx, func(tx pgx.Tx) error {
 		var err error
 		saved, err = scanEventTrigger(tx.QueryRow(ctx, `INSERT INTO event_triggers
-			(id, name, source, event_type, workflow_id, secret_ref, enabled, cursor, subscription_id, subscription_expires_at, max_skew_seconds, created_by, created_at, updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)
+			(`+eventTriggerColumns+`)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13,$14,$15)
 			ON CONFLICT (id) DO UPDATE SET
 				name=EXCLUDED.name,
 				source=EXCLUDED.source,
@@ -311,10 +346,12 @@ func (s *PostgresStore) PutEventTrigger(ctx context.Context, t EventTrigger) (_ 
 				subscription_id=CASE WHEN EXCLUDED.subscription_id='' THEN event_triggers.subscription_id ELSE EXCLUDED.subscription_id END,
 				subscription_expires_at=COALESCE(EXCLUDED.subscription_expires_at, event_triggers.subscription_expires_at),
 				max_skew_seconds=EXCLUDED.max_skew_seconds,
+				execution_actor=COALESCE(NULLIF(EXCLUDED.execution_actor,''), event_triggers.execution_actor),
+				execution_actor_digest=CASE WHEN EXCLUDED.execution_actor='' THEN event_triggers.execution_actor_digest ELSE EXCLUDED.execution_actor_digest END,
 				updated_at=EXCLUDED.updated_at
-			RETURNING id, name, source, event_type, workflow_id, secret_ref, enabled, cursor, subscription_id, subscription_expires_at, max_skew_seconds, created_by, created_at, updated_at`,
+			RETURNING `+eventTriggerColumns,
 			t.ID, t.Name, t.Source, t.EventType, t.WorkflowID, t.SecretRef, t.Enabled,
-			t.Cursor, t.SubscriptionID, t.SubscriptionExpiresAt, t.MaxSkewSeconds, t.CreatedBy, now))
+			t.Cursor, t.SubscriptionID, t.SubscriptionExpiresAt, t.MaxSkewSeconds, t.CreatedBy, now, t.ExecutionIdentity.MemberID, t.ExecutionIdentity.KeyDigest))
 		return err
 	})
 	return saved, err
@@ -324,16 +361,14 @@ func (s *PostgresStore) GetEventTrigger(ctx context.Context, id string) (_ Event
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return scanEventTrigger(s.pool.QueryRow(ctx, `SELECT id, name, source, event_type, workflow_id, secret_ref, enabled, cursor, subscription_id, subscription_expires_at, max_skew_seconds, created_by, created_at, updated_at
-		FROM event_triggers WHERE id=$1`, strings.TrimSpace(id)))
+	return scanEventTrigger(s.pool.QueryRow(ctx, `SELECT `+eventTriggerColumns+` FROM event_triggers WHERE id=$1`, strings.TrimSpace(id)))
 }
 
 func (s *PostgresStore) ListEventTriggers(ctx context.Context, source string) (_ []EventTrigger, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, err := s.pool.Query(ctx, `SELECT id, name, source, event_type, workflow_id, secret_ref, enabled, cursor, subscription_id, subscription_expires_at, max_skew_seconds, created_by, created_at, updated_at
-		FROM event_triggers WHERE ($1='' OR source=$1) ORDER BY id`, strings.ToLower(strings.TrimSpace(source)))
+	rows, err := s.pool.Query(ctx, `SELECT `+eventTriggerColumns+` FROM event_triggers WHERE ($1='' OR source=$1) ORDER BY id`, strings.ToLower(strings.TrimSpace(source)))
 	if err != nil {
 		return nil, err
 	}
@@ -367,17 +402,21 @@ func (s *PostgresStore) UpdateTriggerCursorAndSubscription(ctx context.Context, 
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return s.writeTx(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE event_triggers SET
+		return updateTriggerCursor(ctx, tx, id, cursor, subID, subExpiresAt)
+	})
+}
+
+func updateTriggerCursor(ctx context.Context, tx pgx.Tx, id, cursor, subID string, subExpiresAt *time.Time) error {
+	tag, err := tx.Exec(ctx, `UPDATE event_triggers SET
 			cursor = CASE WHEN $2='' THEN cursor ELSE $2 END,
 			subscription_id = CASE WHEN $3='' THEN subscription_id ELSE $3 END,
 			subscription_expires_at = COALESCE($4, subscription_expires_at),
 			updated_at = $5
 			WHERE id=$1`, strings.TrimSpace(id), cursor, subID, subExpiresAt, time.Now().UTC())
-		if err == nil && tag.RowsAffected() == 0 {
-			return ErrNotFound
-		}
-		return err
-	})
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return err
 }
 
 func (s *PostgresStore) RecordTriggerDelivery(ctx context.Context, d TriggerDelivery) (_ bool, storeErr error) {
@@ -386,17 +425,41 @@ func (s *PostgresStore) RecordTriggerDelivery(ctx context.Context, d TriggerDeli
 	defer cancel()
 	var fresh bool
 	err := s.writeTx(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `INSERT INTO trigger_deliveries
-			(id, trigger_id, source, delivery_id, event_type, run_id, status, error, received_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-			ON CONFLICT (trigger_id, delivery_id) DO NOTHING`,
-			d.ID, d.TriggerID, d.Source, d.DeliveryID, d.EventType, d.RunID, d.Status, d.Error, time.Now().UTC())
-		if err == nil {
-			fresh = tag.RowsAffected() == 1
-		}
+		var err error
+		fresh, err = insertTriggerDelivery(ctx, tx, d)
 		return err
 	})
 	return fresh, err
+}
+
+func insertTriggerDelivery(ctx context.Context, tx pgx.Tx, d TriggerDelivery) (bool, error) {
+	if d.ReceivedAt.IsZero() {
+		d.ReceivedAt = time.Now().UTC()
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO trigger_deliveries
+		(id, trigger_id, source, delivery_id, event_type, run_id, status, error, received_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		ON CONFLICT (trigger_id, delivery_id) DO NOTHING`,
+		d.ID, d.TriggerID, d.Source, d.DeliveryID, d.EventType, d.RunID, d.Status, d.Error, d.ReceivedAt)
+	return tag.RowsAffected() == 1, err
+}
+
+const triggerDeliveryColumns = "id, trigger_id, source, delivery_id, event_type, run_id, status, error, received_at"
+
+func scanTriggerDelivery(row pgx.Row) (TriggerDelivery, error) {
+	var d TriggerDelivery
+	err := row.Scan(&d.ID, &d.TriggerID, &d.Source, &d.DeliveryID, &d.EventType, &d.RunID, &d.Status, &d.Error, &d.ReceivedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return d, err
+}
+
+func (s *PostgresStore) GetTriggerDelivery(ctx context.Context, triggerID, deliveryID string) (_ TriggerDelivery, storeErr error) {
+	defer func() { storeErr = classifyPostgresError(storeErr) }()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return scanTriggerDelivery(s.pool.QueryRow(ctx, "SELECT "+triggerDeliveryColumns+" FROM trigger_deliveries WHERE trigger_id=$1 AND delivery_id=$2", triggerID, deliveryID))
 }
 
 func (s *PostgresStore) UpdateTriggerDelivery(ctx context.Context, id, runID, status, errMsg string) (storeErr error) {
@@ -423,8 +486,7 @@ func (s *PostgresStore) ListTriggerDeliveries(ctx context.Context, triggerID, st
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, err := s.pool.Query(ctx, `SELECT id, trigger_id, source, delivery_id, event_type, run_id, status, error, received_at
-		FROM trigger_deliveries
+	rows, err := s.pool.Query(ctx, `SELECT `+triggerDeliveryColumns+` FROM trigger_deliveries
 		WHERE ($1='' OR trigger_id=$1) AND ($2='' OR status=$2)
 		ORDER BY received_at DESC, id ASC LIMIT $3`, strings.TrimSpace(triggerID), strings.ToUpper(strings.TrimSpace(status)), limit)
 	if err != nil {
@@ -433,8 +495,8 @@ func (s *PostgresStore) ListTriggerDeliveries(ctx context.Context, triggerID, st
 	defer rows.Close()
 	out := []TriggerDelivery{}
 	for rows.Next() {
-		var d TriggerDelivery
-		if err := rows.Scan(&d.ID, &d.TriggerID, &d.Source, &d.DeliveryID, &d.EventType, &d.RunID, &d.Status, &d.Error, &d.ReceivedAt); err != nil {
+		d, err := scanTriggerDelivery(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, d)
@@ -442,3 +504,76 @@ func (s *PostgresStore) ListTriggerDeliveries(ctx context.Context, triggerID, st
 	return out, rows.Err()
 }
 
+func (a TriggerAdmission) validate(run RunRecord, trigger EventTrigger) error {
+	if !trigger.Enabled || !trigger.UpdatedAt.Equal(a.TriggerUpdatedAt) ||
+		trigger.WorkflowID != run.WorkflowID || trigger.Source != a.Delivery.Source {
+		return fmt.Errorf("%w: event trigger changed before admission", ErrConflict)
+	}
+	if trigger.ExecutionIdentity.MemberID == "" || trigger.ExecutionIdentity.MemberID != run.Definition.RequestedBy {
+		return ErrAdmissionActor
+	}
+	return nil
+}
+
+func (a TriggerAdmission) delivery(runID string) TriggerDelivery {
+	d := a.Delivery
+	d.RunID, d.Status = runID, TriggerStatusDispatched
+	if d.ReceivedAt.IsZero() {
+		d.ReceivedAt = time.Now().UTC()
+	}
+	return d
+}
+
+func (a TriggerAdmission) updatesCursor() bool {
+	return a.Cursor != "" || a.SubscriptionID != "" || a.SubscriptionExpiresAt != nil
+}
+
+func (m *MemoryStore) admitTriggerRun(run RunRecord, a TriggerAdmission) error {
+	trigger, ok := m.eventTriggers[a.Delivery.TriggerID]
+	if !ok {
+		return ErrNotFound
+	}
+	if err := a.validate(run, trigger); err != nil {
+		return err
+	}
+	if err := m.requireAdmissionActor(trigger.ExecutionIdentity); err != nil {
+		return err
+	}
+	d := a.delivery(run.ID)
+	if _, err := m.findTriggerDelivery(d.TriggerID, d.DeliveryID); err == nil {
+		return ErrConflict
+	}
+	if _, exists := m.triggerDeliveries[d.ID]; exists {
+		return ErrConflict
+	}
+	m.triggerDeliveries[d.ID] = d
+	if a.updatesCursor() {
+		applyTriggerCursor(&trigger, a.Cursor, a.SubscriptionID, a.SubscriptionExpiresAt)
+		m.eventTriggers[trigger.ID] = trigger
+	}
+	return nil
+}
+
+func admitPostgresTriggerRun(ctx context.Context, tx pgx.Tx, run RunRecord, a TriggerAdmission) error {
+	trigger, err := scanEventTrigger(tx.QueryRow(ctx, "SELECT "+eventTriggerColumns+" FROM event_triggers WHERE id=$1 FOR UPDATE", a.Delivery.TriggerID))
+	if err != nil {
+		return err
+	}
+	if err := a.validate(run, trigger); err != nil {
+		return err
+	}
+	if err := requirePostgresAdmissionActor(ctx, tx, trigger.ExecutionIdentity); err != nil {
+		return err
+	}
+	fresh, err := insertTriggerDelivery(ctx, tx, a.delivery(run.ID))
+	if err != nil {
+		return err
+	}
+	if !fresh {
+		return ErrConflict
+	}
+	if a.updatesCursor() {
+		return updateTriggerCursor(ctx, tx, trigger.ID, a.Cursor, a.SubscriptionID, a.SubscriptionExpiresAt)
+	}
+	return nil
+}

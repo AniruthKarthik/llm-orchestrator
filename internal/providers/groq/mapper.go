@@ -29,12 +29,12 @@ func mapGenerateResponse(
 	resp groqGenerateResponse,
 ) *providers.GenerateResponse {
 
-	if len(resp.Choices) == 0 {
-		return &providers.GenerateResponse{}
+	var content string
+	if len(resp.Choices) > 0 {
+		content = resp.Choices[0].Message.Content
 	}
-
 	return &providers.GenerateResponse{
-		Content: resp.Choices[0].Message.Content,
+		Content: content,
 		Model:   resp.Model,
 		Usage: providers.TokenUsage{
 			PromptTokens:     resp.Usage.PromptTokens,

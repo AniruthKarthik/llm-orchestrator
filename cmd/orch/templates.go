@@ -72,14 +72,16 @@ func templateHTTP(method, fullURL, apiKey string, body any) ([]byte, int, error)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, core.MaxTemplateBytes+65536))
 	return data, resp.StatusCode, err
 }
 
 func runTemplateCommand(args []string, out, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: orch template <validate|export|import|instantiate> ...")
+		return errors.New("usage: orch template <validate|export|import|instantiate> [arguments]")
 	}
 	switch args[0] {
 	case "validate":
@@ -243,4 +245,3 @@ func runTemplateCommand(args []string, out, stderr io.Writer) error {
 		return fmt.Errorf("unknown template subcommand %q (expected validate, export, import, or instantiate)", args[0])
 	}
 }
-

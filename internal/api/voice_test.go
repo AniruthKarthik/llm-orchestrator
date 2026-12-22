@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,10 +28,23 @@ func signVoiceWebhook(secret string, ts time.Time, body []byte) (string, string)
 	return tsStr, "v0=" + hex.EncodeToString(mac.Sum(nil))
 }
 
+type unavailableVoiceGoalStore struct {
+	store.Store
+	offline atomic.Bool
+}
+
+func (s *unavailableVoiceGoalStore) CreateRun(ctx context.Context, run store.RunRecord, tasks []store.TaskRecord, artifacts []store.ArtifactRecord) error {
+	if run.Definition.GoalPlan != nil && s.offline.Swap(false) {
+		return store.ErrUnavailable
+	}
+	return s.Store.CreateRun(ctx, run, tasks, artifacts)
+}
+
 func TestVoiceWebhookConsentGoalsHandoffCancelRBACAndRetention(t *testing.T) {
 	ctx := t.Context()
 	db := store.NewMemoryStore()
-	srv := newTestServer(t, db)
+	backend := &unavailableVoiceGoalStore{Store: db}
+	srv := newTestServer(t, backend)
 	srv.apiKey = strings.Repeat("k", 32)
 	if err := srv.EnableVault("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="); err != nil {
 		t.Fatal(err)
@@ -152,11 +167,17 @@ func TestVoiceWebhookConsentGoalsHandoffCancelRBACAndRetention(t *testing.T) {
 	}
 
 	// 5b. Granted consent with discoverable specialist invokes bounded goal, then call.cancel cancels it.
-	rec = send(map[string]any{
+	goalTurn := map[string]any{
 		"event": "call.turn", "deliveryId": "d-goal", "callId": "c-goal", "from": "+15551112222",
 		"roomId": "+15550009999", "consentGranted": true, "transcript": "check status",
 		"requiredCapabilities": []string{"status"},
-	}, now, "")
+	}
+	backend.offline.Store(true)
+	unavailable := send(goalTurn, now, "")
+	if unavailable.Code != http.StatusServiceUnavailable {
+		t.Errorf("goal admission write failure = %d, want 503: %s", unavailable.Code, unavailable.Body)
+	}
+	rec = send(goalTurn, now, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("goal turn failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -175,6 +196,14 @@ func TestVoiceWebhookConsentGoalsHandoffCancelRBACAndRetention(t *testing.T) {
 	_ = json.Unmarshal(cancelTurn.Body.Bytes(), &out)
 	if out["status"] != store.VoiceStatusCanceled {
 		t.Fatalf("expected CANCELED after call.cancel, got %+v", out)
+	}
+
+	reopen := send(map[string]any{
+		"event": "call.start", "deliveryId": "d-closed-reopen", "callId": "c-goal", "from": "+15551112222",
+		"roomId": "+15550009999", "consentGranted": true,
+	}, now, "")
+	if reopen.Code != http.StatusConflict {
+		t.Fatalf("canceled call was reopened: %d %s", reopen.Code, reopen.Body)
 	}
 
 	// 6. Escalation phrase triggers human handoff; duplicate deliveryId deduplicates

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
@@ -16,6 +17,11 @@ import (
 
 // PrepareRun saves a queued run and its immutable definition before a caller acknowledges it.
 func (r *Reservation) PrepareRun(ctx context.Context, id string, workflow *core.Workflow) (store.RunRecord, error) {
+	return r.PrepareRunWithAdmission(ctx, id, workflow, store.RunAdmission{})
+}
+
+// PrepareRunWithAdmission also commits the caller's source record.
+func (r *Reservation) PrepareRunWithAdmission(ctx context.Context, id string, workflow *core.Workflow, admission store.RunAdmission) (store.RunRecord, error) {
 	if err := dag.ValidateDefinition(workflow); err != nil {
 		return store.RunRecord{}, err
 	}
@@ -26,11 +32,102 @@ func (r *Reservation) PrepareRun(ctx context.Context, id string, workflow *core.
 	if err != nil {
 		return store.RunRecord{}, err
 	}
-	return r.prepare(ctx, id, "", workflow, definition, true, nil)
+	return r.prepare(ctx, id, "", workflow, definition, true, nil, admission)
 }
+
+// Coordinated runs have one shared budget and cannot be replayed as ordinary workflows.
+func (e *Executor) coordinatedRun(ctx context.Context, run store.RunRecord) (bool, error) {
+	if run.Projected {
+		return false, nil
+	}
+	if run.Definition.GoalPlan != nil {
+		return true, nil
+	}
+	// Legacy coordinator rows used a workflow ID derived from their root run.
+	root, ok := strings.CutPrefix(run.WorkflowID, "goal-")
+	if !ok || root == "" {
+		return false, nil
+	}
+	if root == run.ID || root == run.ParentID {
+		return true, nil
+	}
+	if run.ParentID == "" {
+		return false, nil
+	}
+	parent, err := e.store.GetRunSummary(ctx, root)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil && parent.WorkflowID == run.WorkflowID && parent.ParentID == "" && !parent.Projected, err
+}
+
+func (e *Executor) appRunEnrollment(ctx context.Context, run store.RunRecord) (store.AppRelease, bool, error) {
+	root := run
+	for root.ParentID != "" {
+		parent, err := e.store.GetRunSummary(ctx, root.ParentID)
+		if err != nil {
+			return store.AppRelease{}, false, err
+		}
+		root = parent
+	}
+	if !strings.HasPrefix(root.ID, "app-") {
+		return store.AppRelease{}, false, nil
+	}
+	if root.ID != run.ID {
+		parent, err := e.store.GetRun(ctx, root.ID)
+		if err != nil {
+			return store.AppRelease{}, false, err
+		}
+		root = parent.RunRecord
+	}
+	slug, app := strings.CutPrefix(root.Definition.RequestedBy, "app:")
+	if !app {
+		return store.AppRelease{}, false, nil
+	}
+	release, err := e.appRunRelease(ctx, slug, root)
+	return release, true, err
+}
+
+func (e *Executor) unownedAppRun(ctx context.Context, run store.RunRecord) (bool, error) {
+	_, app, err := e.appRunEnrollment(ctx, run)
+	if app && errors.Is(err, store.ErrNotFound) {
+		return true, nil
+	}
+	return false, err
+}
+
+func (e *Executor) appRunRelease(ctx context.Context, slug string, run store.RunRecord) (store.AppRelease, error) {
+	owner, err := e.store.GetAppRun(ctx, slug, run.ID)
+	if err != nil {
+		return store.AppRelease{}, err
+	}
+	if owner.ReleaseVersion < 1 {
+		return store.AppRelease{}, store.ErrNotFound
+	}
+	rel, err := e.store.GetAppRelease(ctx, slug, owner.ReleaseVersion)
+	if err != nil {
+		return store.AppRelease{}, err
+	}
+	if rel.WorkflowID != run.WorkflowID || rel.ConnectionBindings == nil {
+		return store.AppRelease{}, store.ErrNotFound
+	}
+	return rel, nil
+}
+
+const unownedAppRunMessage = "app run ownership or release enrollment could not be verified"
 
 // PrepareResume creates a continuation from a terminal run. The parent and its results remain immutable.
 func (r *Reservation) PrepareResume(ctx context.Context, id string, parent store.RunDetail) (*core.Workflow, store.RunRecord, error) {
+	if coordinated, err := r.executor.coordinatedRun(ctx, parent.RunRecord); err != nil {
+		return nil, store.RunRecord{}, err
+	} else if coordinated {
+		return nil, store.RunRecord{}, fmt.Errorf("%w: coordinated goals cannot resume as workflows", store.ErrConflict)
+	}
+	if unowned, err := r.executor.unownedAppRun(ctx, parent.RunRecord); err != nil {
+		return nil, store.RunRecord{}, err
+	} else if unowned {
+		return nil, store.RunRecord{}, fmt.Errorf("%w: %s", store.ErrConflict, unownedAppRunMessage)
+	}
 	workflow := store.RecordToWorkflow(parent.Definition.Workflow, parent.Tasks)
 	switch parent.Status {
 	case store.RunFailed, store.RunInterrupted, store.RunCanceled:
@@ -61,7 +158,7 @@ func (r *Reservation) PrepareResume(ctx context.Context, id string, parent store
 	}
 	// Older runs and runs from deleted definitions can continue without replacing today's definition.
 	projected := err == nil && current.RunID == parent.ID
-	run, err := r.prepare(ctx, id, parent.ID, workflow, parent.Definition, projected, artifacts)
+	run, err := r.prepare(ctx, id, parent.ID, workflow, parent.Definition, projected, artifacts, store.RunAdmission{})
 	return workflow, run, err
 }
 
@@ -94,7 +191,7 @@ func RunInputFrom(ctx context.Context) *core.RunInput {
 	return input
 }
 
-func (r *Reservation) prepare(ctx context.Context, id, parentID string, workflow *core.Workflow, definition store.Definition, projected bool, artifacts []store.ArtifactRecord) (store.RunRecord, error) {
+func (r *Reservation) prepare(ctx context.Context, id, parentID string, workflow *core.Workflow, definition store.Definition, projected bool, artifacts []store.ArtifactRecord, admission store.RunAdmission) (store.RunRecord, error) {
 	e := r.executor
 	e.mu.Lock()
 	if r.used || r.preparing || r.run.ID != "" || !e.ownedLocked(r) || r.id != workflow.ID {
@@ -121,7 +218,7 @@ func (r *Reservation) prepare(ctx context.Context, id, parentID string, workflow
 	}
 	run := store.RunRecord{
 		ID: id, WorkflowID: workflow.ID, ParentID: parentID, Status: store.RunQueued,
-		CreatedAt: time.Now().UTC(), Definition: definition, Projected: projected,
+		CreatedAt: time.Now().UTC(), Definition: definition, Projected: projected, Admission: admission,
 	}
 	tasks := make([]store.TaskRecord, 0, len(workflow.Tasks))
 	for _, task := range workflow.GetTasks() {
@@ -135,6 +232,7 @@ func (r *Reservation) prepare(ctx context.Context, id, parentID string, workflow
 	if err := e.store.CreateRun(ctx, run, tasks, artifacts); err != nil {
 		return store.RunRecord{}, err
 	}
+	run.Admission = store.RunAdmission{}
 	workflow.RunID = id
 	for _, task := range workflow.GetTasks() {
 		task.RunID, task.WorkflowID = id, workflow.ID
@@ -291,18 +389,12 @@ func (e *Executor) PrepareQueued(ctx context.Context) (launch func(), discard fu
 			discard()
 		}
 	}()
-	runs, err := e.store.QueuedRuns(ctx)
+	runs, err := e.recoverableQueuedRuns(ctx)
 	if err != nil {
 		return nil, discard, err
 	}
-	if len(runs) > maxWorkflowReservations {
-		return nil, discard, ErrAtCapacity
-	}
-	for _, run := range runs {
-		detail, err := e.store.GetRun(ctx, run.ID)
-		if err != nil {
-			return nil, discard, err
-		}
+	for _, detail := range runs {
+		run := detail.RunRecord
 		r, err := e.reserve(ctx, run.WorkflowID, true, true)
 		if err != nil {
 			return nil, discard, err
@@ -326,4 +418,71 @@ func (e *Executor) PrepareQueued(ctx context.Context) (launch func(), discard fu
 		}
 	}
 	return launch, discard, nil
+}
+
+func (e *Executor) recoverableQueuedRuns(ctx context.Context) ([]store.RunDetail, error) {
+	for {
+		runs, err := e.store.QueuedRuns(ctx)
+		if err != nil {
+			return nil, err
+		}
+		recoverable := make([]store.RunDetail, 0, len(runs))
+		for _, run := range runs {
+			detail, err := e.store.GetRun(ctx, run.ID)
+			if err != nil {
+				return nil, err
+			}
+			coordinated, err := e.coordinatedRun(ctx, detail.RunRecord)
+			if err != nil {
+				return nil, err
+			}
+			if coordinated {
+				if err := e.interruptQueuedGoal(ctx, detail); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			unowned, err := e.unownedAppRun(ctx, detail.RunRecord)
+			if err != nil {
+				return nil, err
+			}
+			if unowned {
+				if err := e.interruptQueuedRun(ctx, detail, unownedAppRunMessage); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			recoverable = append(recoverable, detail)
+		}
+		// PostgreSQL reads a page of capacity plus one. Removed rows can
+		// reveal additional ordinary admissions in the next read.
+		if len(runs) <= maxWorkflowReservations || len(runs) == len(recoverable) {
+			return recoverable, nil
+		}
+	}
+}
+
+func (e *Executor) interruptQueuedGoal(ctx context.Context, detail store.RunDetail) error {
+	const message = "coordinated goal stopped before dispatch"
+	if detail.ParentID != "" {
+		handoffs, err := e.store.ListHandoffs(ctx, detail.ParentID)
+		if err != nil {
+			return err
+		}
+		for _, handoff := range handoffs {
+			if handoff.ChildRunID == detail.ID && handoff.Status == store.HandoffDelegated {
+				if err := e.store.UpdateHandoff(ctx, handoff.ID, store.HandoffCanceled, nil, message); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return e.interruptQueuedRun(ctx, detail, message)
+}
+
+func (e *Executor) interruptQueuedRun(ctx context.Context, detail store.RunDetail, message string) error {
+	workflow := detail.Definition.Workflow
+	finished := time.Now().UTC()
+	workflow.RunID, workflow.Status, workflow.FinishedAt = detail.ID, string(core.WorkflowFailed), &finished
+	return e.store.FinishRun(ctx, workflow, store.RunInterrupted, message)
 }

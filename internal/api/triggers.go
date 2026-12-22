@@ -6,6 +6,8 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -80,7 +82,12 @@ func (s *Server) handleEventTriggers(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "workflowId does not exist")
 			return
 		}
-		trig.CreatedBy = executor.ActorFrom(ctx)
+		trig.ExecutionIdentity = requestAdmissionIdentity(ctx)
+		trig.CreatedBy = trig.ExecutionIdentity.MemberID
+		if trig.ExecutionIdentity.MemberID == "" {
+			writeError(w, http.StatusForbidden, store.ErrAdmissionActor.Error())
+			return
+		}
 		saved, err := s.store.PutEventTrigger(ctx, trig)
 		if err != nil {
 			s.writeStoreError(w, err)
@@ -108,6 +115,12 @@ func (s *Server) handleEventTriggerByID(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		trig.ID = id
+		trig.ExecutionIdentity = requestAdmissionIdentity(ctx)
+		trig.CreatedBy = trig.ExecutionIdentity.MemberID
+		if trig.ExecutionIdentity.MemberID == "" {
+			writeError(w, http.StatusForbidden, store.ErrAdmissionActor.Error())
+			return
+		}
 		if _, err := s.store.GetWorkflow(ctx, trig.WorkflowID); err != nil {
 			writeError(w, http.StatusBadRequest, "workflowId does not exist")
 			return
@@ -355,9 +368,9 @@ func (s *Server) handleEventTriggerIngress(w http.ResponseWriter, r *http.Reques
 			}
 		}
 	}
-	if deliveryID == "" {
-		s.recordRejectedTriggerDelivery(r, trig, "", "", "missing stable deliveryId")
-		writeError(w, http.StatusBadRequest, "stable deliveryId is required")
+	if deliveryID == "" || len(deliveryID) > 512 || strings.ContainsRune(deliveryID, 0) {
+		s.recordRejectedTriggerDelivery(r, trig, "", "", "invalid stable deliveryId")
+		writeError(w, http.StatusBadRequest, "stable deliveryId must contain 1–512 bytes")
 		return
 	}
 
@@ -374,25 +387,15 @@ func (s *Server) handleEventTriggerIngress(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	delRec := store.TriggerDelivery{
-		ID:         "td-" + core.NewID(),
-		TriggerID:  trig.ID,
-		Source:     trig.Source,
-		DeliveryID: deliveryID,
-		EventType:  eventType,
-		Status:     store.TriggerStatusDispatched,
-	}
-	fresh, err := s.store.RecordTriggerDelivery(ctx, delRec)
-	if err != nil {
-		s.writeStoreError(w, err)
+	if s.writeTriggerDuplicate(w, r, trig.ID, deliveryID) {
 		return
 	}
-	if !fresh {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "duplicate", "deliveryId": deliveryID})
+	if s.apiKey == "" || trig.ExecutionIdentity.MemberID == "" {
+		writeError(w, http.StatusForbidden, store.ErrAdmissionActor.Error())
 		return
 	}
 
-	// Update cursor or subscription expiration if carried by the verified event.
+	// Cursor and subscription changes are part of the run admission.
 	nextCursor, _ := env["cursor"].(string)
 	subID, _ := env["subscriptionId"].(string)
 	var subExp *time.Time
@@ -408,23 +411,32 @@ func (s *Server) handleEventTriggerIngress(w http.ResponseWriter, r *http.Reques
 			subExp = &u
 		}
 	}
-	if nextCursor != "" || subID != "" || subExp != nil {
-		_ = s.store.UpdateTriggerCursorAndSubscription(ctx, trig.ID, strings.TrimSpace(nextCursor), strings.TrimSpace(subID), subExp)
+	nextCursor, subID = strings.TrimSpace(nextCursor), strings.TrimSpace(subID)
+	runID := fmt.Sprintf("trg-%x", sha256.Sum256([]byte(trig.ID+"\x00"+trig.CreatedAt.UTC().Format(time.RFC3339Nano)+"\x00"+deliveryID)))
+	res, err := s.executor.ReserveExecution(s.Context(), trig.WorkflowID)
+	if err != nil {
+		if !s.writeTriggerDuplicate(w, r, trig.ID, deliveryID) {
+			s.writeStoreError(w, err)
+		}
+		return
 	}
+	launched := false
+	defer func() {
+		if !launched {
+			res.Release()
+		}
+	}()
 
 	wfRec, err := s.store.GetWorkflow(ctx, trig.WorkflowID)
 	if err != nil {
-		_ = s.store.UpdateTriggerDelivery(ctx, delRec.ID, "", store.TriggerStatusFailed, "workflow not found")
 		s.writeStoreError(w, err)
 		return
 	}
 	tasks, err := s.store.GetWorkflowTasks(ctx, trig.WorkflowID)
 	if err != nil {
-		_ = s.store.UpdateTriggerDelivery(ctx, delRec.ID, "", store.TriggerStatusFailed, err.Error())
 		s.writeStoreError(w, err)
 		return
 	}
-	runID := "trg-" + core.NewID()
 	wf := store.RecordToWorkflow(wfRec, tasks)
 	wf.RunID = runID
 	wf.Status = core.WorkflowPending
@@ -436,7 +448,7 @@ func (s *Server) handleEventTriggerIngress(w http.ResponseWriter, r *http.Reques
 		"triggerId":  trig.ID,
 		"deliveryId": deliveryID,
 		"eventType":  eventType,
-		"cursor":     strings.TrimSpace(nextCursor),
+		"cursor":     nextCursor,
 		"receivedAt": now.Format(time.RFC3339),
 		"payload":    redactMemoryMap(env),
 	}
@@ -457,23 +469,27 @@ func (s *Server) handleEventTriggerIngress(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	res, err := s.executor.ReserveExecution(s.Context(), wf.ID)
-	if err != nil {
-		_ = s.store.UpdateTriggerDelivery(ctx, delRec.ID, "", store.TriggerStatusFailed, observer.RedactString(err.Error()))
-		s.writeStoreError(w, err)
+	delivery := store.TriggerDelivery{
+		ID: "td-" + runID, TriggerID: trig.ID, Source: trig.Source,
+		DeliveryID: deliveryID, EventType: eventType, ReceivedAt: now,
+	}
+	admission := store.RunAdmission{Trigger: &store.TriggerAdmission{
+		Delivery: delivery, TriggerUpdatedAt: trig.UpdatedAt,
+		Cursor: nextCursor, SubscriptionID: subID, SubscriptionExpiresAt: subExp,
+	}}
+	if _, err := res.PrepareRunWithAdmission(executor.WithActor(ctx, trig.ExecutionIdentity.MemberID), runID, wf, admission); err != nil {
+		if errors.Is(err, store.ErrAdmissionActor) {
+			writeError(w, http.StatusForbidden, err.Error())
+		} else if !errors.Is(err, store.ErrConflict) || !s.writeTriggerDuplicate(w, r, trig.ID, deliveryID) {
+			s.writeStoreError(w, err)
+		}
 		return
 	}
-	if _, err := res.PrepareRun(ctx, runID, wf); err != nil {
-		res.Release()
-		_ = s.store.UpdateTriggerDelivery(ctx, delRec.ID, "", store.TriggerStatusFailed, observer.RedactString(err.Error()))
-		s.writeStoreError(w, err)
-		return
-	}
-	_ = s.store.UpdateTriggerDelivery(ctx, delRec.ID, runID, store.TriggerStatusDispatched, "")
+	launched = true
 	go func() {
 		defer res.Release()
 		if execErr := res.Execute(wf); execErr != nil {
-			_ = s.store.UpdateTriggerDelivery(s.Context(), delRec.ID, runID, store.TriggerStatusFailed, observer.RedactString(execErr.Error()))
+			_ = s.store.UpdateTriggerDelivery(s.Context(), delivery.ID, runID, store.TriggerStatusFailed, observer.RedactString(execErr.Error()))
 		}
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]any{
@@ -483,4 +499,21 @@ func (s *Server) handleEventTriggerIngress(w http.ResponseWriter, r *http.Reques
 		"runId":      runID,
 		"workflowId": wf.ID,
 	})
+}
+
+func (s *Server) writeTriggerDuplicate(w http.ResponseWriter, r *http.Request, triggerID, deliveryID string) bool {
+	delivery, err := s.store.GetTriggerDelivery(r.Context(), triggerID, deliveryID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false
+	}
+	if err != nil {
+		s.writeStoreError(w, err)
+		return true
+	}
+	if delivery.RunID == "" {
+		writeError(w, http.StatusConflict, "existing delivery has no admitted run and requires reconciliation")
+		return true
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "duplicate", "deliveryId": deliveryID, "runId": delivery.RunID})
+	return true
 }

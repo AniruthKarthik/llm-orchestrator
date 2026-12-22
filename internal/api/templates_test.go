@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -272,3 +273,90 @@ func TestU02TemplateCrossWorkspaceIsolationUpgradeRollbackAndPinning(t *testing.
 	}
 }
 
+func TestTemplateInstantiateRollsBackRelatedWrites(t *testing.T) {
+	srv, db := testServer(t)
+	h := srv.Routes()
+	spec := core.WorkflowTemplateSpec{
+		ID: "template", Name: "Template",
+		Workflow: core.TemplateWorkflowDef{Name: "Workflow", Tasks: []core.TemplateTaskDef{{ID: "task", Name: "Task"}}},
+		Skills:   []core.SkillSpec{{ID: "bundled-skill", Name: "Bundled skill", Instructions: "Return a summary."}},
+	}
+	tpl, err := db.SaveTemplateVersion(t.Context(), spec, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.PublishTemplateVersion(t.Context(), tpl.ID, tpl.Version); err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{"id": "existing", "name": "Existing", "tasks": []map[string]any{{"id": "original", "name": "Original"}}}
+	if resp := tplDo(t, h, http.MethodPost, "/api/v1/workflows", srv.apiKey, body); resp.Code != http.StatusCreated {
+		t.Fatalf("create fixture workflow: %d %s", resp.Code, resp.Body.String())
+	}
+	resp := tplDo(t, h, http.MethodPost, "/api/v1/templates/template/instantiate", srv.apiKey, map[string]any{"workflowId": "existing"})
+	if resp.Code != http.StatusConflict {
+		t.Fatalf("instantiate with a conflicting workflow: %d %s", resp.Code, resp.Body.String())
+	}
+	if _, err := db.GetSkillVersion(t.Context(), "bundled-skill", 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("failed instantiation published bundled skill: %v", err)
+	}
+	tasks, err := db.GetWorkflowTasks(t.Context(), "existing")
+	if err != nil || len(tasks) != 1 || tasks[0].ID != "original" {
+		t.Fatalf("failed instantiation replaced existing tasks: %+v (%v)", tasks, err)
+	}
+}
+
+type templateUpgradeFailure struct{ store.Store }
+
+func (s templateUpgradeFailure) SaveTemplateInstance(context.Context, store.TemplateInstance) (store.TemplateInstance, error) {
+	return store.TemplateInstance{}, store.ErrUnavailable
+}
+
+func (s templateUpgradeFailure) UpgradeTemplate(context.Context, store.TemplateInstance, store.TemplateInstance, store.Definition, string) (store.TemplateInstance, error) {
+	return store.TemplateInstance{}, store.ErrUnavailable
+}
+
+func TestTemplateUpgradePreservesOldDefinitionOnFailure(t *testing.T) {
+	srv, db := testServer(t)
+	ctx := t.Context()
+	spec := core.WorkflowTemplateSpec{
+		ID: "template", Name: "Template",
+		Workflow: core.TemplateWorkflowDef{Name: "Workflow", Tasks: []core.TemplateTaskDef{{ID: "original", Name: "Original"}}},
+	}
+	publish := func(spec core.WorkflowTemplateSpec) {
+		t.Helper()
+		version, err := db.SaveTemplateVersion(ctx, spec, "owner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.PublishTemplateVersion(ctx, version.ID, version.Version); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(spec)
+	h := srv.Routes()
+	r := tplDo(t, h, http.MethodPost, "/api/v1/templates/template/instantiate", srv.apiKey, map[string]any{
+		"workflowId": "workflow", "version": 1, "pinned": false,
+	})
+	if r.Code != http.StatusCreated {
+		t.Fatalf("instantiate: %d %s", r.Code, r.Body.String())
+	}
+	inst, err := db.GetTemplateInstanceByWorkflow(ctx, "workflow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Workflow.Tasks = []core.TemplateTaskDef{{ID: "replacement", Name: "Replacement"}}
+	spec.Skills = []core.SkillSpec{{ID: "bundled-skill", Name: "Bundled skill", Instructions: "Return a summary."}}
+	publish(spec)
+	srv.store = templateUpgradeFailure{Store: db}
+	r = tplDo(t, h, http.MethodPost, "/api/v1/template-instances/"+inst.ID+"/upgrade", srv.apiKey, map[string]any{"targetVersion": 2})
+	if r.Code != http.StatusServiceUnavailable {
+		t.Fatalf("upgrade: %d %s", r.Code, r.Body.String())
+	}
+	tasks, err := db.GetWorkflowTasks(ctx, "workflow")
+	if err != nil || len(tasks) != 1 || tasks[0].ID != "original" {
+		t.Fatalf("failed upgrade changed workflow tasks: %+v (%v)", tasks, err)
+	}
+	if _, err := db.GetSkillVersion(ctx, "bundled-skill", 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("failed upgrade published bundled skill: %v", err)
+	}
+}

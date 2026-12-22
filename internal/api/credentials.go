@@ -3,8 +3,10 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/secrets"
 )
 
@@ -49,7 +51,20 @@ func (s *Server) handleCredential(w http.ResponseWriter, r *http.Request) {
 		if !decodeRequest(w, r, &body) {
 			return
 		}
-		if err := s.vault.Put(r.Context(), id, body.Scope, body.Secret, body.ExpiresAt); err != nil {
+		put := s.vault.Put
+		if body.Scope.Action == "tool.invoke" {
+			if strings.HasPrefix(body.Scope.Provider, "mcp:") || strings.HasPrefix(body.Scope.Provider, "a2a:") {
+				canonical, err := executor.InteropCredentialDestination(body.Scope.Destination, body.Scope.Provider, body.Scope.ActionRevision)
+				if err != nil {
+					writeError(w, http.StatusBadRequest, "interop enrollment requires an approved endpoint and supported protocol version")
+					return
+				}
+				body.Scope.Destination = canonical
+			} else {
+				put = s.vault.EnrollToolSecret
+			}
+		}
+		if err := put(r.Context(), id, body.Scope, body.Secret, body.ExpiresAt); err != nil {
 			if errors.Is(err, secrets.ErrDenied) {
 				writeError(w, 400, "invalid credential, scope or expiry")
 				return

@@ -130,6 +130,10 @@ func TestM01ManagedImageGenerationAndVisionRouting(t *testing.T) {
 		t.Fatalf("generated file bytes or provenance differ: %+v %v", file.Handle, err)
 	}
 
+	beforeFailures, err := db.GetBudgetSummary(ctx, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		id, prompt string
 		want       error
@@ -149,7 +153,7 @@ func TestM01ManagedImageGenerationAndVisionRouting(t *testing.T) {
 		}
 	}
 	summary, err := db.GetBudgetSummary(ctx, time.Now())
-	if err != nil || summary.UsedTokens != 150 {
+	if err != nil || summary.UsedTokens-beforeFailures.UsedTokens != 150 {
 		t.Fatalf("corrupt image discarded the provider's usage: %+v (%v)", summary, err)
 	}
 }

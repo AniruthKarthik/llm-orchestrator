@@ -3,6 +3,8 @@ package executor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,11 +19,13 @@ import (
 )
 
 type remoteWorker struct {
-	store      store.Store
-	actionType string
-	allowed    []string
-	maxTimeout time.Duration
-	pollEvery  time.Duration
+	store          store.Store
+	actionType     string
+	workerID       string
+	allowed        []string
+	maxTimeout     time.Duration
+	maxOutputBytes int
+	pollEvery      time.Duration
 }
 
 func (e *Executor) findRemoteWorker(ctx context.Context, actionType string) (*remoteWorker, error) {
@@ -62,9 +66,19 @@ func validateWorkerDestination(destination string, allowed []string) error {
 	return nil
 }
 
-func sanitizeWorkerInput(raw map[string]any) map[string]any {
-	out := make(map[string]any, len(raw))
-	for k, v := range raw {
+func sanitizeWorkerInput(raw map[string]any) (map[string]any, error) {
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var normalized map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.UseNumber()
+	if err := decoder.Decode(&normalized); err != nil {
+		return nil, err
+	}
+	out := make(map[string]any, len(normalized))
+	for k, v := range normalized {
 		lower := strings.ToLower(k)
 		if lower == "dep_outputs" || lower == "vault" || lower == "credential" ||
 			strings.Contains(lower, "secret") || strings.Contains(lower, "password") ||
@@ -73,18 +87,21 @@ func sanitizeWorkerInput(raw map[string]any) map[string]any {
 			strings.Contains(lower, "cookie") || strings.Contains(lower, "private_key") {
 			continue
 		}
-		out[k] = core.DeepCopyValue(v)
+		out[k] = redactMemoryValue(v)
 	}
-	return out
+	return out, nil
+}
+
+func workerDestination(task *core.Task) string {
+	if task.Options != nil && task.Options.Action != nil && task.Options.Action.Destination != "" {
+		return task.Options.Action.Destination
+	}
+	destination, _ := task.Input["destination"].(string)
+	return destination
 }
 
 func (w *remoteWorker) Execute(ctx context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
-	destination := ""
-	if task.Options != nil && task.Options.Action != nil && task.Options.Action.Destination != "" {
-		destination = task.Options.Action.Destination
-	} else if d, ok := task.Input["destination"].(string); ok {
-		destination = d
-	}
+	destination := workerDestination(task)
 	if err := validateWorkerDestination(destination, w.allowed); err != nil {
 		return nil, err
 	}
@@ -92,37 +109,78 @@ func (w *remoteWorker) Execute(ctx context.Context, _ *ExecutionContext, task *c
 	if timeout <= 0 {
 		timeout = store.DefaultWorkerMaxTimeoutMs * time.Millisecond
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		if remaining := time.Until(dl); remaining < timeout {
-			timeout = remaining
-		}
+	now := time.Now().UTC()
+	deadline := now.Add(timeout)
+	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
+		deadline = callerDeadline
 	}
-	if timeout <= 0 {
+	if !deadline.After(now) {
 		return nil, fmt.Errorf("%w: assignment deadline exceeded", context.DeadlineExceeded)
 	}
 	id := "asgn-" + core.NewID()
+	input, err := sanitizeWorkerInput(task.Input)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid worker input: %w", ErrNotApplied, err)
+	}
+	if w.workerID != "" {
+		effect, _ := ctx.Value(governedActionKey{}).(store.ActionEffect)
+		if effect.IdempotencyKey == "" {
+			return nil, fmt.Errorf("%w: durable action required for selected worker", ErrNotApplied)
+		}
+		id = sandboxAssignmentID(effect)
+		input["maxOutputBytes"] = w.maxOutputBytes
+	}
 	assignment := store.WorkerAssignment{
 		ID:           id,
+		WorkerID:     w.workerID,
 		ActionType:   w.actionType,
 		RunID:        task.RunID,
 		WorkflowID:   task.WorkflowID,
 		TaskID:       task.ID,
-		Input:        sanitizeWorkerInput(task.Input),
+		Input:        input,
 		Destination:  destination,
 		ScratchScope: fmt.Sprintf("ws:%s/assignment:%s", w.store.WorkspaceID(), id),
-		Deadline:     time.Now().UTC().Add(timeout),
+		Deadline:     deadline,
 	}
 	if _, err := w.store.EnqueueAssignment(ctx, assignment); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrNotApplied, err)
+		if w.workerID == "" || errors.Is(err, store.ErrInvalid) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrWorkerRevoked) {
+			return nil, fmt.Errorf("%w: %w", ErrNotApplied, err)
+		}
+		existing, lookupErr := w.store.GetAssignment(ctx, id)
+		if lookupErr != nil || existing.WorkerID != w.workerID || existing.ActionType != w.actionType {
+			return nil, fmt.Errorf("%w: worker assignment could not be verified: %w", ErrOutcomeUncertain, errors.Join(err, lookupErr))
+		}
+		assignment = existing
 	}
+	waitCtx, cancel := context.WithDeadline(ctx, assignment.Deadline)
+	defer cancel()
+	return w.waitForAssignment(waitCtx, id)
+}
+
+func sandboxAssignmentID(effect store.ActionEffect) string {
+	return fmt.Sprintf("asgn-%x", sha256.Sum256(fmt.Appendf(nil, "%q:%d", effect.IdempotencyKey, effect.Attempts)))
+}
+
+func (w *remoteWorker) waitForAssignment(ctx context.Context, id string) (output map[string]any, err error) {
+	defer func() {
+		if ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+		persist, cancel := persistenceContext(ctx)
+		defer cancel()
+		cancelErr := w.store.CancelAssignment(persist, id)
+		current, readErr := w.store.GetAssignment(persist, id)
+		if readErr == nil && current.Status == store.AssignmentSucceeded {
+			output, err = core.DeepCopyMap(current.Output), nil
+			return
+		}
+		err = errors.Join(err, cancelErr, readErr)
+	}()
 	ticker := time.NewTicker(max(5*time.Millisecond, w.pollEvery))
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			persist, cancel := persistenceContext(ctx)
-			_ = w.store.CancelAssignment(persist, id)
-			cancel()
 			return nil, ctx.Err()
 		case <-ticker.C:
 			current, err := w.store.GetAssignment(ctx, id)
@@ -143,9 +201,6 @@ func (w *remoteWorker) Execute(ctx context.Context, _ *ExecutionContext, task *c
 				return nil, context.DeadlineExceeded
 			}
 			if !time.Now().UTC().Before(current.Deadline) {
-				persist, cancel := persistenceContext(ctx)
-				_ = w.store.CancelAssignment(persist, id)
-				cancel()
 				return nil, context.DeadlineExceeded
 			}
 		}
@@ -166,7 +221,9 @@ func RunIsolatedCommand(ctx context.Context, deadline time.Duration, maxOutputBy
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(scratch)
+	defer func() {
+		_ = os.RemoveAll(scratch)
+	}()
 
 	runCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()

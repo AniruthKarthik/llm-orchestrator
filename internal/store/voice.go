@@ -42,8 +42,28 @@ type VoiceSession struct {
 	UpdatedAt          time.Time  `json:"updatedAt"`
 }
 
+func (s VoiceSession) Terminal() bool {
+	switch s.Status {
+	case VoiceStatusHandoffRequested, VoiceStatusCanceled, VoiceStatusFailed, VoiceStatusEnded:
+		return true
+	default:
+		return false
+	}
+}
+
+// VoiceTransition carries the call state observed before processing a delivery.
+type VoiceTransition struct {
+	Session         VoiceSession
+	DeliveryID      string
+	StopCurrentGoal bool
+}
+
+var ErrVoiceDeliveryDuplicate = errors.New("voice delivery already processed")
+
 type VoiceStore interface {
 	PutVoiceSession(context.Context, VoiceSession) (VoiceSession, error)
+	CommitVoiceTransition(context.Context, VoiceTransition) (VoiceSession, error)
+	VoiceDeliveryProcessed(context.Context, string) (bool, error)
 	GetVoiceSession(ctx context.Context, callID string) (VoiceSession, error)
 	ListVoiceSessions(ctx context.Context, limit int) ([]VoiceSession, error)
 	PruneVoiceSessions(ctx context.Context, now time.Time) (int, error)
@@ -91,7 +111,10 @@ func (m *MemoryStore) PutVoiceSession(ctx context.Context, vs VoiceSession) (Voi
 	if err := ctx.Err(); err != nil {
 		return VoiceSession{}, err
 	}
-	now := time.Now().UTC()
+	return m.saveVoiceSession(vs, time.Now().UTC()), nil
+}
+
+func (m *MemoryStore) saveVoiceSession(vs VoiceSession, now time.Time) VoiceSession {
 	if prev, ok := m.voiceSessions[vs.CallID]; ok {
 		vs.CreatedAt = prev.CreatedAt
 	} else if vs.CreatedAt.IsZero() {
@@ -99,7 +122,7 @@ func (m *MemoryStore) PutVoiceSession(ctx context.Context, vs VoiceSession) (Voi
 	}
 	vs.UpdatedAt = now
 	m.voiceSessions[vs.CallID] = cloneVoiceSession(vs)
-	return cloneVoiceSession(vs), nil
+	return cloneVoiceSession(vs)
 }
 
 func (m *MemoryStore) GetVoiceSession(ctx context.Context, callID string) (VoiceSession, error) {
@@ -188,7 +211,14 @@ func (s *PostgresStore) PutVoiceSession(ctx context.Context, vs VoiceSession) (_
 	var saved VoiceSession
 	err := s.writeTx(ctx, func(tx pgx.Tx) error {
 		var err error
-		saved, err = scanVoiceSession(tx.QueryRow(ctx, `INSERT INTO voice_sessions
+		saved, err = savePostgresVoiceSession(ctx, tx, vs, now, nil)
+		return err
+	})
+	return saved, err
+}
+
+func savePostgresVoiceSession(ctx context.Context, tx pgx.Tx, vs VoiceSession, now time.Time, expected *time.Time) (VoiceSession, error) {
+	return scanVoiceSession(tx.QueryRow(ctx, `INSERT INTO voice_sessions
 			(`+voiceSessionColumns+`)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$17)
 			ON CONFLICT (call_id) DO UPDATE SET
@@ -206,14 +236,12 @@ func (s *PostgresStore) PutVoiceSession(ctx context.Context, vs VoiceSession) (_
 				audio_file_id=EXCLUDED.audio_file_id,
 				audio_file_version=EXCLUDED.audio_file_version,
 				updated_at=EXCLUDED.updated_at
+			WHERE $18::timestamptz IS NULL OR voice_sessions.updated_at=$18
 			RETURNING `+voiceSessionColumns,
-			vs.CallID, vs.Provider, vs.ExternalUserID, vs.MemberID, vs.RoomID, vs.Status,
-			vs.ConsentGranted, vs.ConsentRecordedAt, vs.RetentionExpiresAt, vs.GoalRunID,
-			vs.Transcript, vs.ResponseText, vs.HandoffTarget, vs.HandoffReason,
-			vs.AudioFileID, vs.AudioFileVersion, now))
-		return err
-	})
-	return saved, err
+		vs.CallID, vs.Provider, vs.ExternalUserID, vs.MemberID, vs.RoomID, vs.Status,
+		vs.ConsentGranted, vs.ConsentRecordedAt, vs.RetentionExpiresAt, vs.GoalRunID,
+		vs.Transcript, vs.ResponseText, vs.HandoffTarget, vs.HandoffReason,
+		vs.AudioFileID, vs.AudioFileVersion, now, expected))
 }
 
 func (s *PostgresStore) GetVoiceSession(ctx context.Context, callID string) (_ VoiceSession, storeErr error) {

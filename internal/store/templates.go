@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -53,6 +55,9 @@ type TemplateStore interface {
 	GetTemplateHead(ctx context.Context, id string) (TemplateHead, error)
 	ListTemplateHeads(ctx context.Context) ([]TemplateHead, error)
 	SaveTemplateInstance(ctx context.Context, inst TemplateInstance) (TemplateInstance, error)
+	InstantiateTemplate(ctx context.Context, inst TemplateInstance, def Definition) (TemplateInstance, error)
+	UpgradeTemplate(ctx context.Context, expected, inst TemplateInstance, def Definition, actor string) (TemplateInstance, error)
+	SetTemplateInstancePinned(ctx context.Context, id string, pinned bool) (TemplateInstance, error)
 	GetTemplateInstance(ctx context.Context, id string) (TemplateInstance, error)
 	GetTemplateInstanceByWorkflow(ctx context.Context, workflowID string) (TemplateInstance, error)
 	ListTemplateInstances(ctx context.Context, templateID string) ([]TemplateInstance, error)
@@ -290,14 +295,30 @@ func (m *MemoryStore) ListTemplateHeads(ctx context.Context) ([]TemplateHead, er
 }
 
 func (m *MemoryStore) SaveTemplateInstance(ctx context.Context, inst TemplateInstance) (TemplateInstance, error) {
-	if strings.TrimSpace(inst.ID) == "" || strings.TrimSpace(inst.TemplateID) == "" || inst.TemplateVersion < 1 || strings.TrimSpace(inst.WorkflowID) == "" {
-		return TemplateInstance{}, fmt.Errorf("%w: id, templateId, templateVersion, and workflowId are required", ErrInvalid)
+	if err := validateTemplateInstance(inst); err != nil {
+		return TemplateInstance{}, err
 	}
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	if err := ctx.Err(); err != nil {
 		return TemplateInstance{}, err
 	}
+	prepared, err := m.prepareTemplateInstanceLocked(inst)
+	if err != nil {
+		return TemplateInstance{}, err
+	}
+	m.templateInstances[prepared.ID] = prepared
+	return cloneTemplateInstance(prepared), nil
+}
+
+func validateTemplateInstance(inst TemplateInstance) error {
+	if strings.TrimSpace(inst.ID) == "" || strings.TrimSpace(inst.TemplateID) == "" || inst.TemplateVersion < 1 || strings.TrimSpace(inst.WorkflowID) == "" {
+		return fmt.Errorf("%w: id, templateId, templateVersion, and workflowId are required", ErrInvalid)
+	}
+	return nil
+}
+
+func (m *MemoryStore) prepareTemplateInstanceLocked(inst TemplateInstance) (TemplateInstance, error) {
 	list := m.templateVersions[inst.TemplateID]
 	if inst.TemplateVersion > len(list) || list[inst.TemplateVersion-1].Version == 0 {
 		return TemplateInstance{}, fmt.Errorf("%w: template %q version %d not found", ErrNotFound, inst.TemplateID, inst.TemplateVersion)
@@ -317,9 +338,197 @@ func (m *MemoryStore) SaveTemplateInstance(ctx context.Context, inst TemplateIns
 		inst.CreatedAt = now
 	}
 	inst.UpdatedAt = now
-	cp := cloneTemplateInstance(inst)
-	m.templateInstances[inst.ID] = cp
-	return cloneTemplateInstance(cp), nil
+	return cloneTemplateInstance(inst), nil
+}
+
+type templateCatalog interface {
+	GetSkillVersion(context.Context, string, int) (SkillVersion, error)
+	SaveSkillVersion(context.Context, core.SkillSpec, string) (SkillVersion, error)
+	PublishSkillVersion(context.Context, string, int) (SkillVersion, error)
+	GetAgentVersion(context.Context, string, int) (AgentVersion, error)
+	SaveAgentVersion(context.Context, core.AgentSpec, string) (AgentVersion, error)
+	PublishAgentVersion(context.Context, string, int) (AgentVersion, error)
+}
+
+func materializeTemplateCatalog(ctx context.Context, catalog templateCatalog, spec core.WorkflowTemplateSpec, actor string) error {
+	for _, skill := range spec.Skills {
+		existing, err := catalog.GetSkillVersion(ctx, skill.ID, 0)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if err == nil && sameCatalogSpec(existing.Spec, skill) {
+			continue
+		}
+		version, err := catalog.SaveSkillVersion(ctx, skill, actor)
+		if err != nil {
+			return err
+		}
+		if _, err := catalog.PublishSkillVersion(ctx, version.ID, version.Version); err != nil {
+			return err
+		}
+	}
+	for _, agent := range spec.Agents {
+		existing, err := catalog.GetAgentVersion(ctx, agent.ID, 0)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if err == nil && sameCatalogSpec(existing.Spec, agent) {
+			continue
+		}
+		version, err := catalog.SaveAgentVersion(ctx, agent, actor)
+		if err != nil {
+			return err
+		}
+		if _, err := catalog.PublishAgentVersion(ctx, version.ID, version.Version); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sameCatalogSpec(a, b any) bool {
+	prior, priorErr := json.Marshal(a)
+	next, nextErr := json.Marshal(b)
+	return priorErr == nil && nextErr == nil && string(prior) == string(next)
+}
+
+func validateTemplateDefinition(inst TemplateInstance, def Definition) error {
+	if err := validateTemplateInstance(inst); err != nil {
+		return err
+	}
+	if inst.WorkflowID != def.Workflow.ID {
+		return fmt.Errorf("%w: template instance workflow does not match definition", ErrInvalid)
+	}
+	return def.validate()
+}
+
+func (m *MemoryStore) stageTemplateCatalogLocked(ctx context.Context, spec core.WorkflowTemplateSpec, actor string) (*MemoryStore, error) {
+	stage := &MemoryStore{
+		skillVersions: make(map[string][]SkillVersion), skillHeads: make(map[string]int),
+		agentVersions: make(map[string][]AgentVersion), agentHeads: make(map[string]int),
+		agents: make(map[string]AgentRecord),
+	}
+	for _, skill := range spec.Skills {
+		stage.skillVersions[skill.ID] = slices.Clone(m.skillVersions[skill.ID])
+		if head, published := m.skillHeads[skill.ID]; published {
+			stage.skillHeads[skill.ID] = head
+		}
+	}
+	for _, agent := range spec.Agents {
+		stage.agentVersions[agent.ID] = slices.Clone(m.agentVersions[agent.ID])
+		if head, published := m.agentHeads[agent.ID]; published {
+			stage.agentHeads[agent.ID] = head
+		}
+		for _, ref := range agent.SkillRefs {
+			if _, bundled := stage.skillVersions[ref.ID]; !bundled {
+				stage.skillVersions[ref.ID] = m.skillVersions[ref.ID]
+				if head, published := m.skillHeads[ref.ID]; published {
+					stage.skillHeads[ref.ID] = head
+				}
+			}
+		}
+	}
+	return stage, materializeTemplateCatalog(ctx, stage, spec, actor)
+}
+
+func (m *MemoryStore) commitTemplateCatalogLocked(spec core.WorkflowTemplateSpec, stage *MemoryStore) {
+	for _, skill := range spec.Skills {
+		m.skillVersions[skill.ID] = stage.skillVersions[skill.ID]
+		m.skillHeads[skill.ID] = stage.skillHeads[skill.ID]
+	}
+	for _, agent := range spec.Agents {
+		m.agentVersions[agent.ID] = stage.agentVersions[agent.ID]
+		m.agentHeads[agent.ID] = stage.agentHeads[agent.ID]
+		if projection, changed := stage.agents[agent.ID]; changed {
+			m.agents[agent.ID] = projection
+		}
+	}
+}
+
+func (m *MemoryStore) InstantiateTemplate(ctx context.Context, inst TemplateInstance, def Definition) (TemplateInstance, error) {
+	if err := validateTemplateDefinition(inst, def); err != nil {
+		return TemplateInstance{}, err
+	}
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if _, exists := m.templateInstances[inst.ID]; exists {
+		return TemplateInstance{}, ErrConflict
+	}
+	return m.applyTemplateDefinitionLocked(ctx, inst, def, inst.CreatedBy, false)
+}
+
+func validateTemplateUpgrade(expected, inst TemplateInstance, def Definition) error {
+	if inst.ID != expected.ID || inst.TemplateID != expected.TemplateID || inst.WorkflowID != expected.WorkflowID {
+		return fmt.Errorf("%w: upgrade must preserve instance, workflow and template identities", ErrInvalid)
+	}
+	return validateTemplateDefinition(inst, def)
+}
+
+func sameTemplateInstance(current, expected TemplateInstance) bool {
+	return current.UpdatedAt.Equal(expected.UpdatedAt) && current.TemplateVersion == expected.TemplateVersion &&
+		current.TemplateID == expected.TemplateID && current.WorkflowID == expected.WorkflowID &&
+		current.Pinned == expected.Pinned && maps.Equal(current.ConnectionBindings, expected.ConnectionBindings)
+}
+
+func (m *MemoryStore) UpgradeTemplate(ctx context.Context, expected, inst TemplateInstance, def Definition, actor string) (TemplateInstance, error) {
+	if err := validateTemplateUpgrade(expected, inst, def); err != nil {
+		return TemplateInstance{}, err
+	}
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	current, exists := m.templateInstances[inst.ID]
+	if !exists {
+		return TemplateInstance{}, ErrNotFound
+	}
+	if !sameTemplateInstance(current, expected) {
+		return TemplateInstance{}, ErrConflict
+	}
+	inst.CreatedBy = current.CreatedBy
+	return m.applyTemplateDefinitionLocked(ctx, inst, def, actor, true)
+}
+
+func (m *MemoryStore) SetTemplateInstancePinned(ctx context.Context, id string, pinned bool) (TemplateInstance, error) {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return TemplateInstance{}, err
+	}
+	inst, exists := m.templateInstances[id]
+	if !exists {
+		return TemplateInstance{}, ErrNotFound
+	}
+	inst.Pinned = pinned
+	inst.UpdatedAt = time.Now().UTC()
+	m.templateInstances[id] = inst
+	return cloneTemplateInstance(inst), nil
+}
+
+func (m *MemoryStore) applyTemplateDefinitionLocked(ctx context.Context, inst TemplateInstance, def Definition, actor string, replace bool) (TemplateInstance, error) {
+	prepared, err := m.prepareTemplateInstanceLocked(inst)
+	if err != nil {
+		return TemplateInstance{}, err
+	}
+	template := m.templateVersions[inst.TemplateID][inst.TemplateVersion-1]
+	if template.Status != VersionPublished {
+		return TemplateInstance{}, ErrConflict
+	}
+	stage, err := m.stageTemplateCatalogLocked(ctx, template.Spec, actor)
+	if err != nil {
+		return TemplateInstance{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return TemplateInstance{}, err
+	}
+	if err := m.saveDefinitionLocked(def, replace); err != nil {
+		return TemplateInstance{}, err
+	}
+	// Explicit generated-agent records in the definition take precedence.
+	for _, agent := range def.Agents {
+		delete(stage.agents, agent.ID)
+	}
+	m.commitTemplateCatalogLocked(template.Spec, stage)
+	m.templateInstances[inst.ID] = prepared
+	return cloneTemplateInstance(prepared), nil
 }
 
 func (m *MemoryStore) GetTemplateInstance(ctx context.Context, id string) (TemplateInstance, error) {
@@ -628,11 +837,7 @@ func (s *PostgresStore) SaveTemplateInstance(ctx context.Context, inst TemplateI
 	if strings.TrimSpace(inst.ID) == "" || strings.TrimSpace(inst.TemplateID) == "" || inst.TemplateVersion < 1 || strings.TrimSpace(inst.WorkflowID) == "" {
 		return TemplateInstance{}, fmt.Errorf("%w: id, templateId, templateVersion, and workflowId are required", ErrInvalid)
 	}
-	bindings := inst.ConnectionBindings
-	if bindings == nil {
-		bindings = map[string]string{}
-	}
-	raw, err := json.Marshal(bindings)
+	raw, err := templateBindingsJSON(inst.ConnectionBindings)
 	if err != nil {
 		return TemplateInstance{}, err
 	}
@@ -651,6 +856,124 @@ func (s *PostgresStore) SaveTemplateInstance(ctx context.Context, inst TemplateI
 		RETURNING id,template_id,template_version,workflow_id,pinned,connection_bindings,created_by,created_at,updated_at`,
 		inst.ID, inst.TemplateID, inst.TemplateVersion, inst.WorkflowID, inst.Pinned, raw, inst.CreatedBy, now))
 	return out, err
+}
+
+func (s *PostgresStore) InstantiateTemplate(ctx context.Context, inst TemplateInstance, def Definition) (out TemplateInstance, storeErr error) {
+	defer func() { storeErr = classifyPostgresError(storeErr) }()
+	if err := validateTemplateDefinition(inst, def); err != nil {
+		return TemplateInstance{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := s.writeTx(ctx, func(tx pgx.Tx) error {
+		if err := lockCatalogWriter(ctx, tx); err != nil {
+			return err
+		}
+		if err := applyTemplateDefinition(ctx, tx, inst, def, inst.CreatedBy, false); err != nil {
+			return err
+		}
+		bindings, err := templateBindingsJSON(inst.ConnectionBindings)
+		if err != nil {
+			return err
+		}
+		out, err = scanTemplateInstance(tx.QueryRow(ctx, `INSERT INTO template_instances
+			(id,template_id,template_version,workflow_id,pinned,connection_bindings,created_by,created_at,updated_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
+			RETURNING id,template_id,template_version,workflow_id,pinned,connection_bindings,created_by,created_at,updated_at`,
+			inst.ID, inst.TemplateID, inst.TemplateVersion, inst.WorkflowID, inst.Pinned, bindings, inst.CreatedBy, time.Now().UTC()))
+		return err
+	})
+	if err != nil {
+		return TemplateInstance{}, err
+	}
+	return out, nil
+}
+
+func (s *PostgresStore) UpgradeTemplate(ctx context.Context, expected, inst TemplateInstance, def Definition, actor string) (out TemplateInstance, storeErr error) {
+	defer func() { storeErr = classifyPostgresError(storeErr) }()
+	if err := validateTemplateUpgrade(expected, inst, def); err != nil {
+		return TemplateInstance{}, err
+	}
+	bindings, err := templateBindingsJSON(inst.ConnectionBindings)
+	if err != nil {
+		return TemplateInstance{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err = s.writeTx(ctx, func(tx pgx.Tx) error {
+		if err := lockCatalogWriter(ctx, tx); err != nil {
+			return err
+		}
+		// Match the lock order taken by workflow deletion and its instance cascade.
+		if err := lockWorkflow(ctx, tx, inst.WorkflowID); err != nil {
+			return err
+		}
+		current, err := scanTemplateInstance(tx.QueryRow(ctx, `SELECT
+			id,template_id,template_version,workflow_id,pinned,connection_bindings,created_by,created_at,updated_at
+			FROM template_instances WHERE id=$1 FOR UPDATE`, inst.ID))
+		if err != nil {
+			return err
+		}
+		if !sameTemplateInstance(current, expected) {
+			return ErrConflict
+		}
+		if err := applyTemplateDefinition(ctx, tx, inst, def, actor, true); err != nil {
+			return err
+		}
+		out, err = scanTemplateInstance(tx.QueryRow(ctx, `UPDATE template_instances
+			SET template_version=$2, pinned=$3, connection_bindings=$4,
+			    updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
+			WHERE id=$1
+			RETURNING id,template_id,template_version,workflow_id,pinned,connection_bindings,created_by,created_at,updated_at`,
+			inst.ID, inst.TemplateVersion, inst.Pinned, bindings))
+		return err
+	})
+	if err != nil {
+		return TemplateInstance{}, err
+	}
+	return out, nil
+}
+
+func (s *PostgresStore) SetTemplateInstancePinned(ctx context.Context, id string, pinned bool) (out TemplateInstance, storeErr error) {
+	defer func() { storeErr = classifyPostgresError(storeErr) }()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := s.writeTx(ctx, func(tx pgx.Tx) error {
+		var err error
+		out, err = scanTemplateInstance(tx.QueryRow(ctx, `UPDATE template_instances
+			SET pinned=$2, updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
+			WHERE id=$1
+			RETURNING id,template_id,template_version,workflow_id,pinned,connection_bindings,created_by,created_at,updated_at`, id, pinned))
+		return err
+	})
+	return out, err
+}
+
+func applyTemplateDefinition(ctx context.Context, tx pgx.Tx, inst TemplateInstance, def Definition, actor string, replace bool) error {
+	template, err := getPublishedTemplate(ctx, tx, inst.TemplateID, inst.TemplateVersion)
+	if err != nil {
+		return err
+	}
+	if err := materializeTemplateCatalog(ctx, transactionCatalog{tx: tx}, template.Spec, actor); err != nil {
+		return err
+	}
+	return saveDefinition(ctx, tx, def, replace)
+}
+
+func templateBindingsJSON(bindings map[string]string) ([]byte, error) {
+	if bindings == nil {
+		bindings = map[string]string{}
+	}
+	return json.Marshal(bindings)
+}
+
+func getPublishedTemplate(ctx context.Context, tx pgx.Tx, id string, version int) (TemplateVersion, error) {
+	template, err := scanTemplateVersion(tx.QueryRow(ctx, `SELECT id,version,status,spec,checksum,created_by,created_at,published_at
+		FROM template_versions WHERE id=$1 AND version=$2`, id, version))
+	if err == nil && template.Status != VersionPublished {
+		return TemplateVersion{}, ErrConflict
+	}
+	return template, err
 }
 
 func (s *PostgresStore) GetTemplateInstance(ctx context.Context, id string) (_ TemplateInstance, storeErr error) {
@@ -694,4 +1017,3 @@ func (s *PostgresStore) ListTemplateInstances(ctx context.Context, templateID st
 	}
 	return out, rows.Err()
 }
-

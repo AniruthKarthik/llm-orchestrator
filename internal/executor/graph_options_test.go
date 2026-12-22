@@ -14,7 +14,7 @@ func TestBranchesJoinAndIteration(t *testing.T) {
 	s := store.NewMemoryStore()
 	e := newLifecycleExecutor(s, nil)
 	var itemOrder []string
-	e.registry.Register("work", testWorker(func(_ context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
+	if err := e.registry.Register("work", testWorker(func(_ context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
 		switch task.ID {
 		case "root":
 			return map[string]any{"route": "left", "items": []any{"one", "two"}}, nil
@@ -30,7 +30,9 @@ func TestBranchesJoinAndIteration(t *testing.T) {
 		default:
 			return nil, errors.New("a skipped task ran")
 		}
-	}))
+	})); err != nil {
+		t.Fatal(err)
+	}
 	condition := func(value string) *core.ExecutionOptions {
 		return &core.ExecutionOptions{When: &core.BranchCondition{
 			Source: core.OutputReference{TaskID: "root", Path: []string{"route"}}, Operator: "equals", Value: value,
@@ -100,13 +102,15 @@ func TestIterationLimitBeforeWorkerCall(t *testing.T) {
 	for _, size := range []int{0, 3} {
 		s := store.NewMemoryStore()
 		e := newLifecycleExecutor(s, nil)
-		e.registry.Register("work", testWorker(func(_ context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
+		if err := e.registry.Register("work", testWorker(func(_ context.Context, _ *ExecutionContext, task *core.Task) (map[string]any, error) {
 			if task.ID == "root" {
 				return map[string]any{"items": make([]any, size)}, nil
 			}
 			t.Error("iteration worker was called with an empty or over-limit input")
 			return nil, nil
-		}))
+		})); err != nil {
+			t.Fatal(err)
+		}
 		wf := testWorkflow(t, "bounded", core.NewTask("root", "bounded", "work", "", nil, nil), core.NewTask("iterate", "bounded", "work", "", nil, []string{"root"}))
 		wf.Tasks["iterate"].Options = &core.ExecutionOptions{ForEach: &core.Iteration{Source: core.OutputReference{TaskID: "root", Path: []string{"items"}}, Limit: 2}}
 		err := e.Execute(context.Background(), wf)

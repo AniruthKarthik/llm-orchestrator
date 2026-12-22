@@ -36,7 +36,9 @@ func TestShutdownCancelsStoreReadAndJoinsSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer socket.Close()
+	defer func() {
+		_ = socket.Close()
+	}()
 	readDone := make(chan int, 1)
 	go func() {
 		recorder := httptest.NewRecorder()

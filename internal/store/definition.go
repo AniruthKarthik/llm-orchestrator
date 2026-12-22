@@ -14,14 +14,35 @@ var (
 	ErrConflict    = errors.New("record already exists or is in use")
 )
 
+type GoalSelection struct {
+	Capability string `json:"capability"`
+	AgentID    string `json:"agentId"`
+	Version    int    `json:"version"`
+	Reason     string `json:"reason"`
+}
+
+type GoalPlanSnapshot struct {
+	Selections           []GoalSelection    `json:"selections"`
+	RequiredCapabilities []string           `json:"requiredCapabilities,omitempty"`
+	MissingCapabilities  []string           `json:"missingCapabilities,omitempty"`
+	MaxDepth             int                `json:"maxDepth"`
+	MaxTasks             int                `json:"maxTasks"`
+	TimeoutMs            int64              `json:"timeoutMs"`
+	MaxTokens            int64              `json:"maxTokens"`
+	Depth                int                `json:"depth"`
+	ParentRunID          string             `json:"parentRunId,omitempty"`
+	FailurePolicy        core.FailurePolicy `json:"failurePolicy"`
+}
+
 type Definition struct {
-	RequestedBy     string         `json:"requestedBy,omitempty"`
-	RunInput        *core.RunInput `json:"runInput,omitempty"`
-	Skills          []SkillVersion `json:"skills,omitempty"`
-	RoutingAgentIDs []string       `json:"routingAgentIds,omitempty"`
-	Workflow        WorkflowRecord `json:"workflow"`
-	Tasks           []TaskRecord   `json:"tasks"`
-	Agents          []AgentRecord  `json:"agents,omitempty"`
+	GoalPlan        *GoalPlanSnapshot `json:"goalPlan,omitempty"`
+	RequestedBy     string            `json:"requestedBy,omitempty"`
+	RunInput        *core.RunInput    `json:"runInput,omitempty"`
+	Skills          []SkillVersion    `json:"skills,omitempty"`
+	RoutingAgentIDs []string          `json:"routingAgentIds,omitempty"`
+	Workflow        WorkflowRecord    `json:"workflow"`
+	Tasks           []TaskRecord      `json:"tasks"`
+	Agents          []AgentRecord     `json:"agents,omitempty"`
 }
 
 func (def Definition) validate() error {

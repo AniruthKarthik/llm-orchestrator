@@ -128,7 +128,11 @@ func TestPostgresArchitectureProjections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Rollback(ctx)
+	defer func() {
+		if err := lock.Rollback(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
 	if _, err := lock.Exec(ctx, "LOCK TABLE workflows IN ACCESS EXCLUSIVE MODE"); err != nil {
 		t.Fatal(err)
 	}

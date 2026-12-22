@@ -33,14 +33,14 @@ func TestWorkerDestinationAllowlistAndInputSanitization(t *testing.T) {
 		t.Fatal("empty allowlist must deny explicit destination")
 	}
 
-	sanitized := sanitizeWorkerInput(map[string]any{
+	sanitized, err := sanitizeWorkerInput(map[string]any{
 		"payload":       "hello",
 		"api_key":       "sk-secret",
 		"credential":    "cred-1",
 		"authorization": "Bearer secret",
 		"dep_outputs":   map[string]any{"secret": true},
 	})
-	if sanitized["payload"] != "hello" || len(sanitized) != 1 {
+	if err != nil || sanitized["payload"] != "hello" || len(sanitized) != 1 {
 		t.Fatalf("worker input leaked sensitive fields: %+v", sanitized)
 	}
 }
@@ -70,12 +70,13 @@ func TestRemoteWorkerExecutionFailureCancelAndLocalPrecedence(t *testing.T) {
 			default:
 				a, ok, err := db.ClaimNextAssignment(context.Background(), "ext-1")
 				if err == nil && ok {
-					if a.Input["mode"] == "fail" {
+					switch a.Input["mode"] {
+					case "fail":
 						_, _, _ = db.SubmitAssignmentResult(context.Background(), a.ID, "ext-1", a.LeaseEpoch, store.AssignmentFailed, nil, "worker boom")
-					} else if a.Input["mode"] == "hang" {
+					case "hang":
 						time.Sleep(300 * time.Millisecond)
 						_, _, _ = db.SubmitAssignmentResult(context.Background(), a.ID, "ext-1", a.LeaseEpoch, store.AssignmentSucceeded, map[string]any{"late": true}, "")
-					} else {
+					default:
 						_, _, _ = db.SubmitAssignmentResult(context.Background(), a.ID, "ext-1", a.LeaseEpoch, store.AssignmentSucceeded, map[string]any{"echo": a.Input["text"], "scratch": a.ScratchScope}, "")
 					}
 				}
@@ -152,3 +153,88 @@ func TestRunIsolatedCommandSandbox(t *testing.T) {
 	}
 }
 
+func TestSandboxWorkerAssignmentLifecycle(t *testing.T) {
+	for _, mode := range []string{"memory", "postgres"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var db store.Store = store.NewMemoryStore()
+			if mode == "postgres" {
+				db = newExecutorPostgresTestStore(t)
+			}
+			for _, id := range []string{"named", "other"} {
+				if err := db.RegisterExternalWorker(ctx, store.ExternalWorker{
+					ID: id, KeyDigest: "fixture-" + id, ActionType: "sandbox.run",
+					AllowedDestinations: []string{"sandbox.example"}, MaxTimeoutMs: 3000,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e := newLifecycleExecutor(db, nil)
+			task := core.NewTask("delegate", "sandbox-fixture", "sandbox.run", "", map[string]any{
+				"kind": "script", "workerId": "named", "allowedHosts": []any{"sandbox.example"},
+				"timeoutSeconds": 2, "maxOutputBytes": 128, "input": map[string]string{"message": "sample", "password": "test-only"},
+			}, nil)
+			wf := testWorkflow(t, task.WorkflowID, task)
+			done := make(chan error, 1)
+			go func() { done <- e.Execute(ctx, wf) }()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			var assignment store.WorkerAssignment
+		claim:
+			for {
+				select {
+				case err := <-done:
+					t.Fatalf("sandbox returned before its worker completed: %v", err)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case <-ticker.C:
+					if _, claimed, err := db.ClaimNextAssignment(ctx, "other"); err != nil || claimed {
+						t.Fatalf("unselected worker claimed assignment: %v (%v)", claimed, err)
+					}
+					a, claimed, err := db.ClaimNextAssignment(ctx, "named")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if claimed {
+						assignment = a
+						break claim
+					}
+				}
+			}
+			if nested, _ := assignment.Input["input"].(map[string]any); nested["password"] == "test-only" {
+				t.Fatalf("assignment contains a nested sensitive input: %+v", assignment.Input)
+			}
+			if _, _, err := db.SubmitAssignmentResult(ctx, assignment.ID, "named", assignment.LeaseEpoch,
+				store.AssignmentSucceeded, map[string]any{"result": strings.Repeat("x", 128)}, ""); !errors.Is(err, store.ErrOutputTooLarge) {
+				t.Fatalf("assignment limit was ignored: %v", err)
+			}
+			if _, _, err := db.SubmitAssignmentResult(ctx, assignment.ID, "named", assignment.LeaseEpoch,
+				store.AssignmentSucceeded, map[string]any{"result": "sample processed"}, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if result, _ := task.GetOutput()["result"].(map[string]any); result["result"] != "sample processed" {
+				t.Fatalf("sandbox lost the actual worker result: %+v", task.GetOutput())
+			}
+			effects, err := db.ListActionEffects(ctx, wf.RunID, store.EffectSucceeded, 1)
+			if err != nil || len(effects) != 1 || effects[0].ExternalRef != assignment.ID {
+				t.Fatalf("assignment was not recorded on the action effect: %+v (%v)", effects, err)
+			}
+			timedOut, cancelWait := context.WithCancel(ctx)
+			cancelWait()
+			awaiter := remoteWorker{store: db}
+			if receipt, err := awaiter.waitForAssignment(timedOut, assignment.ID); err != nil || receipt["result"] != "sample processed" {
+				t.Fatalf("deadline discarded admitted receipt: %+v (%v)", receipt, err)
+			}
+
+			worker := sandboxWorker{executor: e}
+			applied, ref, value, err := worker.Reconcile(ctx, task, nil, nil, effects[0])
+			if err != nil || !applied || ref != assignment.ID || value["status"] != "completed" {
+				t.Fatalf("could not recover worker result from durable assignment: %v %q %+v (%v)", applied, ref, value, err)
+			}
+		})
+	}
+}

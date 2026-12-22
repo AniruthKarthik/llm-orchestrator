@@ -322,7 +322,9 @@ func TestM04BenchmarkWorkflowsAndEnterpriseFailureMatrix(t *testing.T) {
 		},
 	}, http.StatusCreated)
 	rejExec := doJSON(alphaH, alphaOp, http.MethodPost, "/api/v1/workflows/m04-slack/execute", nil, http.StatusAccepted)
-	var rejRun struct{ RunID string `json:"runId"` }
+	var rejRun struct {
+		RunID string `json:"runId"`
+	}
 	_ = json.Unmarshal(rejExec.Body.Bytes(), &rejRun)
 	rejApp := waitForPendingApproval(t, alphaDB, "m04-slack", rejRun.RunID, 5*time.Second)
 	doJSON(alphaH, alphaApprover, http.MethodPost, "/api/v1/workflows/m04-slack/tasks/post/reject", map[string]any{"approvalId": rejApp.ID, "reason": "needs revision"}, http.StatusOK)
@@ -332,7 +334,9 @@ func TestM04BenchmarkWorkflowsAndEnterpriseFailureMatrix(t *testing.T) {
 	}
 
 	appExec := doJSON(alphaH, alphaOp, http.MethodPost, "/api/v1/workflows/m04-slack/execute", nil, http.StatusAccepted)
-	var appRun struct{ RunID string `json:"runId"` }
+	var appRun struct {
+		RunID string `json:"runId"`
+	}
 	_ = json.Unmarshal(appExec.Body.Bytes(), &appRun)
 	okApp := waitForPendingApproval(t, alphaDB, "m04-slack", appRun.RunID, 5*time.Second)
 	doJSON(alphaH, alphaApprover, http.MethodPost, "/api/v1/workflows/m04-slack/tasks/post/approve", map[string]any{"approvalId": okApp.ID}, http.StatusOK)
@@ -364,7 +368,9 @@ func TestM04BenchmarkWorkflowsAndEnterpriseFailureMatrix(t *testing.T) {
 		"slug": "m04-classifier", "title": "Classifier App", "mode": "form",
 		"templateInstanceId": instOut.Instance.ID, "allowedOutputs": []string{"outcome", "decision", "confidence"},
 	}, http.StatusCreated)
-	var pubOut struct{ AppToken string `json:"appToken"` }
+	var pubOut struct {
+		AppToken string `json:"appToken"`
+	}
 	_ = json.Unmarshal(pubRec.Body.Bytes(), &pubOut)
 
 	// App credential cannot reach operator APIs.
@@ -373,7 +379,9 @@ func TestM04BenchmarkWorkflowsAndEnterpriseFailureMatrix(t *testing.T) {
 
 	t3 := time.Now()
 	appRunRec := doJSON(alphaH, pubOut.AppToken, http.MethodPost, "/api/v1/apps/m04-classifier/runs", map[string]any{"inputs": map[string]any{"text": "invoice #42"}}, http.StatusAccepted)
-	var appRunOut struct{ RunID string `json:"runId"` }
+	var appRunOut struct {
+		RunID string `json:"runId"`
+	}
 	_ = json.Unmarshal(appRunRec.Body.Bytes(), &appRunOut)
 	if d := waitForRunTerminal(t, alphaDB, appRunOut.RunID, 5*time.Second); d.Status != store.RunCompleted {
 		t.Fatalf("classifier app run failed: %+v", d)
@@ -469,7 +477,9 @@ func TestM04BenchmarkWorkflowsAndEnterpriseFailureMatrix(t *testing.T) {
 		ModelPolicy: &core.ModelRoutingPolicy{ConnectionID: "alpha-offline", Privacy: "local_only", AllowFallback: true},
 		Decision:    &core.DecisionSpec{Kind: "bool"},
 	}
-	outageWF.AddTask(outageTask)
+	if err := outageWF.AddTask(outageTask); err != nil {
+		t.Fatal(err)
+	}
 	if err := alphaSrv.executor.Execute(ctx, outageWF); err == nil {
 		t.Fatal("expected outage failure with zero cloud fallback")
 	}
@@ -487,7 +497,9 @@ func TestM04BenchmarkWorkflowsAndEnterpriseFailureMatrix(t *testing.T) {
 		ModelPolicy: &core.ModelRoutingPolicy{ConnectionID: "alpha-offline", Privacy: "local_only"},
 		Decision:    &core.DecisionSpec{Kind: "bool"},
 	}
-	budgetWF.AddTask(budgetTask)
+	if err := budgetWF.AddTask(budgetTask); err != nil {
+		t.Fatal(err)
+	}
 	if err := alphaSrv.executor.Execute(ctx, budgetWF); err == nil || llmCalls.Load() != callsBeforeBudget {
 		t.Fatalf("budget cap failed to block unpriced call pre-dispatch: calls=%d->%d err=%v", callsBeforeBudget, llmCalls.Load(), err)
 	}

@@ -79,11 +79,15 @@ func TestWorkspaceRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ws.Close()
+	defer func() {
+		_ = ws.Close()
+	}()
 	request("admin", "DELETE", "/members/reader", "", 204)
 	readCookie(401)
 	request(keys["reader"], "GET", "/workflows", "", 401)
-	ws.SetReadDeadline(time.Now().Add(time.Second))
+	if err := ws.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := ws.ReadMessage(); err == nil || strings.Contains(err.Error(), "timeout") {
 		t.Fatalf("revoked socket remained open: %v", err)
 	}

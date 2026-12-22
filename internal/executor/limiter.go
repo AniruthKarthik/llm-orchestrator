@@ -6,6 +6,8 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 )
 
 // Limiter defines the interface for rate limiting.
@@ -114,4 +116,28 @@ func (l *ConcurrencyLimiter) Acquire(ctx context.Context) error {
 
 func (l *ConcurrencyLimiter) Release() {
 	<-l.sem
+}
+
+type taskAttemptPermitKey struct{}
+
+// The active attempt and its synchronous tool loop own this permit.
+type taskAttemptPermit struct {
+	limiter *ConcurrencyLimiter
+	task    *core.Task
+	held    bool
+}
+
+func (p *taskAttemptPermit) acquire(ctx context.Context) error {
+	if err := p.limiter.Acquire(ctx); err != nil {
+		return err
+	}
+	p.held = true
+	return nil
+}
+
+func (p *taskAttemptPermit) release() {
+	if p.held {
+		p.limiter.Release()
+		p.held = false
+	}
 }

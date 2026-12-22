@@ -58,6 +58,10 @@ func TestGoogleCalendarAvailabilityProposeCreateUpdateCancelAndSafety(t *testing
 			updateCalls.Add(1)
 			_, _ = w.Write([]byte(`{"id":"evt-1","etag":"etag-2"}`))
 		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/events/evt-1"):
+			if r.Header.Get("If-Match") != `"etag-2"` {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
 			cancelCalls.Add(1)
 			lastSendUpdates.Store(r.URL.Query().Get("sendUpdates"))
 			w.WriteHeader(http.StatusNoContent)
@@ -168,10 +172,24 @@ func TestGoogleCalendarAvailabilityProposeCreateUpdateCancelAndSafety(t *testing
 		t.Fatalf("calendar.update failed: %v calls=%d", err, updateCalls.Load())
 	}
 	cn := core.NewTask("cn", "wf-cal-cn", "calendar.cancel", "", map[string]any{
-		"connectorId": "cal-rw", "eventId": "evt-1", "sendUpdates": "externalOnly", "baseUrl": srv.URL,
+		"connectorId": "cal-rw", "eventId": "evt-1", "sendUpdates": "externalOnly", "expectedEtag": `"etag-2"`, "baseUrl": srv.URL,
 	}, nil)
 	if err := exec.Execute(ctx, testWorkflow(t, "wf-cal-cn", cn)); err != nil || cancelCalls.Load() != 1 || lastSendUpdates.Load().(string) != "externalOnly" {
 		t.Fatalf("calendar.cancel failed: %v calls=%d sendUpdates=%v", err, cancelCalls.Load(), lastSendUpdates.Load())
+	}
+
+	staleCancel := core.NewTask("cn", "wf-cal-stale-cn", "calendar.cancel", "", map[string]any{
+		"connectorId": "cal-rw", "eventId": "evt-1", "expectedEtag": `"etag-1"`, "baseUrl": srv.URL,
+	}, nil)
+	if err := exec.Execute(ctx, testWorkflow(t, "wf-cal-stale-cn", staleCancel)); !errors.Is(err, store.ErrConflict) || cancelCalls.Load() != 1 {
+		t.Fatalf("stale calendar.cancel returned %v and applied %d cancels", err, cancelCalls.Load())
+	}
+
+	invalidCondition := core.NewTask("cn", "wf-cal-invalid-etag", "calendar.cancel", "", map[string]any{
+		"connectorId": "cal-rw", "eventId": "evt-1", "expectedEtag": 2, "baseUrl": srv.URL,
+	}, nil)
+	if err := exec.Execute(ctx, testWorkflow(t, "wf-cal-invalid-etag", invalidCondition)); !errors.Is(err, ErrNotApplied) || errors.Is(err, store.ErrConflict) {
+		t.Fatalf("malformed calendar ETag reached the provider: %v", err)
 	}
 
 	// 6. Permission denials: readonly cannot write; bob cannot use alice delegated grant.

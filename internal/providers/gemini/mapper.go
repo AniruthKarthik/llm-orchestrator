@@ -16,9 +16,10 @@ func mapGenerateRequest(req providers.GenerateRequest) geminiGenerateRequest {
 			combinedSystemInstruction += m.Content
 		} else {
 			role := m.Role
-			if role == "user" {
+			switch role {
+			case "user":
 				role = "user"
-			} else if role == "assistant" {
+			case "assistant":
 				role = "model"
 			}
 

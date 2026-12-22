@@ -3,9 +3,12 @@ package executor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -15,6 +18,7 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
 const (
@@ -71,7 +75,7 @@ func parseAutomationParams(input map[string]any) (automationParams, error) {
 	if isDisallowedPrivateIP(u.Hostname(), p.AllowLoopbackTest) {
 		return p, fmt.Errorf("%w: webhook host %q blocked by network policy", ErrNotApplied, u.Hostname())
 	}
-	if u.Scheme != "https" && !(u.Scheme == "http" && p.AllowLoopbackTest && isLoopbackHost(u.Hostname())) {
+	if u.Scheme != "https" && (u.Scheme != "http" || !p.AllowLoopbackTest || !isLoopbackHost(u.Hostname())) {
 		return p, fmt.Errorf("%w: webhookUrl must use HTTPS (or loopback HTTP for tests)", ErrNotApplied)
 	}
 	if !hostAllowed(u, p.AllowedHosts) {
@@ -79,11 +83,14 @@ func parseAutomationParams(input map[string]any) (automationParams, error) {
 	}
 	p.CorrelationID, _ = input["correlationId"].(string)
 	p.CorrelationID = strings.TrimSpace(p.CorrelationID)
+	if len(p.CorrelationID) > 128 || strings.ContainsAny(p.CorrelationID, "\r\n\x00") {
+		return p, fmt.Errorf("%w: invalid automation correlationId", ErrNotApplied)
+	}
 	p.CallbackURL, _ = input["callbackUrl"].(string)
 	p.CallbackURL = strings.TrimSpace(p.CallbackURL)
 	if p.CallbackURL != "" {
 		cu, err := url.Parse(p.CallbackURL)
-		if err != nil || cu.Host == "" || (cu.Scheme != "https" && !(cu.Scheme == "http" && p.AllowLoopbackTest && isLoopbackHost(cu.Hostname()))) {
+		if err != nil || cu.Host == "" || (cu.Scheme != "https" && (cu.Scheme != "http" || !p.AllowLoopbackTest || !isLoopbackHost(cu.Hostname()))) {
 			return p, fmt.Errorf("%w: invalid callbackUrl", ErrNotApplied)
 		}
 	}
@@ -109,7 +116,12 @@ func (w automationWorker) Execute(ctx context.Context, execCtx *ExecutionContext
 	}
 	corrID := params.CorrelationID
 	if corrID == "" {
-		corrID = core.NewID()
+		effect, _ := ctx.Value(governedActionKey{}).(store.ActionEffect)
+		if effect.IdempotencyKey == "" {
+			corrID = core.NewID()
+		} else {
+			corrID = fmt.Sprintf("auto-%x", sha256.Sum256([]byte(effect.IdempotencyKey)))
+		}
 	}
 	token := ""
 	if params.ConnectorID != "" {
@@ -143,7 +155,7 @@ func (w automationWorker) Execute(ctx context.Context, execCtx *ExecutionContext
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid automation payload", ErrNotApplied)
 	}
-	client := interopHTTPClient(15*time.Second, params.AllowedHosts)
+	client := interopCredentialHTTPClient(15*time.Second, params.AllowedHosts, token != "")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, params.WebhookURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -156,22 +168,32 @@ func (w automationWorker) Execute(ctx context.Context, execCtx *ExecutionContext
 	}
 
 	dest := "automation:" + params.Provider
+	uncertain := func(message string) error {
+		return &uncertainExternalReceipt{reference: corrID, message: message}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		msg := scrubSecret(err.Error(), token)
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "automation", dest, corrID, msg)
-		return nil, fmt.Errorf("%w: automation webhook transport failure: %s", ErrOutcomeUncertain, msg)
+		return nil, uncertain("automation webhook transport failure: " + msg)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode == http.StatusAccepted {
+		const message = "automation accepted work without a completion receipt"
+		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "automation", dest, corrID, message)
+		return nil, uncertain(message)
+	}
 	raw, rErr := io.ReadAll(io.LimitReader(resp.Body, maxAutomationRespBytes+1))
 	if rErr != nil || len(raw) > maxAutomationRespBytes {
-		return nil, fmt.Errorf("%w: invalid or oversized automation response", ErrOutcomeUncertain)
+		return nil, uncertain("invalid or oversized automation response")
 	}
 	if token != "" && bytes.Contains(raw, []byte(token)) {
-		return nil, fmt.Errorf("%w: automation response echoed credential", ErrOutcomeUncertain)
+		return nil, uncertain("automation response echoed credential")
 	}
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests {
-		return nil, fmt.Errorf("%w: automation webhook returned HTTP %d", ErrOutcomeUncertain, resp.StatusCode)
+		return nil, uncertain(fmt.Sprintf("automation webhook returned HTTP %d", resp.StatusCode))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("%w: automation webhook returned HTTP %d", ErrNotApplied, resp.StatusCode)
@@ -179,19 +201,15 @@ func (w automationWorker) Execute(ctx context.Context, execCtx *ExecutionContext
 	var result map[string]any
 	if len(bytes.TrimSpace(raw)) > 0 {
 		if err := json.Unmarshal(raw, &result); err != nil {
-			return nil, fmt.Errorf("%w: malformed JSON from automation webhook", ErrOutcomeUncertain)
+			return nil, uncertain("malformed JSON from automation webhook")
 		}
 	}
 	clean, _ := redactMemoryValue(result).(map[string]any)
-	status := "completed"
-	if resp.StatusCode == http.StatusAccepted {
-		status = "pending_callback"
-	}
 	w.executor.emitInteropEvent(ctx, execCtx, events.ToolInvoked, task, "automation", dest, corrID, "")
 	return map[string]any{
 		"provider":      params.Provider,
 		"correlationId": corrID,
-		"status":        status,
+		"status":        "completed",
 		"httpStatus":    resp.StatusCode,
 		"result":        clean,
 	}, nil
@@ -246,8 +264,8 @@ func parseSandboxParams(input map[string]any) (sandboxParams, error) {
 	p.WorkerID = strings.TrimSpace(p.WorkerID)
 	p.FixtureURL, _ = input["fixtureUrl"].(string)
 	p.FixtureURL = strings.TrimSpace(p.FixtureURL)
-	if p.WorkerID == "" && p.FixtureURL == "" {
-		return p, fmt.Errorf("%w: workerId (F08 isolated worker) or fixtureUrl is required for sandbox.run", ErrNotApplied)
+	if (p.WorkerID == "") == (p.FixtureURL == "") {
+		return p, fmt.Errorf("%w: sandbox.run requires exactly one of workerId or fixtureUrl", ErrNotApplied)
 	}
 	if p.FixtureURL != "" {
 		u, err := url.Parse(p.FixtureURL)
@@ -257,7 +275,7 @@ func parseSandboxParams(input map[string]any) (sandboxParams, error) {
 		if isDisallowedPrivateIP(u.Hostname(), p.AllowLoopbackTest) {
 			return p, fmt.Errorf("%w: fixture host %q blocked by network policy", ErrNotApplied, u.Hostname())
 		}
-		if u.Scheme != "https" && !(u.Scheme == "http" && p.AllowLoopbackTest && isLoopbackHost(u.Hostname())) {
+		if u.Scheme != "https" && (u.Scheme != "http" || !p.AllowLoopbackTest || !isLoopbackHost(u.Hostname())) {
 			return p, fmt.Errorf("%w: fixtureUrl must use HTTPS (or loopback HTTP for tests)", ErrNotApplied)
 		}
 		if !hostAllowed(u, p.AllowedHosts) {
@@ -303,30 +321,33 @@ func (w sandboxWorker) Execute(ctx context.Context, execCtx *ExecutionContext, t
 	runCtx, cancel := context.WithTimeout(ctx, params.Timeout)
 	defer cancel()
 
-	// Route through F08 isolated external worker boundary when workerId is specified.
 	if params.WorkerID != "" && params.FixtureURL == "" {
-		workers, err := w.executor.store.ListExternalWorkers(runCtx)
+		registered, err := w.executor.store.GetExternalWorker(runCtx, params.WorkerID)
+		if err != nil || registered.Revoked || registered.ActionType != task.Name {
+			return nil, fmt.Errorf("%w: registered sandbox worker %q is unavailable", ErrNotApplied, params.WorkerID)
+		}
+		for _, host := range params.AllowedHosts {
+			if !store.WorkerDestinationAllowed(host, registered.AllowedDestinations) {
+				return nil, fmt.Errorf("%w: sandbox host %q exceeds worker scope", ErrNotApplied, host)
+			}
+		}
+		if dest := workerDestination(task); dest != "" && !slices.Contains(params.AllowedHosts, strings.ToLower(dest)) {
+			if _, err := validateInteropEndpoint(dest, params.AllowedHosts); err != nil {
+				return nil, fmt.Errorf("%w: sandbox destination exceeds task host scope", ErrNotApplied)
+			}
+		}
+		params.MaxOutputBytes = min(params.MaxOutputBytes, registered.MaxOutputBytes)
+		worker := remoteWorker{
+			store: w.executor.store, workerID: registered.ID, actionType: task.Name,
+			allowed: registered.AllowedDestinations, maxTimeout: time.Duration(registered.MaxTimeoutMs) * time.Millisecond,
+			pollEvery: 25 * time.Millisecond, maxOutputBytes: params.MaxOutputBytes,
+		}
+		result, err := worker.Execute(runCtx, execCtx, task)
 		if err != nil {
 			return nil, err
 		}
-		found := false
-		for _, wk := range workers {
-			if wk.ID == params.WorkerID && !wk.Revoked {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, fmt.Errorf("%w: isolated worker %q unavailable or revoked", ErrNotApplied, params.WorkerID)
-		}
-		return map[string]any{
-			"kind":           params.Kind,
-			"workerId":       params.WorkerID,
-			"isolated":       true,
-			"allowedHosts":   params.AllowedHosts,
-			"maxOutputBytes": params.MaxOutputBytes,
-			"status":         "delegated_to_isolated_worker",
-		}, nil
+		effect, _ := runCtx.Value(governedActionKey{}).(store.ActionEffect)
+		return sandboxAssignmentResult(params, sandboxAssignmentID(effect), result)
 	}
 
 	// Execute strictly bounded, cancelable request against owned fixture/app (never raw host exec).
@@ -342,7 +363,9 @@ func (w sandboxWorker) Execute(ctx context.Context, execCtx *ExecutionContext, t
 		}
 		return nil, fmt.Errorf("%w: sandbox fixture request failed: %s", ErrNotApplied, observer.RedactString(err.Error()))
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	raw, rErr := io.ReadAll(io.LimitReader(resp.Body, int64(params.MaxOutputBytes)+1))
 	if rErr != nil {
 		if runCtx.Err() != nil {
@@ -365,4 +388,57 @@ func (w sandboxWorker) Execute(ctx context.Context, execCtx *ExecutionContext, t
 		"truncated":  truncated,
 		"output":     output,
 	}, nil
+}
+
+func sandboxAssignmentResult(params sandboxParams, assignmentID string, result map[string]any) (map[string]any, error) {
+	raw, err := json.Marshal(result)
+	if err != nil || len(raw) > params.MaxOutputBytes {
+		return nil, fmt.Errorf("%w: sandbox worker result exceeded its output limit or could not be encoded", ErrOutcomeUncertain)
+	}
+	return map[string]any{
+		"kind": params.Kind, "workerId": params.WorkerID, "isolated": true, "status": "completed",
+		"allowedHosts": params.AllowedHosts, "maxOutputBytes": params.MaxOutputBytes,
+		"result": redactMemoryValue(result), "externalRef": assignmentID,
+	}, nil
+}
+
+func governedTaskInput(task *core.Task, overlay map[string]any) map[string]any {
+	input := make(map[string]any, len(task.Input)+len(overlay))
+	maps.Copy(input, task.Input)
+	maps.Copy(input, overlay)
+	return input
+}
+
+func (w sandboxWorker) Reconcile(ctx context.Context, task *core.Task, input map[string]any, _ *ExecutionContext, effect store.ActionEffect) (bool, string, map[string]any, error) {
+	params, err := parseSandboxParams(governedTaskInput(task, input))
+	if err != nil || params.WorkerID == "" || params.FixtureURL != "" {
+		return false, "", nil, errors.New("sandbox action has no durable worker assignment")
+	}
+	id := sandboxAssignmentID(effect)
+	assignment, err := w.executor.store.GetAssignment(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, "", nil, nil
+	}
+	if err != nil {
+		return false, "", nil, err
+	}
+	if assignment.WorkerID != params.WorkerID || assignment.ActionType != "sandbox.run" {
+		return false, "", nil, store.ErrConflict
+	}
+	if assignment.ClaimedAt == nil && (assignment.Status == store.AssignmentCanceled || assignment.Status == store.AssignmentExpired) {
+		return false, "", nil, nil
+	}
+	params.MaxOutputBytes = assignment.OutputLimit(params.MaxOutputBytes)
+	waitCtx, cancel := context.WithDeadline(ctx, assignment.Deadline)
+	defer cancel()
+	result := assignment.Output
+	if assignment.Status != store.AssignmentSucceeded {
+		worker := remoteWorker{store: w.executor.store, pollEvery: 25 * time.Millisecond}
+		result, err = worker.waitForAssignment(waitCtx, id)
+		if err != nil {
+			return false, "", nil, err
+		}
+	}
+	value, err := sandboxAssignmentResult(params, id, result)
+	return err == nil, id, value, err
 }

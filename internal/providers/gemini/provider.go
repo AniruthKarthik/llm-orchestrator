@@ -46,7 +46,9 @@ func (p *GeminiProvider) ListModels(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
@@ -72,4 +74,3 @@ func (p *GeminiProvider) ListModels(ctx context.Context) ([]string, error) {
 	}
 	return models, nil
 }
-

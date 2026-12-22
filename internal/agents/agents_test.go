@@ -17,7 +17,7 @@ func (m *mockProvider) Generate(ctx context.Context, req providers.GenerateReque
 func (m *mockProvider) Stream(ctx context.Context, req providers.GenerateRequest) (<-chan providers.StreamChunk, <-chan error) {
 	return nil, nil
 }
-func (m *mockProvider) Capabilities() providers.Capabilities { return providers.Capabilities{} }
+func (m *mockProvider) Capabilities() providers.Capabilities             { return providers.Capabilities{} }
 func (m *mockProvider) ListModels(ctx context.Context) ([]string, error) { return []string{}, nil }
 
 func TestAgentRegistry(t *testing.T) {
@@ -61,7 +61,9 @@ func TestAgentExecutor(t *testing.T) {
 		Role:     RoleExecutor,
 		Provider: "mock", // must match mockProvider.Name()
 	}
-	registry.Register(agent)
+	if err := registry.Register(agent); err != nil {
+		t.Fatal(err)
+	}
 
 	executor := NewAgentExecutor(registry, nil, nil)
 	task := core.NewTask("t1", "test-wf", "test-task", "desc", nil, nil)
@@ -75,4 +77,3 @@ func TestAgentExecutor(t *testing.T) {
 		t.Errorf("Expected Test Agent in output, got %v", output["agent"])
 	}
 }
-

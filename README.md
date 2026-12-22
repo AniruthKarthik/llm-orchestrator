@@ -2,7 +2,7 @@
 
 Built for teams running multi-step AI work whose pipelines fail midway, repeat paid provider calls, or lock them into a single vendor. Stage-level checkpointing and explicit run resume reuse completed task outputs without repeating completed provider calls on restart or continuation, while human-in-the-loop approval gates let operators review or intervene before continuing. Native support for four providers (Groq, OpenAI, Anthropic, and Google Gemini) avoids vendor lock-in, and real-time token usage plus configurable cost telemetry (`MODEL_PRICING_JSON`) track spend across runs.
 
-LLM Orchestrator is a production-grade, local-first execution engine designed to transform declarative workflow definitions into robust, dynamic execution graphs (DAGs) for AI agents. 
+LLM Orchestrator is a local-first execution engine designed to transform declarative workflow definitions into robust, dynamic execution graphs (DAGs) for AI agents.
 
 It prioritizes reliability, modularity, and intelligence, handling complex task dependencies, multi-agent coordination, and resilient state persistence.
 
@@ -21,8 +21,8 @@ It prioritizes reliability, modularity, and intelligence, handling complex task 
 - **Resiliency:** Automatic retries, panic recovery, and stage-level checkpointing.
 - **Real-time Observability:** Event-driven architecture with WebSockets for live UI updates and token usage tracking.
 - **Pluggable Providers:** Native support for Groq, OpenAI, Anthropic, Gemini, and local OpenAI-compatible endpoints (`LOCAL_LLM_URL`) with policy-driven routing.
-- **Enterprise Runtime:** Multi-workspace isolation (`000015`–`000036`), RBAC/OIDC sessions, encrypted vault credentials, `owner_epoch` execution fencing, versioned binary file handles, attributable approvals and `action_effects` ledger, concurrent budgets, isolated external workers, versioned catalog/tools, MCP/A2A interoperability, goal-driven coordination, typed decisions, Google Workspace/messaging/IMAP-SMTP connectors, domain memory, cron/interval schedules, verified event triggers, scoped knowledge retrieval, reusable templates, published user-facing apps, and multimodal/voice/document/video workers. See [progress.md](progress.md) for verification status and [todo.md](todo.md) for production release tasks.
-- **Persistence:** Repository pattern with support for in-memory and PostgreSQL 17 storage (migrations `000001`–`000036`).
+- **Enterprise Runtime:** Multi-workspace isolation (`000015`–`000042`), RBAC/OIDC sessions, encrypted vault credentials, `owner_epoch` execution fencing, versioned binary file handles, attributable approvals and `action_effects` ledger, concurrent budgets, leased external worker assignments, versioned catalog/tools, MCP/A2A interoperability, goal-driven coordination, typed decisions, Google Workspace/messaging/IMAP-SMTP connectors, domain memory, cron/interval schedules, verified event triggers, scoped knowledge retrieval, reusable templates, published user-facing apps, and multimodal/voice/document/video workers. See the [verification guide](docs/testing.md) and [deployment guide](docs/build-and-deploy.md).
+- **Persistence:** Repository pattern with support for in-memory and PostgreSQL storage with integration coverage on versions 16 and 17 (migrations `000001`–`000042`).
 
 ---
 
@@ -73,7 +73,7 @@ The architecture guide traces the workflow from definition through persistence a
 
 ## Storage and migration recovery
 
-The default configuration starts with volatile memory storage. Set `DATABASE_URL` for persistence. A configured database that fails to connect or migrate stops startup. Set `ALLOW_MEMORY_FALLBACK=true` only if temporary in-memory operation is acceptable.
+The default configuration starts with volatile memory storage. Set `DATABASE_URL` for persistence. A configured database that fails to connect or migrate stops startup by default. Development deployments of the single `default` workspace can set `ALLOW_MEMORY_FALLBACK=true` to allow volatile memory storage after an initialization error. Schema binding and execution ownership failures still stop startup. [Deployment modes](docs/build-and-deploy.md)
 
 The original version 4 artifact migration could leave PostgreSQL at dirty version 4. For that specific failure, stop the server, take a backup, and confirm both conditions in the application schema:
 
@@ -118,11 +118,11 @@ The backend exposes a full REST API for programmatic integration:
 
 The local server binds to `127.0.0.1`. Configure `SERVER_HOST` to choose another address. When `API_KEY` is set, the browser prompts for it and then uses a same-origin session. API clients can continue to use `X-API-Key` or a Bearer token. Keep the browser and API behind the same origin and configure the reverse proxy to preserve the public host and send `X-Forwarded-Proto: https` when it terminates TLS. Compose editing is disabled by default. Enable it with `ENABLE_COMPOSE_EDITING=true` and an API key where operators need access to the Compose file.
 
-- Workflow creation rejects duplicate IDs. Updating a workflow replaces its definition. A definition edit, delete, or second execute request receives HTTP 409 while that workflow is reserved for execution.
+- Workflow creation rejects duplicate IDs. Updating a workflow replaces its definition. An edit or deletion receives HTTP 409 while the workflow is reserved. A second execution is also rejected unless the workflow uses the FIFO queue policy.
 - A workflow defaults to `FAIL_FAST`. With `CONTINUE_ON_FAILURE`, independent branches continue, tasks that depend on unsuccessful work are skipped, and a required task failure still fails the workflow. An explicit task policy overrides the workflow scheduling policy for that task. Marking a task `CONTINUE_ON_FAILURE` tolerates its failure while still skipping descendants that require its output.
 - The execution monitor lists pending approvals. API clients can read `GET /api/v1/approvals` and send its one-time ID as `{"approvalId":"…"}` to `POST /api/v1/workflows/{id}/tasks/{taskId}/approve` or the corresponding `/reject` endpoint. The CLI accepts `y` to approve and treats rejection or end-of-input as a task failure.
 - Artifact queries accept `workflowId`, `runId`, and optional `taskId`. The workflow view shows current outputs. Selecting a run shows its own outputs, even after editing, rerunning, or deleting the workflow.
-- Resume creates a continuation from the selected run’s saved definition. It reuses completed outputs and asks again for unfinished approvals. An older run can resume without replacing the current workflow definition. Resuming unfinished tasks can repeat billable or side-effecting operations.
+- Resume creates a continuation from the selected run’s saved definition. It reuses completed outputs and asks again for unfinished approvals. An older run can resume without replacing the current workflow definition. Resuming unfinished tasks can repeat billable work. Uncertain side effects require resolution through the effect ledger before replay.
 
 ## Execution history and restart behavior
 
@@ -133,7 +133,7 @@ PostgreSQL stores the workflow and agent snapshot, task states and attempts, art
 - Use `GET /api/v1/executions/{runId}` for the immutable definition and current run details, and `GET /api/v1/executions/{runId}/events` for its audit history.
 - Use `POST /api/v1/executions/{runId}/cancel` for active runs and `POST /api/v1/executions/{runId}/resume` to create a continuation from a failed, canceled, or interrupted run. Send the same `Idempotency-Key` on retry of a start or resume request to recover the already-admitted run ID.
 
-Run one executor per PostgreSQL schema. The server takes a schema-scoped startup lock and marks prior queued or running executions as `INTERRUPTED`. Completed outputs are preserved, and pending approvals expire. Resume is explicit so restarting the server never repeats provider calls on its own.
+Run one executor per PostgreSQL schema. Startup acquires an advisory lock and advances the execution ownership generation. Previously running executions become `INTERRUPTED`, completed outputs remain available, and pending approvals expire. Eligible queued runs start automatically from their saved definitions after activation. Queued goals and legacy app runs with unverified ownership are interrupted. Previously running work requires explicit continuation. [Startup and recovery](docs/execution-flows.md#server-startup-and-shutdown)
 
 Migration 10 leaves pre-existing workflow definitions and task rows in place and preserves their audit events without assigning them new run IDs. Archived artifacts are available at `GET /api/v1/artifacts?legacy=true`. Legacy checkpoints have no reliable run identity and are excluded from run resume.
 
@@ -182,7 +182,7 @@ make test
 make smoke
 ```
 
-Set `TEST_DB_URL` to a disposable PostgreSQL database to include the integration tests. The database user must be able to create and drop test schemas. With this variable set, connection and migration failures fail the suite.
+Set `TEST_DB_URL` to a disposable PostgreSQL database to include the integration tests. The database user must be able to create and drop test schemas. With this variable set, connection and migration failures fail the suite. The forced restart and multi-schema restore drill additionally needs database creation permission and PostgreSQL client tools. [Testing commands](docs/testing.md#commands-and-tools)
 
 ```bash
 cd ui
@@ -203,13 +203,13 @@ The browser smoke uses a fake provider and memory storage. [Verification details
 See the [Documentation Index](docs/README.md) for the full project knowledge base, or go directly to the main guides:
 
 - [Architecture](docs/architecture.md) — System shape, runtime boundaries, and extension points.
-- [Build & Deploy](docs/build-and-deploy.md) — Enterprise deployment modes, PostgreSQL 17 migrations (`000001`–`000036`), backups, probes, and recovery playbooks.
+- [Build & Deploy](docs/build-and-deploy.md) — Enterprise deployment modes, PostgreSQL migrations (`000001`–`000042`), backups, probes, and recovery playbooks.
 - [Benchmark Evidence](docs/m04-benchmark-evidence.md) — M04 multi-tenant workflow & failure matrix verification results.
 - [API Reference](docs/api-reference.md) — REST endpoints, pagination cursors, WebSocket events, and error behavior.
 - [Security](docs/security.md) — Authentication, browser sessions, CSRF protection, and scoped CI credentials.
 - [Testing](docs/testing.md) — Test suites, verification commands, and scope of evidence.
 - [Operations](docs/operations.md) — Run modes, troubleshooting, migration recovery, and scoped CI triggers.
-- [Production Release Backlog](todo.md) — Remaining hardening, live-vendor, and deployment release tasks (`R01`–`R25`).
+- [Roadmap](FUTURE_FEAT.md) — Implemented foundations, proposed extensions, and remaining deployment evaluation.
 
 ---
 

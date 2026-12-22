@@ -6,7 +6,7 @@ The server loads dotenv before configuring structured logging. Existing environm
 | --- | --- |
 | `SERVER_HOST`, `SERVER_PORT` | `127.0.0.1` and `:8080` for a local binary. Container setup selects a listener suitable for the container network |
 | `DATABASE_URL` | Empty selects memory storage |
-| `ALLOW_MEMORY_FALLBACK` | Only `true` allows memory mode after a configured PostgreSQL initialization failure |
+| `ALLOW_MEMORY_FALLBACK` | `true` permits memory mode after a PostgreSQL initialization failure in single-workspace development for the `default` workspace. Schema binding and execution ownership errors stop startup |
 | `MIGRATIONS_PATH` | `migrations` |
 | `LOG_LEVEL` | Info unless set to `debug` |
 | `API_KEY` | Empty disables API authentication. When set, enables administrator header authentication and browser login |

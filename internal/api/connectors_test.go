@@ -168,6 +168,11 @@ func TestConnectorConsentHealthRefreshRevokeAndIsolation(t *testing.T) {
 		t.Fatalf("expected INSUFFICIENT_SCOPES missing gmail.send, got %s", cbPartial.Body)
 	}
 
+	var initial connectorHealthView
+	if err := json.Unmarshal(cbPartial.Body.Bytes(), &initial); err != nil {
+		t.Fatal(err)
+	}
+
 	// 3. Reconnect with full consent -> CONNECTED + hasRefreshToken.
 	mode.Store(1)
 	state, cookies = startConnect(op1.Key, "gws-team")
@@ -175,6 +180,18 @@ func TestConnectorConsentHealthRefreshRevokeAndIsolation(t *testing.T) {
 	if !strings.Contains(cbFull.Body.String(), `"CONNECTED"`) || !strings.Contains(cbFull.Body.String(), `"hasRefreshToken":true`) {
 		t.Fatalf("expected CONNECTED with refresh token, got %s", cbFull.Body)
 	}
+
+	var consented connectorHealthView
+	if err := json.Unmarshal(cbFull.Body.Bytes(), &consented); err != nil {
+		t.Fatal(err)
+	}
+	if consented.CredentialID == "" || consented.CredentialID == initial.CredentialID {
+		t.Fatal("fresh consent must use a new connector credential identity")
+	}
+	if _, err := server.vault.ResolveConnectorGrant(t.Context(), initial.CredentialID, "", "google_workspace"); err != secrets.ErrDenied {
+		t.Fatalf("superseded connector credential remained usable: %v", err)
+	}
+	teamGrant = consented.ConnectorGrant
 
 	// 4. Refresh succeeds and rotates stored vault token.
 	refOk := call(op1.Key, "POST", "/api/v1/connectors/gws-team/refresh", "", nil, 200)
@@ -206,6 +223,11 @@ func TestConnectorConsentHealthRefreshRevokeAndIsolation(t *testing.T) {
 	if !strings.Contains(healthExp.Body.String(), `"computedStatus":"EXPIRED"`) {
 		t.Fatalf("expected EXPIRED health after TTL, got %s", healthExp.Body)
 	}
+
+	if err := json.Unmarshal(healthExp.Body.Bytes(), &consented); err != nil {
+		t.Fatal(err)
+	}
+	teamGrant = consented.ConnectorGrant
 
 	// 7. Revoke deletes vault secret and transitions to REVOKED.
 	rev := call(op1.Key, "POST", "/api/v1/connectors/gws-team/revoke", "", nil, 200)
@@ -293,4 +315,85 @@ func TestConnectorBadTokenResponsesAndDeleteRemovesSecret(t *testing.T) {
 	if _, err := server.vault.ResolveConnectorGrant(t.Context(), grant.CredentialID, "", "google_workspace"); err != secrets.ErrDenied {
 		t.Fatalf("expected vault grant deleted on connector DELETE, got %v", err)
 	}
+}
+
+func TestMailboxConsentBindsApprovedTransport(t *testing.T) {
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"fixture-token","refresh_token":"fixture-refresh","scope":"imap.read"}`))
+	}))
+	defer tokenServer.Close()
+	server, db := testServer(t)
+	server.apiKey = "owner"
+	if err := server.EnableVault(testVaultKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	handler := server.Routes()
+	legacy, err := db.CreateConnectorGrant(t.Context(), store.ConnectorGrant{
+		ID: "inbox", Provider: "imap_smtp", GrantType: store.GrantTeam, Status: store.ConnectorConnected,
+		AuthURL: "https://fixture.test/authorize", TokenURL: tokenServer.URL, ClientID: "fixture",
+		RequestedScopes: []string{"imap.read"}, GrantedScopes: []string{"imap.read"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.vault.PutConnectorGrant(t.Context(), legacy.CredentialID, "", legacy.Provider, secrets.OAuthTokenBundle{
+		AccessToken: "legacy-fixture-token", Scopes: legacy.GrantedScopes,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	health := appDo(t, handler, http.MethodGet, "/api/v1/connectors/inbox/health", server.apiKey, nil)
+	if health.Code != http.StatusOK || !strings.Contains(health.Body.String(), "endpoint enrollment") {
+		t.Fatalf("legacy mail health = %d %s", health.Code, health.Body)
+	}
+
+	post := func(path, token, payload string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		resp := appDo(t, handler, http.MethodPost, path, token, json.RawMessage(payload))
+		if resp.Code != want {
+			t.Fatalf("%s returned %d, want %d: %s", path, resp.Code, want, resp.Body)
+		}
+		return resp
+	}
+	member := post("/api/v1/members", server.apiKey, `{"id":"operator","kind":"user","role":"operator"}`, http.StatusCreated)
+	var operator struct{ Key string }
+	if err := json.Unmarshal(member.Body.Bytes(), &operator); err != nil {
+		t.Fatal(err)
+	}
+	const connect = "/api/v1/connectors/inbox/connect"
+	const body = `{"mailDestinations":{"imap.poll":"imaps://mail.fixture.test:993"}}`
+	post(connect, server.apiKey, `{}`, http.StatusBadRequest)
+	post(connect, operator.Key, body, http.StatusForbidden)
+	consent := post(connect, server.apiKey, body, http.StatusOK)
+	var state struct{ State string }
+	if err := json.Unmarshal(consent.Body.Bytes(), &state); err != nil {
+		t.Fatal(err)
+	}
+	callback := httptest.NewRequest(http.MethodGet, "/api/v1/connectors/callback?state="+url.QueryEscape(state.State)+"&code=fixture", nil)
+	for _, cookie := range consent.Result().Cookies() {
+		callback.AddCookie(cookie)
+	}
+	done := httptest.NewRecorder()
+	handler.ServeHTTP(done, callback)
+	if done.Code != http.StatusOK {
+		t.Fatalf("consent callback = %d %s", done.Code, done.Body)
+	}
+	grant, err := db.GetConnectorGrant(t.Context(), "inbox")
+	if err != nil || grant.MailDestinations["imap.poll"] != "imaps://mail.fixture.test:993" {
+		t.Fatalf("approved destinations = %+v, err = %v", grant.MailDestinations, err)
+	}
+	bundle, err := server.vault.ResolveConnectorGrant(t.Context(), grant.CredentialID, "", grant.Provider)
+	if err != nil || bundle.MailDestinations["imap.poll"] != grant.MailDestinations["imap.poll"] {
+		t.Fatalf("credential and connector destinations differ: %v", err)
+	}
+	post("/api/v1/connectors/inbox/refresh", operator.Key, `{}`, http.StatusOK)
+	refreshed, err := db.GetConnectorGrant(t.Context(), "inbox")
+	if err != nil || refreshed.CredentialID != grant.CredentialID || refreshed.MailDestinations["imap.poll"] != grant.MailDestinations["imap.poll"] {
+		t.Fatalf("refresh changed the approved connector: %v", err)
+	}
+	bundle, err = server.vault.ResolveConnectorGrant(t.Context(), refreshed.CredentialID, "", refreshed.Provider)
+	if err != nil || bundle.MailDestinations["imap.poll"] != grant.MailDestinations["imap.poll"] {
+		t.Fatalf("refresh changed sealed destination: %v", err)
+	}
+
 }

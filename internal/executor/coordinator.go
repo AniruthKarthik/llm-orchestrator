@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,11 +44,11 @@ type GoalRequest struct {
 	ParentRunID          string             `json:"parentRunId,omitempty"`
 }
 
-type SpecialistSelection struct {
-	Capability string `json:"capability"`
-	AgentID    string `json:"agentId"`
-	Version    int    `json:"version"`
-	Reason     string `json:"reason"`
+type SpecialistSelection = store.GoalSelection
+
+type goalSpecialistSnapshot struct {
+	agent  store.AgentRecord
+	skills []store.SkillVersion
 }
 
 type GoalPlan struct {
@@ -175,9 +176,65 @@ func (e *Executor) discoverSpecialists(ctx context.Context, req GoalRequest) ([]
 	return selections, missing, nil
 }
 
+func (e *Executor) pinGoalSpecialists(ctx context.Context, selections []SpecialistSelection, definition *store.Definition) (map[string]goalSpecialistSnapshot, error) {
+	specialists := make(map[string]goalSpecialistSnapshot, len(selections))
+	resolved := make(map[core.SkillRef]store.SkillVersion)
+	pinned := make(map[core.SkillRef]bool)
+	for _, sel := range selections {
+		if _, exists := specialists[sel.AgentID]; exists {
+			continue
+		}
+		version, err := e.store.GetAgentVersion(ctx, sel.AgentID, sel.Version)
+		if err != nil {
+			return nil, fmt.Errorf("pin goal specialist %s: %w", sel.AgentID, err)
+		}
+		snapshot := goalSpecialistSnapshot{}
+		refs := append([]core.SkillRef(nil), version.Spec.SkillRefs...)
+		for i, ref := range refs {
+			skill, ok := resolved[ref]
+			if !ok {
+				skill, err = e.store.GetSkillVersion(ctx, ref.ID, ref.Version)
+				if err != nil {
+					return nil, fmt.Errorf("pin goal skill %s: %w", ref.ID, err)
+				}
+				resolved[ref] = skill
+			}
+			refs[i].Version = skill.Version
+			snapshot.skills = append(snapshot.skills, skill)
+			if !pinned[refs[i]] {
+				pinned[refs[i]] = true
+				definition.Skills = append(definition.Skills, skill)
+			}
+		}
+		snapshot.agent = store.AgentRecord{
+			ID: version.Spec.ID, Name: version.Spec.Name, Description: version.Spec.Description,
+			Role: version.Spec.Role, SystemPrompt: version.Spec.SystemPrompt,
+			Model: version.Spec.Model, Provider: version.Spec.Provider,
+			Config: map[string]any{
+				"version":         version.Version,
+				"capabilities":    version.Spec.Capabilities,
+				"credentialScope": version.Spec.CredentialScope,
+				"skillRefs":       refs,
+			},
+		}
+		definition.Agents = append(definition.Agents, snapshot.agent)
+		specialists[sel.AgentID] = snapshot
+	}
+	return specialists, nil
+}
+
 // StartGoal validates bounds, discovers authorized specialists by capability,
 // persists the durable parent run, and launches parallel child runs.
 func (e *Executor) StartGoal(ctx context.Context, req GoalRequest) (GoalPlan, error) {
+	return e.startGoal(ctx, req, nil)
+}
+
+// StartVoiceGoal admits the signed delivery, call link, and goal together.
+func (e *Executor) StartVoiceGoal(ctx context.Context, req GoalRequest, transition store.VoiceTransition) (GoalPlan, error) {
+	return e.startGoal(ctx, req, &transition)
+}
+
+func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.VoiceTransition) (GoalPlan, error) {
 	e.mu.RLock()
 	stopping := e.stopping
 	e.mu.RUnlock()
@@ -220,6 +277,9 @@ func (e *Executor) StartGoal(ctx context.Context, req GoalRequest) (GoalPlan, er
 
 	now := time.Now().UTC()
 	parentRunID := core.NewID()
+	if voice != nil {
+		parentRunID = fmt.Sprintf("voice-%x", sha256.Sum256([]byte(voice.Session.CallID+"\x00"+voice.DeliveryID)))
+	}
 	wfID := "goal-" + parentRunID
 	actor := ActorFrom(ctx)
 	runInput := &core.RunInput{Goal: req.Goal}
@@ -237,13 +297,33 @@ func (e *Executor) StartGoal(ctx context.Context, req GoalRequest) (GoalPlan, er
 		Workflow:    parentWf,
 		Tasks:       []store.TaskRecord{parentTask},
 	}
+	parentDef.GoalPlan = &store.GoalPlanSnapshot{
+		Selections: selections, RequiredCapabilities: req.RequiredCapabilities, MissingCapabilities: missing,
+		MaxDepth: req.MaxDepth, MaxTasks: req.MaxTasks, TimeoutMs: req.TimeoutMs, MaxTokens: req.MaxTokens,
+		Depth: req.Depth, ParentRunID: req.ParentRunID, FailurePolicy: req.FailurePolicy,
+	}
+	specialists, err := e.pinGoalSpecialists(ctx, selections, &parentDef)
+	if err != nil {
+		return GoalPlan{}, err
+	}
 	if err := e.store.CreateRun(ctx, store.RunRecord{
 		ID: parentRunID, WorkflowID: wfID, Status: store.RunQueued, CreatedAt: now, Definition: parentDef,
+		Admission: store.RunAdmission{Voice: voice},
 	}, []store.TaskRecord{parentTask}, nil); err != nil {
 		return GoalPlan{}, err
 	}
-	if err := e.claimRun(ctx, parentWf, []store.TaskRecord{parentTask}, actor); err != nil {
-		return GoalPlan{}, err
+	plan := GoalPlan{
+		RunID:       parentRunID,
+		WorkflowID:  wfID,
+		Status:      store.RunRunning,
+		Selections:  append([]SpecialistSelection(nil), selections...),
+		MissingCaps: append([]string(nil), missing...),
+	}
+	if finalized, err := e.claimRun(ctx, parentWf, []store.TaskRecord{parentTask}, actor); err != nil {
+		if !finalized {
+			err = e.finishCoordinatedRun(ctx, parentWf, err)
+		}
+		return plan, err
 	}
 
 	baseCtx, cancel := context.WithCancelCause(context.Background())
@@ -253,10 +333,7 @@ func (e *Executor) StartGoal(ctx context.Context, req GoalRequest) (GoalPlan, er
 		e.mu.Unlock()
 		stopTimer()
 		cancel(errGoalCanceled)
-		now := time.Now().UTC()
-		parentWf.Status, parentWf.FinishedAt = store.RunCanceled, &now
-		_ = e.store.FinishRun(ctx, parentWf, store.RunCanceled, "executor is shutting down")
-		return GoalPlan{}, ErrShuttingDown
+		return plan, e.finishCoordinatedRun(ctx, parentWf, errors.Join(ErrShuttingDown, context.Canceled))
 	}
 	if e.goalCancels == nil {
 		e.goalCancels = make(map[string]context.CancelCauseFunc)
@@ -267,6 +344,16 @@ func (e *Executor) StartGoal(ctx context.Context, req GoalRequest) (GoalPlan, er
 	e.goalCount++
 	e.goalCancels[parentRunID] = cancel
 	e.mu.Unlock()
+
+	if voice != nil {
+		// A terminal event may have committed before the goal became cancellable.
+		persist, release := persistenceContext(ctx)
+		active := e.voiceGoalAuthorized(persist, voice.Session.CallID, parentRunID, actor)
+		release()
+		if !active {
+			cancel(errGoalCanceled)
+		}
+	}
 
 	go func() {
 		defer func() {
@@ -281,16 +368,26 @@ func (e *Executor) StartGoal(ctx context.Context, req GoalRequest) (GoalPlan, er
 			}
 			e.mu.Unlock()
 		}()
-		e.runGoal(goalCtx, cancel, parentRunID, wfID, actor, now, req, runInput, selections, missing)
+		e.runGoal(goalCtx, cancel, parentRunID, wfID, actor, now, req, runInput, selections, specialists, missing)
 	}()
 
-	return GoalPlan{
-		RunID:       parentRunID,
-		WorkflowID:  wfID,
-		Status:      store.RunRunning,
-		Selections:  selections,
-		MissingCaps: missing,
-	}, nil
+	return plan, nil
+}
+
+func (e *Executor) voiceGoalAuthorized(ctx context.Context, callID, runID, actor string) bool {
+	session, err := e.store.GetVoiceSession(ctx, callID)
+	if err != nil || session.Terminal() || session.GoalRunID != runID || session.MemberID != actor || !session.ConsentGranted {
+		return false
+	}
+	identity, err := e.store.GetChannelIdentity(ctx, "voice", session.ExternalUserID)
+	if err != nil || !identity.Enabled || identity.MemberID != actor || !identity.AllowsRoom(session.RoomID) {
+		return false
+	}
+	if actor == "owner" {
+		return true
+	}
+	member, err := e.store.MemberByID(ctx, actor)
+	return err == nil && member.Role == "operator"
 }
 
 func (e *Executor) CancelGoal(runID string) bool {
@@ -308,7 +405,7 @@ func (e *Executor) runGoal(
 	ctx context.Context, cancel context.CancelCauseFunc,
 	parentRunID, wfID, actor string, parentStartedAt time.Time,
 	req GoalRequest, runInput *core.RunInput,
-	selections []SpecialistSelection, missing []string,
+	selections []SpecialistSelection, specialists map[string]goalSpecialistSnapshot, missing []string,
 ) {
 	defer cancel(nil)
 
@@ -316,14 +413,15 @@ func (e *Executor) runGoal(
 		capName string
 		output  map[string]any
 		err     error
-		handoff store.HandoffRecord
 	}
 	outcomes := make([]childOutcome, len(selections))
 	var wg sync.WaitGroup
 	var partialFail bool
-	var mu sync.Mutex
 	var firstErr error
-	var totalTokens int64
+	var goalBudget *goalTokenBudget
+	if req.MaxTokens > 0 {
+		goalBudget = &goalTokenBudget{limit: req.MaxTokens}
+	}
 
 	for i, sel := range selections {
 		wg.Add(1)
@@ -349,16 +447,10 @@ func (e *Executor) runGoal(
 			stop()
 			if hRecErr != nil {
 				slog.Error("record coordination handoff", "parent_run_id", parentRunID, "child_run_id", childRunID, "error", hRecErr)
-				mu.Lock()
-				partialFail = true
-				if firstErr == nil {
-					firstErr = hRecErr
-				}
-				mu.Unlock()
 				if req.FailurePolicy == core.FailurePolicyFailFast {
 					cancel(errGoalFailFast)
 				}
-				outcomes[idx] = childOutcome{capName: sel.Capability, err: hRecErr, handoff: handoff}
+				outcomes[idx] = childOutcome{capName: sel.Capability, err: hRecErr}
 				return
 			}
 			ev := events.NewEvent(events.HandoffRecorded, wfID, "", map[string]any{
@@ -374,125 +466,57 @@ func (e *Executor) runGoal(
 			ev.ID, ev.RunID = core.NewID(), parentRunID
 			e.publishEvent(ctx, ev)
 
-			// Snapshot pinned AgentVersion and its SkillVersions into the child run.
-			av, err := e.store.GetAgentVersion(ctx, sel.AgentID, sel.Version)
+			specialist := specialists[sel.AgentID]
+			agent, pinnedSkills := specialist.agent, specialist.skills
 			var out map[string]any
-			if err == nil {
-				agRec := store.AgentRecord{
-					ID: av.Spec.ID, Name: av.Spec.Name, Description: av.Spec.Description,
-					Role: av.Spec.Role, SystemPrompt: av.Spec.SystemPrompt,
-					Model: av.Spec.Model, Provider: av.Spec.Provider,
-					Config: map[string]any{
-						"version":         av.Version,
-						"capabilities":    av.Spec.Capabilities,
-						"credentialScope": av.Spec.CredentialScope,
-						"skillRefs":       av.Spec.SkillRefs,
-						"tools":           nil,
-					},
+			var err error
+			childWfRec := store.WorkflowRecord{ID: wfID, Name: agent.Name, Status: "RUNNING", RunID: childRunID, CreatedAt: now, StartedAt: &now}
+			childTask := core.NewTask("task", wfID, agent.Name, agent.Description, map[string]any{"prompt": req.Goal, "capability": sel.Capability}, nil).WithAgentID(agent.ID)
+			childTask.RunID = childRunID
+			childTaskRec := store.TaskToRecord(wfID, childTask)
+			childDef := store.Definition{
+				RequestedBy: actor,
+				RunInput:    runInput,
+				Skills:      pinnedSkills,
+				Workflow:    childWfRec,
+				Tasks:       []store.TaskRecord{childTaskRec},
+				Agents:      []store.AgentRecord{agent},
+			}
+			if cErr := e.store.CreateRun(ctx, store.RunRecord{
+				ID: childRunID, WorkflowID: wfID, ParentID: parentRunID, Status: store.RunQueued, CreatedAt: now, Definition: childDef,
+			}, []store.TaskRecord{childTaskRec}, nil); cErr != nil {
+				err = cErr
+			} else if finalized, claimErr := e.claimRun(ctx, childWfRec, []store.TaskRecord{childTaskRec}, actor); claimErr != nil {
+				err = claimErr
+				if !finalized {
+					err = e.finishCoordinatedRun(ctx, childWfRec, claimErr)
 				}
-				var pinnedSkills []store.SkillVersion
-				for _, ref := range av.Spec.SkillRefs {
-					sv, sErr := e.store.GetSkillVersion(ctx, ref.ID, ref.Version)
-					if sErr != nil {
-						err = sErr
-						break
-					}
-					pinnedSkills = append(pinnedSkills, sv)
-				}
-				if err == nil {
-					childWfRec := store.WorkflowRecord{ID: wfID, Name: av.Spec.Name, Status: "RUNNING", RunID: childRunID, CreatedAt: now, StartedAt: &now}
-					childTask := core.NewTask("task", wfID, av.Spec.Name, av.Spec.Description, map[string]any{"prompt": req.Goal, "capability": sel.Capability}, nil).WithAgentID(av.ID)
-					childTask.RunID = childRunID
-					childTaskRec := store.TaskToRecord(wfID, childTask)
-					childDef := store.Definition{
-						RequestedBy: actor,
-						RunInput:    runInput,
-						Skills:      pinnedSkills,
-						Workflow:    childWfRec,
-						Tasks:       []store.TaskRecord{childTaskRec},
-						Agents:      []store.AgentRecord{agRec},
-					}
-					if cErr := e.store.CreateRun(ctx, store.RunRecord{
-						ID: childRunID, WorkflowID: wfID, ParentID: parentRunID, Status: store.RunQueued, CreatedAt: now, Definition: childDef,
-					}, []store.TaskRecord{childTaskRec}, nil); cErr != nil {
-						err = cErr
-					} else if sErr := e.claimRun(ctx, childWfRec, []store.TaskRecord{childTaskRec}, actor); sErr != nil {
-						err = sErr
-					} else if req.MaxTokens > 0 && func() bool {
-						mu.Lock()
-						defer mu.Unlock()
-						return totalTokens >= req.MaxTokens
-					}() {
-						err = store.ErrBudgetExhausted
-					} else {
-						childExecCtx := NewExecutionContext(wfID, core.NewArtifactRegistry(), e.memoryRegistry, e.toolRegistry, e.toolPolicy)
-						childExecCtx.requestedBy = actor
-						childExecCtx.rootRunID = parentRunID
-						childExecCtx.runInput = runInput
-						if len(pinnedSkills) > 0 {
-							childExecCtx.pinnedSkills = make(map[string]store.SkillVersion, len(pinnedSkills))
-							for _, sv := range pinnedSkills {
-								childExecCtx.pinnedSkills[fmt.Sprintf("%s@%d", sv.ID, sv.Version)] = sv
-								if _, exists := childExecCtx.pinnedSkills[sv.ID]; !exists {
-									childExecCtx.pinnedSkills[sv.ID] = sv
-								}
-							}
+			} else {
+				childExecCtx := NewExecutionContext(wfID, core.NewArtifactRegistry(), e.memoryRegistry, e.toolRegistry, e.toolPolicy)
+				childExecCtx.requestedBy = actor
+				childExecCtx.rootRunID = parentRunID
+				childExecCtx.runInput = runInput
+				childExecCtx.goalBudget = goalBudget
+				if len(pinnedSkills) > 0 {
+					childExecCtx.pinnedSkills = make(map[string]store.SkillVersion, len(pinnedSkills))
+					for _, sv := range pinnedSkills {
+						childExecCtx.pinnedSkills[fmt.Sprintf("%s@%d", sv.ID, sv.Version)] = sv
+						if _, exists := childExecCtx.pinnedSkills[sv.ID]; !exists {
+							childExecCtx.pinnedSkills[sv.ID] = sv
 						}
-						if err = configureRunAgents(childExecCtx, childDef); err == nil {
-							childWf := store.RecordToWorkflow(childWfRec, []store.TaskRecord{childTaskRec})
-							childWf.RunID = childRunID
-							loadedTask, _ := childWf.GetTask("task")
-							loadedTask.RunID = childRunID
-							err = e.runTask(ctx, childExecCtx, childExecCtx.Artifacts.View(wfID, childRunID), childWf, loadedTask)
-							if err == nil {
-								out = loadedTask.GetOutput()
-							}
-						}
-						// Enforce optional per-goal MaxTokens cap before finalizing the child run.
-						if err == nil && req.MaxTokens > 0 {
-							if usageEvents, uErr := e.store.ReadTrace(context.Background(), childRunID, "", 0, true); uErr == nil {
-								var used int64
-								for _, ue := range usageEvents {
-									switch v := ue.Payload["total_tokens"].(type) {
-									case float64:
-										used += int64(v)
-									case int:
-										used += int64(v)
-									case int64:
-										used += v
-									}
-								}
-								mu.Lock()
-								totalTokens += used
-								over := totalTokens > req.MaxTokens
-								mu.Unlock()
-								if over {
-									err = store.ErrBudgetExhausted
-								}
-							}
-						}
-						// Record child run terminal state.
-						finAt := time.Now().UTC()
-						childWfRec.FinishedAt = &finAt
-						childStatus, childMsg := store.RunCompleted, ""
-						if err != nil {
-							childMsg = observer.RedactString(err.Error())
-							if errors.Is(err, context.Canceled) {
-								childStatus = store.RunCanceled
-							} else {
-								childStatus = store.RunFailed
-							}
-							childWfRec.Status = "FAILED"
-						} else {
-							childWfRec.Status = "COMPLETED"
-						}
-						pCtx, pStop := persistenceContext(ctx)
-						if fErr := e.store.FinishRun(pCtx, childWfRec, childStatus, childMsg); fErr != nil {
-							slog.Error("finish coordination child run", "parent_run_id", parentRunID, "child_run_id", childRunID, "error", fErr)
-						}
-						pStop()
 					}
 				}
+				if err = configureRunAgents(childExecCtx, childDef); err == nil {
+					childWf := store.RecordToWorkflow(childWfRec, []store.TaskRecord{childTaskRec})
+					childWf.RunID = childRunID
+					loadedTask, _ := childWf.GetTask("task")
+					loadedTask.RunID = childRunID
+					err = e.runTask(ctx, childExecCtx, childExecCtx.Artifacts.View(wfID, childRunID), childWf, loadedTask)
+					if err == nil {
+						out = loadedTask.GetOutput()
+					}
+				}
+				err = e.finishCoordinatedRun(ctx, childWfRec, err)
 			}
 
 			hStatus, hErr := store.HandoffCompleted, ""
@@ -503,12 +527,6 @@ func (e *Executor) runGoal(
 				} else {
 					hStatus = store.HandoffFailed
 				}
-				mu.Lock()
-				partialFail = true
-				if firstErr == nil {
-					firstErr = err
-				}
-				mu.Unlock()
 				if req.FailurePolicy == core.FailurePolicyFailFast {
 					cancel(errGoalFailFast)
 				}
@@ -516,10 +534,13 @@ func (e *Executor) runGoal(
 			pCtx, pStop := persistenceContext(ctx)
 			if uErr := e.store.UpdateHandoff(pCtx, handoff.ID, hStatus, out, hErr); uErr != nil {
 				slog.Error("update coordination handoff", "handoff_id", handoff.ID, "error", uErr)
+				err = errors.Join(err, fmt.Errorf("persist coordination handoff: %w", uErr))
+				if req.FailurePolicy == core.FailurePolicyFailFast {
+					cancel(errGoalFailFast)
+				}
 			}
 			pStop()
-			handoff.Status, handoff.Output, handoff.Error = hStatus, out, hErr
-			outcomes[idx] = childOutcome{capName: sel.Capability, output: out, err: err, handoff: handoff}
+			outcomes[idx] = childOutcome{capName: sel.Capability, output: out, err: err}
 		}(i, sel)
 	}
 	wg.Wait()
@@ -531,6 +552,10 @@ func (e *Executor) runGoal(
 			merged[o.capName] = o.output
 			successCount++
 		} else {
+			partialFail = true
+			if firstErr == nil {
+				firstErr = o.err
+			}
 			merged[o.capName] = map[string]any{"error": observer.RedactString(o.err.Error())}
 		}
 	}
@@ -557,6 +582,9 @@ func (e *Executor) runGoal(
 		parentStatus, wfStatus, parentMsg = store.RunFailed, "FAILED", observer.RedactString(firstErr.Error())
 	case successCount == 0:
 		parentStatus, wfStatus, parentMsg = store.RunFailed, "FAILED", "all delegated specialists failed"
+		if firstErr != nil {
+			parentMsg += ": " + observer.RedactString(firstErr.Error())
+		}
 	}
 
 	rawMerged, _ := json.Marshal(map[string]any{"merged": merged, "partialFailure": partialFail, "missingCapabilities": missing})
@@ -584,4 +612,24 @@ func (e *Executor) runGoal(
 	if fErr := e.store.FinishRun(pCtx, parentWf, parentStatus, parentMsg); fErr != nil {
 		slog.Error("finish coordinator run", "parent_run_id", parentRunID, "error", fErr)
 	}
+}
+
+func (e *Executor) finishCoordinatedRun(ctx context.Context, workflow store.WorkflowRecord, outcome error) error {
+	finished := time.Now().UTC()
+	workflow.FinishedAt = &finished
+	workflow.Status = "COMPLETED"
+	status, message := store.RunCompleted, ""
+	if outcome != nil {
+		workflow.Status = "FAILED"
+		status, message = store.RunFailed, observer.RedactString(outcome.Error())
+		if errors.Is(outcome, context.Canceled) {
+			status = store.RunCanceled
+		}
+	}
+	persist, stop := persistenceContext(ctx)
+	defer stop()
+	if err := e.store.FinishRun(persist, workflow, status, message); err != nil {
+		return errors.Join(outcome, fmt.Errorf("finish coordinated run %s: %w", workflow.RunID, err))
+	}
+	return outcome
 }

@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -80,7 +79,7 @@ func TestDomainMemoryAPIScopesConflictsRBACAndTwoTenants(t *testing.T) {
 	doCall(hB, "owner-b", "GET", "/api/v1/memories/"+created.ID, "", 404)
 
 	// 5. Retention prune and explicit delete.
-	doCall(hA, bMem.Key, "POST", "/api/v1/memories", fmt.Sprintf(`{"scope":"workspace","kind":"contact","key":"ttl:1","data":{"e":"a@b.test"},"ttlSeconds":1}`), 201)
+	doCall(hA, bMem.Key, "POST", "/api/v1/memories", `{"scope":"workspace","kind":"contact","key":"ttl:1","data":{"e":"a@b.test"},"ttlSeconds":1}`, 201)
 	time.Sleep(1050 * time.Millisecond)
 	pr := doCall(hA, "owner-a", "POST", "/api/v1/memories/prune", "", 200)
 	if !strings.Contains(pr.Body.String(), `"deleted":1`) {

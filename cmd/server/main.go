@@ -41,12 +41,16 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("bind HTTP listener: %w", err)
 	}
-	defer listener.Close()
+	defer func() {
+		_ = listener.Close()
+	}()
 	service, err := openService(cfg)
 	if err != nil {
 		return err
 	}
-	defer service.close(context.Background())
+	defer func() {
+		_ = service.close(context.Background())
+	}()
 
 	httpServer := &http.Server{
 		Addr:         net.JoinHostPort(cfg.Server.Host, strings.TrimPrefix(cfg.Server.Port, ":")),

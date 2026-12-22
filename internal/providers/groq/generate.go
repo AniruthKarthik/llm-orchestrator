@@ -27,7 +27,9 @@ func (p *GroqProvider) Generate(
 	}
 
 	// Always close the body
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != 200 {
 		return nil, providers.GenerationError(p.Name(), resp)
@@ -39,8 +41,5 @@ func (p *GroqProvider) Generate(
 		return nil, providers.DecodeFailure(ctx, fmt.Errorf("failed to decode groq response: %w", err))
 	}
 
-	if len(groqResp.Choices) == 0 {
-		return nil, providers.GenerationError(p.Name(), resp)
-	}
 	return providers.TextResult(p.Name(), mapGenerateResponse(groqResp))
 }

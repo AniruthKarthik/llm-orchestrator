@@ -24,10 +24,8 @@ func NewEvent(
 	payload map[string]any,
 ) Event {
 	payloadCopy := make(map[string]any)
-	if payload != nil {
-		for k, v := range payload {
-			payloadCopy[k] = v
-		}
+	for k, v := range payload {
+		payloadCopy[k] = v
 	}
 
 	return Event{

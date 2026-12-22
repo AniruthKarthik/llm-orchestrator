@@ -463,7 +463,7 @@ func (s *Server) handleGetCompose(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Write(data)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleUpdateCompose(w http.ResponseWriter, r *http.Request) {
@@ -493,7 +493,9 @@ func writeComposeFile(path, content string) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer func() {
+		_ = os.Remove(f.Name())
+	}()
 	_, writeErr := f.WriteString(content)
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err

@@ -133,7 +133,7 @@ func (s *Server) handleWorkerClaim(w http.ResponseWriter, r *http.Request) {
 		"scratchScope":   assignment.ScratchScope,
 		"deadline":       assignment.Deadline,
 		"input":          assignment.Input,
-		"maxOutputBytes": worker.MaxOutputBytes,
+		"maxOutputBytes": assignment.OutputLimit(worker.MaxOutputBytes),
 	})
 }
 
@@ -172,4 +172,3 @@ func (s *Server) handleWorkerResult(w http.ResponseWriter, r *http.Request) {
 		"duplicate": duplicate,
 	})
 }
-

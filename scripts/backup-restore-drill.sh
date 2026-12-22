@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Verifies backup/restore of a migrated orchestrator PostgreSQL database.
+# Verifies a backup of all migrated workspace schemas in one database.
 # Usage:
 #   SOURCE_DB_URL=postgres://... TARGET_DB_URL=postgres://... ./scripts/backup-restore-drill.sh
+# Quiesce the source and provide an empty, disposable target database.
 # Requires pg_dump, pg_restore, and psql on PATH.
 
 : "${SOURCE_DB_URL:?SOURCE_DB_URL is required}"
@@ -11,32 +12,69 @@ set -euo pipefail
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-
 dump_file="$tmp/orchestrator.dump"
-expected_version="${EXPECTED_MIGRATION_VERSION:-36}"
+expected_version="${EXPECTED_MIGRATION_VERSION:-42}"
 
-echo "Backing up source database..."
-pg_dump --format=custom --no-owner --no-privileges --file="$dump_file" "$SOURCE_DB_URL"
-test -s "$dump_file"
+query() {
+    local dsn=$1
+    shift
+    psql -X -w --dbname="$dsn" -At -v ON_ERROR_STOP=1 "$@"
+}
 
-echo "Restoring into target database..."
-pg_restore --clean --if-exists --no-owner --no-privileges --dbname="$TARGET_DB_URL" "$dump_file"
+check_migrations() {
+    local dsn=$1 label=$2 versions
+    versions=$(query "$dsn" -v "version=$expected_version" <<'SQL'
+SELECT format('SELECT count(*) = 1 AND bool_and(version = %L::bigint AND NOT dirty) FROM %I.schema_migrations',
+              :'version', schemaname)
+FROM pg_catalog.pg_tables
+WHERE tablename = 'schema_migrations'
+\gexec
+SQL
+)
+    if [[ -z "$versions" ]] || grep -qv '^t$' <<< "$versions"; then
+        echo "$label must have migrated workspace schemas, each at version ${expected_version}:clean" >&2
+        exit 1
+    fi
+}
 
-echo "Checking schema migration version and row counts..."
-version_line=$(psql "$TARGET_DB_URL" -Atc "SELECT version || ':' || CASE WHEN dirty THEN 'dirty' ELSE 'clean' END FROM schema_migrations;")
-if [[ "$version_line" != "${expected_version}:clean" ]]; then
-    echo "Unexpected restored migration state: $version_line (expected ${expected_version}:clean)" >&2
+snapshot_counts() {
+    query "$1" <<'SQL'
+SELECT format('SELECT json_build_array(%L, %L, count(*)) FROM %I.%I',
+              schemaname, tablename, schemaname, tablename)
+FROM pg_catalog.pg_tables AS tables
+WHERE EXISTS (
+    SELECT FROM pg_catalog.pg_tables AS migrations
+    WHERE migrations.schemaname = tables.schemaname
+      AND migrations.tablename = 'schema_migrations'
+)
+ORDER BY schemaname COLLATE "C", tablename COLLATE "C"
+\gexec
+SQL
+}
+
+check_migrations "$SOURCE_DB_URL" Source
+target_empty=$(query "$TARGET_DB_URL" -c "
+    SELECT NOT EXISTS (
+        SELECT FROM pg_catalog.pg_namespace
+        WHERE nspname NOT IN ('public', 'information_schema') AND nspname !~ '^pg_'
+    ) AND NOT EXISTS (
+        SELECT FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace
+    );")
+if [[ "$target_empty" != t ]]; then
+    echo "Restore target must be an empty, disposable database" >&2
     exit 1
 fi
 
-for table in workspace_binding workflows execution_runs execution_approvals action_effects files file_versions workspace_budget external_workers worker_assignments skill_versions skill_heads agent_versions agent_heads tool_actions coordination_handoffs model_connections connector_grants channel_identities channel_deliveries domain_memories schedules schedule_deliveries event_triggers trigger_deliveries knowledge_documents knowledge_chunks template_versions template_heads template_instances published_apps app_releases app_runs voice_sessions; do
-    src_count=$(psql "$SOURCE_DB_URL" -Atc "SELECT count(*) FROM $table;")
-    dst_count=$(psql "$TARGET_DB_URL" -Atc "SELECT count(*) FROM $table;")
-    if [[ "$src_count" != "$dst_count" ]]; then
-        echo "Row count mismatch for $table: source=$src_count target=$dst_count" >&2
-        exit 1
-    fi
-    echo "  $table: $dst_count rows verified"
-done
+echo "Backing up source database..."
+snapshot_counts "$SOURCE_DB_URL" > "$tmp/source-counts.jsonl"
+pg_dump -w --format=custom --no-owner --no-privileges --file="$dump_file" --dbname="$SOURCE_DB_URL"
+test -s "$dump_file"
 
+echo "Restoring into target database..."
+pg_restore -w --single-transaction --exit-on-error --no-owner --no-privileges --dbname="$TARGET_DB_URL" "$dump_file"
+
+echo "Checking clean migration versions and per-schema table counts..."
+check_migrations "$TARGET_DB_URL" Target
+snapshot_counts "$TARGET_DB_URL" > "$tmp/target-counts.jsonl"
+diff -u "$tmp/source-counts.jsonl" "$tmp/target-counts.jsonl"
 echo "Backup/restore drill succeeded."

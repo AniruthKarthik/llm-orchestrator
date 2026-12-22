@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
@@ -18,19 +17,18 @@ func (s *Server) handleKnowledgeDocuments(w http.ResponseWriter, r *http.Request
 
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		docs, err := s.store.ListKnowledgeDocuments(ctx, r.URL.Query().Get("sourceType"))
+		var access []store.KnowledgeQuery
+		if role != "owner" {
+			access = append(access, store.KnowledgeQuery{
+				MemberID: actor, Role: role, IncludeStale: r.URL.Query().Get("includeStale") == "true",
+			})
+		}
+		docs, err := s.store.ListKnowledgeDocuments(ctx, r.URL.Query().Get("sourceType"), access...)
 		if err != nil {
 			s.writeStoreError(w, err)
 			return
 		}
-		includeStale := r.URL.Query().Get("includeStale") == "true"
-		out := []store.KnowledgeDocument{}
-		for _, doc := range docs {
-			if role == "owner" || store.KnowledgeAuthorized(doc, actor, role, includeStale) {
-				out = append(out, doc)
-			}
-		}
-		writeJSON(w, http.StatusOK, out)
+		writeJSON(w, http.StatusOK, docs)
 
 	case http.MethodPost:
 		var body struct {
@@ -106,27 +104,12 @@ func (s *Server) handleKnowledgeDocumentByID(w http.ResponseWriter, r *http.Requ
 
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		doc, err := s.store.GetKnowledgeDocument(ctx, id)
+		doc, err := s.store.GetKnowledgeDocument(ctx, id, store.KnowledgeQuery{
+			MemberID: actor, Role: role, IncludeStale: role == "owner",
+		})
 		if err != nil {
 			s.writeStoreError(w, err)
 			return
-		}
-		if !store.KnowledgeAuthorized(doc, actor, role, role == "owner") {
-			writeError(w, http.StatusForbidden, "not authorized to view this knowledge document")
-			return
-		}
-		if doc.ConnectorID != "" {
-			if g, gErr := s.store.GetConnectorGrant(ctx, doc.ConnectorID); gErr != nil {
-				if role != "owner" {
-					writeError(w, http.StatusForbidden, "source connector grant revoked or unavailable")
-					return
-				}
-			} else if st := store.ComputeConnectorStatus(g, time.Now().UTC()); st == store.ConnectorRevoked || st == store.ConnectorExpired || st == store.ConnectorPending {
-				if role != "owner" {
-					writeError(w, http.StatusForbidden, "source connector grant revoked or unavailable")
-					return
-				}
-			}
 		}
 		writeJSON(w, http.StatusOK, doc)
 	case http.MethodDelete:

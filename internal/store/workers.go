@@ -67,6 +67,23 @@ type WorkerAssignment struct {
 	FinishedAt   *time.Time     `json:"finishedAt,omitempty"`
 }
 
+func (a WorkerAssignment) OutputLimit(workerLimit int) int {
+	if a.ActionType != "sandbox.run" || a.WorkerID == "" {
+		return workerLimit
+	}
+	var requested int
+	switch raw := a.Input["maxOutputBytes"].(type) {
+	case int:
+		requested = raw
+	case float64:
+		requested = int(raw)
+	}
+	if requested <= 0 {
+		return workerLimit
+	}
+	return min(workerLimit, requested)
+}
+
 type WorkerStore interface {
 	RegisterExternalWorker(context.Context, ExternalWorker) error
 	GetExternalWorker(context.Context, string) (ExternalWorker, error)
@@ -224,7 +241,7 @@ func (m *MemoryStore) RevokeExternalWorker(ctx context.Context, id string) error
 	w.RevokedAt = &now
 	m.workers[id] = w
 	for aid, a := range m.assignments {
-		if a.WorkerID == id && a.Status == AssignmentClaimed {
+		if a.WorkerID == id && (a.Status == AssignmentClaimed || a.Status == AssignmentQueued) {
 			a.Status = AssignmentCanceled
 			a.Error = "assigned worker revoked"
 			a.LeaseEpoch++
@@ -250,6 +267,15 @@ func (m *MemoryStore) EnqueueAssignment(ctx context.Context, a WorkerAssignment)
 	if _, exists := m.assignments[a.ID]; exists {
 		return WorkerAssignment{}, ErrConflict
 	}
+	if a.WorkerID != "" {
+		w, ok := m.workers[a.WorkerID]
+		if !ok {
+			return WorkerAssignment{}, ErrNotFound
+		}
+		if err := validateTargetWorker(w, a); err != nil {
+			return WorkerAssignment{}, err
+		}
+	}
 	a.Status = AssignmentQueued
 	a.LeaseEpoch = 0
 	a.CreatedAt = time.Now().UTC()
@@ -258,6 +284,17 @@ func (m *MemoryStore) EnqueueAssignment(ctx context.Context, a WorkerAssignment)
 	}
 	m.assignments[a.ID] = cloneAssignment(a)
 	return cloneAssignment(a), nil
+}
+
+func validateTargetWorker(w ExternalWorker, a WorkerAssignment) error {
+	if w.Revoked {
+		return ErrWorkerRevoked
+	}
+	if w.ActionType != a.ActionType || !WorkerDestinationAllowed(a.Destination, w.AllowedDestinations) ||
+		time.Until(a.Deadline) > time.Duration(w.MaxTimeoutMs)*time.Millisecond {
+		return fmt.Errorf("%w: assignment exceeds selected worker scope", ErrInvalid)
+	}
+	return nil
 }
 
 // WorkerDestinationAllowed applies the same allowlist before enqueue and claim.
@@ -318,7 +355,7 @@ func (m *MemoryStore) ClaimNextAssignment(ctx context.Context, workerID string) 
 	now := time.Now().UTC()
 	var ids []string
 	for id, a := range m.assignments {
-		if a.ActionType == w.ActionType && a.Status == AssignmentQueued {
+		if a.ActionType == w.ActionType && a.Status == AssignmentQueued && (a.WorkerID == "" || a.WorkerID == workerID) {
 			if !now.Before(a.Deadline) {
 				a.Status = AssignmentExpired
 				a.FinishedAt = &now
@@ -363,15 +400,15 @@ func (m *MemoryStore) SubmitAssignmentResult(ctx context.Context, id, workerID s
 	if w.Revoked {
 		return WorkerAssignment{}, false, ErrWorkerRevoked
 	}
-	if _, err := validateAssignmentOutput(status, output, w.MaxOutputBytes); err != nil {
-		return WorkerAssignment{}, false, err
-	}
 	a, ok := m.assignments[id]
 	if !ok {
 		return WorkerAssignment{}, false, ErrNotFound
 	}
 	if a.WorkerID != workerID || a.LeaseEpoch != leaseEpoch {
 		return WorkerAssignment{}, false, fmt.Errorf("%w: stale or unauthorized assignment lease", ErrConflict)
+	}
+	if _, err := validateAssignmentOutput(status, output, a.OutputLimit(w.MaxOutputBytes)); err != nil {
+		return WorkerAssignment{}, false, err
 	}
 	if a.Status == AssignmentSucceeded || a.Status == AssignmentFailed {
 		return cloneAssignment(a), true, nil
@@ -545,7 +582,7 @@ func (s *PostgresStore) RevokeExternalWorker(ctx context.Context, id string) (st
 		}
 		_, err = tx.Exec(ctx, `UPDATE worker_assignments
 			SET status='CANCELED', error='assigned worker revoked', lease_epoch=lease_epoch+1, finished_at=$2
-			WHERE worker_id=$1 AND status='CLAIMED'`, id, now)
+			WHERE worker_id=$1 AND status IN ('QUEUED','CLAIMED')`, id, now)
 		return err
 	})
 }
@@ -565,12 +602,21 @@ func (s *PostgresStore) EnqueueAssignment(ctx context.Context, a WorkerAssignmen
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	err = s.writeTx(ctx, func(tx pgx.Tx) error {
+		if a.WorkerID != "" {
+			w, err := scanWorker(tx.QueryRow(ctx, "SELECT "+workerColumns+" FROM external_workers WHERE id=$1 FOR SHARE", a.WorkerID))
+			if err != nil {
+				return err
+			}
+			if err := validateTargetWorker(w, a); err != nil {
+				return err
+			}
+		}
 		var scanErr error
 		out, scanErr = scanAssignment(tx.QueryRow(ctx, `INSERT INTO worker_assignments
-			(id, action_type, run_id, workflow_id, task_id, lease_epoch, status, input, destination, scratch_scope, deadline, created_at)
-			VALUES ($1,$2,$3,$4,$5,0,'QUEUED',$6,$7,$8,$9,$10)
+			(id, action_type, run_id, workflow_id, task_id, lease_epoch, status, input, destination, scratch_scope, deadline, created_at, worker_id)
+			VALUES ($1,$2,$3,$4,$5,0,'QUEUED',$6,$7,$8,$9,$10,$11)
 			RETURNING `+assignmentColumns,
-			a.ID, a.ActionType, a.RunID, a.WorkflowID, a.TaskID, inRaw, a.Destination, a.ScratchScope, a.Deadline, time.Now().UTC()))
+			a.ID, a.ActionType, a.RunID, a.WorkflowID, a.TaskID, inRaw, a.Destination, a.ScratchScope, a.Deadline, time.Now().UTC(), a.WorkerID))
 		return scanErr
 	})
 	return out, err
@@ -596,8 +642,8 @@ func (s *PostgresStore) ClaimNextAssignment(ctx context.Context, workerID string
 		// Read only the queue's eligibility fields. Lock a candidate only
 		// when it is eligible for this worker's registration.
 		rows, err := tx.Query(ctx, `SELECT id,destination FROM worker_assignments
-			WHERE action_type=$1 AND status='QUEUED' AND deadline>$2 AND deadline<=$3`,
-			w.ActionType, now, now.Add(time.Duration(w.MaxTimeoutMs)*time.Millisecond))
+			WHERE action_type=$1 AND status='QUEUED' AND deadline>$2 AND deadline<=$3 AND worker_id IN ('',$4)`,
+			w.ActionType, now, now.Add(time.Duration(w.MaxTimeoutMs)*time.Millisecond), workerID)
 		if err != nil {
 			return err
 		}
@@ -623,7 +669,7 @@ func (s *PostgresStore) ClaimNextAssignment(ctx context.Context, workerID string
 			worker_id=$1, status='CLAIMED', lease_epoch=lease_epoch+1, claimed_at=$3
 			WHERE id = (
 				SELECT id FROM worker_assignments
-				WHERE action_type=$2 AND status='QUEUED' AND deadline>$3 AND id=ANY($4)
+				WHERE action_type=$2 AND status='QUEUED' AND deadline>$3 AND id=ANY($4) AND worker_id IN ('',$1)
 				ORDER BY created_at, id
 				FOR UPDATE SKIP LOCKED
 				LIMIT 1
@@ -645,17 +691,14 @@ func (s *PostgresStore) SubmitAssignmentResult(ctx context.Context, id, workerID
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	expired := false
 	err := s.writeTx(ctx, func(tx pgx.Tx) error {
-		w, err := scanWorker(tx.QueryRow(ctx, "SELECT "+workerColumns+" FROM external_workers WHERE id=$1", workerID))
+		w, err := scanWorker(tx.QueryRow(ctx, "SELECT "+workerColumns+" FROM external_workers WHERE id=$1 FOR SHARE", workerID))
 		if err != nil {
 			return err
 		}
 		if w.Revoked {
 			return ErrWorkerRevoked
-		}
-		rawOut, err := validateAssignmentOutput(status, output, w.MaxOutputBytes)
-		if err != nil {
-			return err
 		}
 		a, err := scanAssignment(tx.QueryRow(ctx, "SELECT "+assignmentColumns+" FROM worker_assignments WHERE id=$1 FOR UPDATE", id))
 		if err != nil {
@@ -663,6 +706,10 @@ func (s *PostgresStore) SubmitAssignmentResult(ctx context.Context, id, workerID
 		}
 		if a.WorkerID != workerID || a.LeaseEpoch != leaseEpoch {
 			return fmt.Errorf("%w: stale or unauthorized assignment lease", ErrConflict)
+		}
+		rawOut, err := validateAssignmentOutput(status, output, a.OutputLimit(w.MaxOutputBytes))
+		if err != nil {
+			return err
 		}
 		if a.Status == AssignmentSucceeded || a.Status == AssignmentFailed {
 			out, duplicate = a, true
@@ -673,8 +720,9 @@ func (s *PostgresStore) SubmitAssignmentResult(ctx context.Context, id, workerID
 		}
 		now := time.Now().UTC()
 		if !now.Before(a.Deadline) {
-			_, _ = tx.Exec(ctx, "UPDATE worker_assignments SET status='EXPIRED', finished_at=$2 WHERE id=$1", id, now)
-			return fmt.Errorf("%w: assignment deadline expired", ErrConflict)
+			_, err := tx.Exec(ctx, "UPDATE worker_assignments SET status='EXPIRED', finished_at=$2 WHERE id=$1", id, now)
+			expired = err == nil
+			return err
 		}
 		if status == AssignmentSucceeded {
 			errMsg = ""
@@ -687,6 +735,9 @@ func (s *PostgresStore) SubmitAssignmentResult(ctx context.Context, id, workerID
 			RETURNING `+assignmentColumns, id, status, rawOut, errMsg, now))
 		return err
 	})
+	if err == nil && expired {
+		return WorkerAssignment{}, false, fmt.Errorf("%w: assignment deadline expired", ErrConflict)
+	}
 	return out, duplicate, err
 }
 

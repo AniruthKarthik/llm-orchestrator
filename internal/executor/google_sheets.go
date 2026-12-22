@@ -89,7 +89,7 @@ func parseSheetsParams(input map[string]any, isWrite bool) (sheetsParams, error)
 		if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
 			return p, fmt.Errorf("%w: invalid sheets baseUrl", ErrNotApplied)
 		}
-		if u.String() != defaultSheetsBaseURL && !(u.Scheme == "http" && isLocalLoopback(u.Hostname())) {
+		if u.String() != defaultSheetsBaseURL && (u.Scheme != "http" || !isLocalLoopback(u.Hostname())) {
 			return p, fmt.Errorf("%w: sheets baseUrl override must be loopback HTTP or %s", ErrNotApplied, defaultSheetsBaseURL)
 		}
 		p.BaseURL = rawBase
@@ -327,7 +327,9 @@ func (w sheetsWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 		}
 		return nil, fmt.Errorf("sheets transport failure: %s", msg)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSheetsRespBytes+1))
 	if err != nil || len(raw) > maxSheetsRespBytes {
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "google_sheets", dest, "", "invalid or oversized sheets response")
@@ -398,4 +400,3 @@ func (w sheetsWorker) Execute(ctx context.Context, execCtx *ExecutionContext, ta
 	out["rowCount"] = len(params.Values)
 	return out, nil
 }
-

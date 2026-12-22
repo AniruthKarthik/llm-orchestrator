@@ -27,7 +27,7 @@ const (
 )
 
 var (
-	ErrEffectUncertain  = fmt.Errorf("%w: action outcome is uncertain and requires review", ErrConflict)
+	ErrEffectUncertain  = fmt.Errorf("%w: %w and requires review", ErrConflict, core.ErrActionOutcomeUncertain)
 	ErrApprovalExpired  = fmt.Errorf("%w: approval has expired", ErrConflict)
 	MaxResolutionReason = 512
 )
@@ -58,6 +58,7 @@ type ActionEffect struct {
 
 type ActionStore interface {
 	BeginActionEffect(context.Context, ActionEffect) (ActionEffect, bool, error)
+	CheckpointActionReference(ctx context.Context, effect ActionEffect, previous, reference string) error
 	FinishActionEffect(ctx context.Context, key, status, externalRef string, result map[string]any, errMsg string) (ActionEffect, error)
 	ResolveActionEffect(ctx context.Context, key, resolution, actor, externalRef, reason string) (ActionEffect, error)
 	GetActionEffect(ctx context.Context, key string) (ActionEffect, error)
@@ -162,6 +163,27 @@ func (m *MemoryStore) BeginActionEffect(ctx context.Context, effect ActionEffect
 	existing.UpdatedAt = now
 	m.effects[effect.IdempotencyKey] = cloneEffect(existing)
 	return cloneEffect(existing), true, nil
+}
+
+func (m *MemoryStore) CheckpointActionReference(ctx context.Context, effect ActionEffect, previous, reference string) error {
+	if len(reference) == 0 || len(reference) > 256 || strings.IndexFunc(reference, unicode.IsControl) >= 0 {
+		return ErrInvalid
+	}
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, found := m.effects[effect.IdempotencyKey]
+	if !found || current.ParamDigest != effect.ParamDigest || current.Attempts != effect.Attempts ||
+		(current.Status != EffectPending && current.Status != EffectUncertain) ||
+		(current.ExternalRef != previous && current.ExternalRef != reference) {
+		return ErrConflict
+	}
+	current.ExternalRef = reference
+	current.UpdatedAt = time.Now().UTC()
+	m.effects[effect.IdempotencyKey] = current
+	return nil
 }
 
 func (m *MemoryStore) FinishActionEffect(ctx context.Context, key, status, externalRef string, result map[string]any, errMsg string) (ActionEffect, error) {
@@ -371,6 +393,23 @@ func (s *PostgresStore) BeginActionEffect(ctx context.Context, effect ActionEffe
 	return out, proceed, err
 }
 
+func (s *PostgresStore) CheckpointActionReference(ctx context.Context, effect ActionEffect, previous, reference string) (storeErr error) {
+	defer func() { storeErr = classifyPostgresError(storeErr) }()
+	if len(reference) == 0 || len(reference) > 256 || strings.IndexFunc(reference, unicode.IsControl) >= 0 {
+		return ErrInvalid
+	}
+	return s.writeTx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE action_effects SET external_ref=$5, updated_at=now()
+			WHERE idempotency_key=$1 AND param_digest=$2 AND attempts=$3
+			AND status IN ('PENDING','UNCERTAIN') AND external_ref IN ($4,$5)`,
+			effect.IdempotencyKey, effect.ParamDigest, effect.Attempts, previous, reference)
+		if err == nil && tag.RowsAffected() == 0 {
+			return ErrConflict
+		}
+		return err
+	})
+}
+
 func (s *PostgresStore) FinishActionEffect(ctx context.Context, key, status, externalRef string, result map[string]any, errMsg string) (out ActionEffect, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	switch status {
@@ -496,4 +535,3 @@ func (s *PostgresStore) ListActionEffects(ctx context.Context, runID, status str
 	}
 	return result, rows.Err()
 }
-

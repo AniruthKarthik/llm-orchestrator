@@ -17,6 +17,7 @@ type ResponseError struct {
 	Provider string
 	Status   int
 	Delay    time.Duration
+	usage    TokenUsage
 }
 
 func (e *ResponseError) Error() string {
@@ -26,6 +27,8 @@ func (e *ResponseError) Error() string {
 	return fmt.Sprintf("%s returned HTTP %d", e.Provider, e.Status)
 }
 
+func (e *ResponseError) ReportedUsage() TokenUsage { return e.usage }
+
 func (e *ResponseError) Retryable() bool {
 	return e.Status == http.StatusTooManyRequests || e.Status == http.StatusRequestTimeout ||
 		e.Status >= http.StatusInternalServerError
@@ -33,8 +36,11 @@ func (e *ResponseError) Retryable() bool {
 
 // TextResult validates the text response expected by the current task interface.
 func TextResult(provider string, result *GenerateResponse) (*GenerateResponse, error) {
-	if result == nil || strings.TrimSpace(result.Content) == "" {
+	if result == nil {
 		return nil, &ResponseError{Provider: provider, Status: http.StatusOK}
+	}
+	if strings.TrimSpace(result.Content) == "" {
+		return nil, &ResponseError{Provider: provider, Status: http.StatusOK, usage: result.Usage}
 	}
 	return result, nil
 }

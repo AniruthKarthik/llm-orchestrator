@@ -102,7 +102,7 @@ func (p *ModelPool) RecordOutcome(connID string, err error) {
 		delete(p.health, connID)
 		return
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, ErrOutcomeUncertain) || errors.Is(err, core.ErrToolApprovalBlocked) {
 		return
 	}
 	if providers.CanRetry(err) || providers.CanFallback(err) {
@@ -498,7 +498,7 @@ func (e *Executor) executeRoutedAgent(
 			WithEventSink(e.publishEvent).
 			WithProviderResolver(staticProviderResolver{provider: prov}).
 			WithManagedProviders(false).
-			WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy}).
+			WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy, goal: execCtx.goalBudget}).
 			WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy).
 			WithToolInvoker(invoker)
 
@@ -511,7 +511,7 @@ func (e *Executor) executeRoutedAgent(
 			return out, nil
 		}
 		lastErr = err
-		if !providers.CanFallback(err) {
+		if errors.Is(err, ErrOutcomeUncertain) || errors.Is(err, core.ErrToolApprovalBlocked) || !providers.CanFallback(err) {
 			break
 		}
 	}

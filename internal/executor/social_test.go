@@ -148,3 +148,20 @@ func TestSocialCapabilitiesPaginationAttributionAndUnavailableRefusals(t *testin
 	}
 }
 
+func TestSocialRequiresExplicitGateway(t *testing.T) {
+	for _, platform := range SocialCapabilities() {
+		for _, base := range []string{"", "https://vendor.example", "http://127.0.0.1:8080?target=other"} {
+			_, err := parseSocialParams(map[string]any{
+				"platform": platform.Platform, "connectorId": "fixture", "baseUrl": base,
+			}, false)
+			if !errors.Is(err, ErrNotApplied) {
+				t.Errorf("%s accepted invalid gateway %q: %v", platform.Platform, base, err)
+			}
+		}
+		if _, err := parseSocialParams(map[string]any{
+			"platform": platform.Platform, "connectorId": "fixture", "baseUrl": "http://127.0.0.1:8080",
+		}, false); err != nil {
+			t.Errorf("%s rejected configured gateway: %v", platform.Platform, err)
+		}
+	}
+}

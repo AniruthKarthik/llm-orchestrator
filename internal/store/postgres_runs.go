@@ -42,6 +42,19 @@ func (s *PostgresStore) CreateRun(ctx context.Context, run RunRecord, tasks []Ta
 				return err
 			}
 		}
+		if admission := run.Admission.Trigger; admission != nil {
+			return admitPostgresTriggerRun(ctx, tx, run, *admission)
+		}
+		if admission := run.Admission.Schedule; admission != nil {
+			return admitPostgresScheduleRun(ctx, tx, run, *admission)
+		}
+		if admission := run.Admission.App; admission != nil {
+			return admitPostgresAppRun(ctx, tx, run, *admission)
+		}
+		if admission := run.Admission.Voice; admission != nil {
+			_, err := commitPostgresVoiceTransition(ctx, tx, *admission, run.ID, run.Definition.RequestedBy)
+			return err
+		}
 		return nil
 	})
 }

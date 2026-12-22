@@ -1,4 +1,4 @@
-.PHONY: help build build-backend build-ui test lint run run-dev smoke clean docker-build docker-push docker-run migrate-up migrate-down
+.PHONY: help build build-backend build-ui test test-media lint run run-dev smoke clean docker-build docker-push docker-run migrate-up migrate-down
 
 # Sensible defaults
 IMAGE ?= llm-orchestrator
@@ -25,6 +25,11 @@ build-ui: ## Build the React UI (output: ui/dist)
 
 test: ## Run all Go tests
 	go test -race -count=1 ./cmd/... ./internal/...
+
+test-media: ## Exercise PDF, OCR, and video tools with mandatory local prerequisites
+	@for tool in pdftotext pdftoppm tesseract ffprobe ffmpeg; do command -v "$$tool" >/dev/null || { echo "$$tool is required" >&2; exit 1; }; done
+	@tesseract --list-langs | grep -qx eng
+	TEST_REQUIRE_MEDIA=1 go test -race -count=1 -run 'TestM03Documents|TestM03Video|TestPDFOCRUsesBoundedRasterSize|TestMediaProcessBounds' ./internal/executor
 
 test-cover: ## Run tests and open coverage report
 	go test -race -coverprofile=coverage.out ./cmd/... ./internal/... && go tool cover -html=coverage.out

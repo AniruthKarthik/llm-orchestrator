@@ -105,7 +105,7 @@ func parseDocsBaseURL(raw, defaultURL string) (string, error) {
 	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" {
 		return "", fmt.Errorf("%w: invalid docs baseUrl", ErrNotApplied)
 	}
-	if u.String() != defaultURL && !(u.Scheme == "http" && isLocalLoopback(u.Hostname())) {
+	if u.String() != defaultURL && (u.Scheme != "http" || !isLocalLoopback(u.Hostname())) {
 		return "", fmt.Errorf("%w: docs baseUrl override must be loopback HTTP or %s", ErrNotApplied, defaultURL)
 	}
 	return raw, nil
@@ -281,7 +281,9 @@ func (w docsWorker) doJSON(ctx context.Context, execCtx *ExecutionContext, task 
 		}
 		return nil, fmt.Errorf("docs transport failure: %s", msg)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxDocsJSONBytes+1))
 	if err != nil || len(raw) > maxDocsJSONBytes {
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "google_docs", dest, "", "invalid or oversized docs response")
@@ -414,7 +416,9 @@ func (w docsWorker) execExport(ctx context.Context, execCtx *ExecutionContext, t
 	if err != nil {
 		return nil, fmt.Errorf("docs export transport failure: %s", strings.ReplaceAll(observer.RedactString(err.Error()), token, "[REDACTED]"))
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, store.MaxFileBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("docs export partial transfer: %w", err)

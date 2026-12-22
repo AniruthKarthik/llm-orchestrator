@@ -47,7 +47,8 @@ func parseMemoryWriteParams(input map[string]any, task *core.Task) (core.MemoryR
 	}
 	scopeID, _ := input["scopeId"].(string)
 	scopeID = strings.TrimSpace(scopeID)
-	if scope == core.MemoryScopeAgent {
+	switch scope {
+	case core.MemoryScopeAgent:
 		if scopeID == "" {
 			if aid, _ := input["agentId"].(string); strings.TrimSpace(aid) != "" {
 				scopeID = strings.TrimSpace(aid)
@@ -58,9 +59,9 @@ func parseMemoryWriteParams(input map[string]any, task *core.Task) (core.MemoryR
 		if scopeID == "" {
 			return core.MemoryRecord{}, 0, false, fmt.Errorf("%w: agent-scoped memory requires scopeId or agentId", ErrNotApplied)
 		}
-	} else if scope == core.MemoryScopeWorkspace {
+	case core.MemoryScopeWorkspace:
 		scopeID = ""
-	} else {
+	default:
 		return core.MemoryRecord{}, 0, false, fmt.Errorf("%w: invalid memory scope %q", ErrNotApplied, scope)
 	}
 	kind, _ := input["kind"].(string)

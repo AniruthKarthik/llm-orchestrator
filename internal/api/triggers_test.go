@@ -12,11 +12,13 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
 func signOrchTrigger(secret, ts, body string) string {
@@ -213,4 +215,115 @@ func TestEventTriggersOriginsDedupReplayRenewalAndFailures(t *testing.T) {
 	// 7. Paused trigger rejects deliveries with 403.
 	call(op.Key, "PUT", "/api/v1/triggers/trg-wh", `{"source":"webhook","workflowId":"wf-tr-ok","secretRef":"sec-wh","enabled":false}`, 200)
 	postEvent("/api/v1/triggers/trg-wh/events", map[string]string{"X-Orch-Timestamp": nowTS, "X-Orch-Signature": signOrchTrigger(whSecret, nowTS, body)}, body, 403)
+}
+
+type webhookRunStore struct {
+	store.Store
+	unavailable atomic.Bool
+}
+
+func (s *webhookRunStore) CreateRun(ctx context.Context, run store.RunRecord, tasks []store.TaskRecord, artifacts []store.ArtifactRecord) error {
+	if s.unavailable.Swap(false) {
+		return store.ErrUnavailable
+	}
+	return s.Store.CreateRun(ctx, run, tasks, artifacts)
+}
+
+func TestWebhookRetryRecoversAdmission(t *testing.T) {
+	db := store.NewMemoryStore()
+	backend := &webhookRunStore{Store: db}
+	server := newTestServer(t, backend)
+	server.apiKey = "owner-key"
+	if err := server.EnableVault(testVaultKey(t)); err != nil {
+		t.Fatal(err)
+	}
+	handler := server.Routes()
+	call := func(method, path, body, key string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "http://example.test"+path, strings.NewReader(body))
+		if key != "" {
+			r.Header.Set("Authorization", "Bearer "+key)
+		} else {
+			ts := strconv.FormatInt(time.Now().Unix(), 10)
+			r.Header.Set("X-Orch-Timestamp", ts)
+			r.Header.Set("X-Orch-Signature", signOrchTrigger("fixture-secret", ts, body))
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s: got %d want %d: %s", method, path, w.Code, want, w.Body)
+		}
+		return w
+	}
+	member := call("POST", "/api/v1/members", `{"id":"hook-operator","role":"operator","kind":"user"}`, "owner-key", 201)
+	var op struct{ Key string }
+	if err := json.Unmarshal(member.Body.Bytes(), &op); err != nil {
+		t.Fatal(err)
+	}
+	call("POST", "/api/v1/workflows", `{"id":"hook-workflow","name":"Hook","tasks":[{"id":"output","name":"file.create","input":{"name":"out.txt","mediaType":"text/plain","content":"ok"}}]}`, "owner-key", 201)
+	call("PUT", "/api/v1/credentials/hook-secret", fmt.Sprintf(`{"scope":{"agentId":"connector:trigger:hook","provider":"webhook","action":"connector.client"},"secret":"fixture-secret","expiresAt":%q}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339)), "owner-key", 204)
+	call("POST", "/api/v1/triggers", `{"id":"hook","source":"webhook","workflowId":"hook-workflow","secretRef":"hook-secret","enabled":true,"cursor":"original"}`, op.Key, 201)
+
+	const path = "/api/v1/triggers/hook/events"
+	if _, err := db.PutEventTrigger(t.Context(), store.EventTrigger{
+		ID: "legacy", Source: "webhook", WorkflowID: "hook-workflow", SecretRef: "legacy-secret",
+		Enabled: true, CreatedBy: "owner",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	call("PUT", "/api/v1/credentials/legacy-secret", fmt.Sprintf(`{"scope":{"agentId":"connector:trigger:legacy","provider":"webhook","action":"connector.client"},"secret":"fixture-secret","expiresAt":%q}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339)), "owner-key", 204)
+	call("POST", "/api/v1/triggers/legacy/events", `{"deliveryId":"old-1"}`, "", 403)
+	call("PUT", "/api/v1/triggers/legacy", `{"source":"webhook","workflowId":"hook-workflow","secretRef":"legacy-secret","enabled":true,"createdBy":"owner"}`, op.Key, 200)
+	reEnrolled, err := db.GetEventTrigger(t.Context(), "legacy")
+	if err != nil || reEnrolled.ExecutionIdentity.MemberID != "hook-operator" || reEnrolled.CreatedBy != "owner" {
+		t.Fatalf("re-enrolled actor = %q, historical actor = %q, err = %v", reEnrolled.ExecutionIdentity.MemberID, reEnrolled.CreatedBy, err)
+	}
+	const event = `{"deliveryId":"delivery-1","cursor":"next"}`
+	backend.unavailable.Store(true)
+	call("POST", path, event, "", 503)
+	state, err := db.GetEventTrigger(t.Context(), "hook")
+	if err != nil || state.Cursor != "original" {
+		t.Errorf("cursor after failed admission = %q, err = %v", state.Cursor, err)
+	}
+	deliveries, err := db.ListTriggerDeliveries(t.Context(), "hook", "", 10)
+	if err != nil || len(deliveries) != 0 {
+		t.Errorf("deliveries after failed admission = %+v, err = %v", deliveries, err)
+	}
+
+	response := call("POST", path, event, "", 202)
+	var accepted struct{ RunID string }
+	if err := json.Unmarshal(response.Body.Bytes(), &accepted); err != nil || accepted.RunID == "" {
+		t.Fatalf("response = %s, err = %v", response.Body, err)
+	}
+	detail, err := db.GetRun(t.Context(), accepted.RunID)
+	if err != nil || detail.Definition.RequestedBy != "hook-operator" {
+		t.Fatalf("admitted sender = %q, err = %v", detail.Definition.RequestedBy, err)
+	}
+	state, err = db.GetEventTrigger(t.Context(), "hook")
+	if err != nil || state.Cursor != "next" {
+		t.Fatalf("committed cursor = %q, err = %v", state.Cursor, err)
+	}
+	duplicate := call("POST", path, event, "", 200)
+	if !strings.Contains(duplicate.Body.String(), accepted.RunID) {
+		t.Fatalf("duplicate response = %s, want run ID %s", duplicate.Body, accepted.RunID)
+	}
+	wait, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := server.executor.Wait(wait); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetMemberRole(t.Context(), "hook-operator", "reader"); err != nil {
+		t.Fatal(err)
+	}
+	call("POST", path, `{"deliveryId":"delivery-2","cursor":"discard"}`, "", 403)
+	deliveries, err = db.ListTriggerDeliveries(t.Context(), "hook", "", 10)
+	if err != nil || len(deliveries) != 1 || deliveries[0].RunID != accepted.RunID {
+		t.Fatalf("committed deliveries = %+v, err = %v", deliveries, err)
+	}
+	call("DELETE", "/api/v1/triggers/hook", "", "owner-key", 204)
+	call("POST", "/api/v1/triggers", `{"id":"hook","source":"webhook","workflowId":"hook-workflow","secretRef":"hook-secret","enabled":true}`, "owner-key", 201)
+	recreated := call("POST", path, event, "", 202)
+	if strings.Contains(recreated.Body.String(), accepted.RunID) {
+		t.Fatalf("recreated trigger reused run %s", accepted.RunID)
+	}
 }

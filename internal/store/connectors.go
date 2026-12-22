@@ -1,12 +1,16 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,37 +30,41 @@ const (
 )
 
 type ConnectorGrant struct {
-	ID              string     `json:"id"`
-	Provider        string     `json:"provider"`
-	GrantType       string     `json:"grantType"`
-	OwnerMemberID   string     `json:"ownerMemberId,omitempty"`
-	AccountLabel    string     `json:"accountLabel,omitempty"`
-	AuthURL         string     `json:"authUrl"`
-	TokenURL        string     `json:"tokenUrl"`
-	ClientID        string     `json:"clientId"`
-	ClientSecretRef string     `json:"clientSecretRef,omitempty"`
-	CredentialID    string     `json:"credentialId,omitempty"`
-	RequestedScopes []string   `json:"requestedScopes"`
-	GrantedScopes   []string   `json:"grantedScopes,omitempty"`
-	Status          string     `json:"status"`
-	HealthMessage   string     `json:"healthMessage,omitempty"`
-	ExpiresAt       *time.Time `json:"expiresAt,omitempty"`
-	LastRefreshedAt *time.Time `json:"lastRefreshedAt,omitempty"`
-	LastCheckedAt   *time.Time `json:"lastCheckedAt,omitempty"`
-	CreatedBy       string     `json:"createdBy,omitempty"`
-	CreatedAt       time.Time  `json:"createdAt"`
-	UpdatedAt       time.Time  `json:"updatedAt"`
+	ID               string            `json:"id"`
+	Provider         string            `json:"provider"`
+	GrantType        string            `json:"grantType"`
+	OwnerMemberID    string            `json:"ownerMemberId,omitempty"`
+	AccountLabel     string            `json:"accountLabel,omitempty"`
+	AuthURL          string            `json:"authUrl"`
+	TokenURL         string            `json:"tokenUrl"`
+	ClientID         string            `json:"clientId"`
+	ClientSecretRef  string            `json:"clientSecretRef,omitempty"`
+	CredentialID     string            `json:"credentialId,omitempty"`
+	RequestedScopes  []string          `json:"requestedScopes"`
+	GrantedScopes    []string          `json:"grantedScopes,omitempty"`
+	Status           string            `json:"status"`
+	HealthMessage    string            `json:"healthMessage,omitempty"`
+	ExpiresAt        *time.Time        `json:"expiresAt,omitempty"`
+	LastRefreshedAt  *time.Time        `json:"lastRefreshedAt,omitempty"`
+	LastCheckedAt    *time.Time        `json:"lastCheckedAt,omitempty"`
+	CreatedBy        string            `json:"createdBy,omitempty"`
+	CreatedAt        time.Time         `json:"createdAt"`
+	UpdatedAt        time.Time         `json:"updatedAt"`
+	MailDestinations map[string]string `json:"mailDestinations,omitempty"`
 }
 
 type ConnectorStore interface {
 	CreateConnectorGrant(context.Context, ConnectorGrant) (ConnectorGrant, error)
 	PutConnectorGrant(context.Context, ConnectorGrant) (ConnectorGrant, error)
+	UpdateConnectorGrant(context.Context, ConnectorGrant) (ConnectorGrant, error)
+	UpdateConnectorAuthorization(context.Context, ConnectorGrant, *CredentialRecord) (ConnectorGrant, error)
 	GetConnectorGrant(ctx context.Context, id string) (ConnectorGrant, error)
 	ListConnectorGrants(context.Context) ([]ConnectorGrant, error)
 	DeleteConnectorGrant(ctx context.Context, id string) error
 }
 
 func cloneConnectorGrant(g ConnectorGrant) ConnectorGrant {
+	g.MailDestinations = maps.Clone(g.MailDestinations)
 	g.RequestedScopes = append([]string(nil), g.RequestedScopes...)
 	g.GrantedScopes = append([]string(nil), g.GrantedScopes...)
 	g.ExpiresAt = copyTime(g.ExpiresAt)
@@ -105,6 +113,16 @@ func ValidateConnectorGrant(g *ConnectorGrant) error {
 	case "google_workspace", "slack", "discord", "whatsapp", "imap_smtp", "generic_oauth":
 	default:
 		return fmt.Errorf("%w: unsupported connector provider %q", ErrInvalid, g.Provider)
+	}
+	if len(g.MailDestinations) > 0 {
+		if g.Provider != "imap_smtp" {
+			return fmt.Errorf("%w: mailDestinations requires an imap_smtp connector", ErrInvalid)
+		}
+		bindings, err := NormalizeMailDestinations(g.MailDestinations)
+		if err != nil {
+			return err
+		}
+		g.MailDestinations = bindings
 	}
 	g.GrantType = strings.ToLower(strings.TrimSpace(g.GrantType))
 	switch g.GrantType {
@@ -161,12 +179,22 @@ func ValidateConnectorGrant(g *ConnectorGrant) error {
 }
 
 func (m *MemoryStore) PutConnectorGrant(ctx context.Context, g ConnectorGrant) (ConnectorGrant, error) {
-	return m.putConnectorGrant(ctx, g, false)
+	return m.putConnectorGrant(ctx, g, false, false, false, nil)
 }
 func (m *MemoryStore) CreateConnectorGrant(ctx context.Context, g ConnectorGrant) (ConnectorGrant, error) {
-	return m.putConnectorGrant(ctx, g, true)
+	return m.putConnectorGrant(ctx, g, true, false, false, nil)
 }
-func (m *MemoryStore) putConnectorGrant(ctx context.Context, g ConnectorGrant, createOnly bool) (ConnectorGrant, error) {
+func (m *MemoryStore) UpdateConnectorGrant(ctx context.Context, g ConnectorGrant) (ConnectorGrant, error) {
+	return m.putConnectorGrant(ctx, g, false, true, false, nil)
+}
+func (m *MemoryStore) UpdateConnectorAuthorization(ctx context.Context, g ConnectorGrant, credential *CredentialRecord) (ConnectorGrant, error) {
+	if (credential == nil && g.Status != ConnectorRevoked) ||
+		(credential != nil && (credential.ID == "" || credential.ID != g.CredentialID || len(credential.Ciphertext) == 0)) {
+		return ConnectorGrant{}, ErrInvalid
+	}
+	return m.putConnectorGrant(ctx, g, false, true, true, credential)
+}
+func (m *MemoryStore) putConnectorGrant(ctx context.Context, g ConnectorGrant, createOnly, requireCurrent, changeAuthorization bool, credential *CredentialRecord) (ConnectorGrant, error) {
 	if err := ValidateConnectorGrant(&g); err != nil {
 		return ConnectorGrant{}, err
 	}
@@ -176,7 +204,30 @@ func (m *MemoryStore) putConnectorGrant(ctx context.Context, g ConnectorGrant, c
 		return ConnectorGrant{}, err
 	}
 	now := time.Now().UTC()
-	if prev, ok := m.connectors[g.ID]; ok {
+	prev, exists := m.connectors[g.ID]
+	if requireCurrent && (!exists || !prev.UpdatedAt.Equal(g.UpdatedAt)) {
+		return ConnectorGrant{}, ErrConflict
+	}
+	if credential != nil {
+		_, credentialExists := m.credentials[credential.ID]
+		if (credential.ID == prev.CredentialID) != credentialExists {
+			return ConnectorGrant{}, ErrConflict
+		}
+		m.credentials[credential.ID] = bytes.Clone(credential.Ciphertext)
+	}
+	if changeAuthorization && (credential == nil || prev.CredentialID != credential.ID) {
+		shared := false
+		for id, connector := range m.connectors {
+			if id != g.ID && connector.CredentialID == prev.CredentialID {
+				shared = true
+				break
+			}
+		}
+		if !shared {
+			delete(m.credentials, prev.CredentialID)
+		}
+	}
+	if exists {
 		if createOnly {
 			return ConnectorGrant{}, ErrConflict
 		}
@@ -201,6 +252,9 @@ func (m *MemoryStore) GetConnectorGrant(ctx context.Context, id string) (Connect
 	g, ok := m.connectors[id]
 	if !ok {
 		return ConnectorGrant{}, ErrNotFound
+	}
+	if err := checkAppConnectorBinding(ctx, g); err != nil {
+		return ConnectorGrant{}, err
 	}
 	return cloneConnectorGrant(g), nil
 }
@@ -232,16 +286,16 @@ func (m *MemoryStore) DeleteConnectorGrant(ctx context.Context, id string) error
 	return nil
 }
 
-const connectorColumns = `id, provider, grant_type, owner_member_id, account_label, auth_url, token_url, client_id, client_secret_ref, credential_id, requested_scopes, granted_scopes, status, health_message, expires_at, last_refreshed_at, last_checked_at, created_by, created_at, updated_at`
+const connectorColumns = `id, provider, grant_type, owner_member_id, account_label, auth_url, token_url, client_id, client_secret_ref, credential_id, requested_scopes, granted_scopes, status, health_message, expires_at, last_refreshed_at, last_checked_at, created_by, created_at, updated_at, mail_destinations`
 
 func scanConnectorGrant(row pgx.Row) (ConnectorGrant, error) {
 	var g ConnectorGrant
-	var reqRaw, grRaw []byte
+	var reqRaw, grRaw, mailRaw []byte
 	if err := row.Scan(
 		&g.ID, &g.Provider, &g.GrantType, &g.OwnerMemberID, &g.AccountLabel,
 		&g.AuthURL, &g.TokenURL, &g.ClientID, &g.ClientSecretRef, &g.CredentialID,
 		&reqRaw, &grRaw, &g.Status, &g.HealthMessage, &g.ExpiresAt,
-		&g.LastRefreshedAt, &g.LastCheckedAt, &g.CreatedBy, &g.CreatedAt, &g.UpdatedAt,
+		&g.LastRefreshedAt, &g.LastCheckedAt, &g.CreatedBy, &g.CreatedAt, &g.UpdatedAt, &mailRaw,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ConnectorGrant{}, ErrNotFound
@@ -250,31 +304,81 @@ func scanConnectorGrant(row pgx.Row) (ConnectorGrant, error) {
 	}
 	_ = json.Unmarshal(reqRaw, &g.RequestedScopes)
 	_ = json.Unmarshal(grRaw, &g.GrantedScopes)
+	if len(mailRaw) > 0 {
+		if err := json.Unmarshal(mailRaw, &g.MailDestinations); err != nil {
+			return ConnectorGrant{}, err
+		}
+	}
 	return g, nil
 }
 
 func (s *PostgresStore) PutConnectorGrant(ctx context.Context, g ConnectorGrant) (ConnectorGrant, error) {
-	return s.putConnectorGrant(ctx, g, false)
+	return s.putConnectorGrant(ctx, g, false, false, false, nil)
 }
 func (s *PostgresStore) CreateConnectorGrant(ctx context.Context, g ConnectorGrant) (ConnectorGrant, error) {
-	return s.putConnectorGrant(ctx, g, true)
+	return s.putConnectorGrant(ctx, g, true, false, false, nil)
 }
-func (s *PostgresStore) putConnectorGrant(ctx context.Context, g ConnectorGrant, createOnly bool) (_ ConnectorGrant, storeErr error) {
+func (s *PostgresStore) UpdateConnectorGrant(ctx context.Context, g ConnectorGrant) (ConnectorGrant, error) {
+	return s.putConnectorGrant(ctx, g, false, true, false, nil)
+}
+func (s *PostgresStore) UpdateConnectorAuthorization(ctx context.Context, g ConnectorGrant, credential *CredentialRecord) (ConnectorGrant, error) {
+	if (credential == nil && g.Status != ConnectorRevoked) ||
+		(credential != nil && (credential.ID == "" || credential.ID != g.CredentialID || len(credential.Ciphertext) == 0)) {
+		return ConnectorGrant{}, ErrInvalid
+	}
+	return s.putConnectorGrant(ctx, g, false, true, true, credential)
+}
+func (s *PostgresStore) putConnectorGrant(ctx context.Context, g ConnectorGrant, createOnly, requireCurrent, changeAuthorization bool, credential *CredentialRecord) (_ ConnectorGrant, storeErr error) {
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	if err := ValidateConnectorGrant(&g); err != nil {
 		return ConnectorGrant{}, err
 	}
 	reqRaw, _ := json.Marshal(nonNilStrings(g.RequestedScopes))
 	grRaw, _ := json.Marshal(nonNilStrings(g.GrantedScopes))
+	var mailRaw []byte
+	if len(g.MailDestinations) > 0 {
+		var err error
+		mailRaw, err = json.Marshal(g.MailDestinations)
+		if err != nil {
+			return ConnectorGrant{}, err
+		}
+	}
 	now := time.Now().UTC()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var saved ConnectorGrant
 	err := s.writeTx(ctx, func(tx pgx.Tx) error {
+		var previousCredentialID string
+		if requireCurrent {
+			var updatedAt time.Time
+			err := tx.QueryRow(ctx, "SELECT updated_at,credential_id FROM connector_grants WHERE id=$1 FOR UPDATE", g.ID).Scan(&updatedAt, &previousCredentialID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrConflict
+			}
+			if err != nil {
+				return err
+			}
+			if !updatedAt.Equal(g.UpdatedAt) {
+				return ErrConflict
+			}
+		}
+		if credential != nil {
+			if credential.ID == previousCredentialID {
+				tag, err := tx.Exec(ctx, "UPDATE credentials SET ciphertext=$2 WHERE id=$1", credential.ID, credential.Ciphertext)
+				if err != nil {
+					return err
+				}
+				if tag.RowsAffected() != 1 {
+					return ErrConflict
+				}
+			} else if _, err := tx.Exec(ctx, "INSERT INTO credentials (id,ciphertext) VALUES ($1,$2)", credential.ID, credential.Ciphertext); err != nil {
+				return err
+			}
+		}
 		var err error
 		saved, err = scanConnectorGrant(tx.QueryRow(ctx, `INSERT INTO connector_grants
-			(id, provider, grant_type, owner_member_id, account_label, auth_url, token_url, client_id, client_secret_ref, credential_id, requested_scopes, granted_scopes, status, health_message, expires_at, last_refreshed_at, last_checked_at, created_by, created_at, updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,$19)
+			(id, provider, grant_type, owner_member_id, account_label, auth_url, token_url, client_id, client_secret_ref, credential_id, requested_scopes, granted_scopes, status, health_message, expires_at, last_refreshed_at, last_checked_at, created_by, created_at, updated_at, mail_destinations)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,$19,$21)
 			ON CONFLICT (id) DO UPDATE SET
 				provider=EXCLUDED.provider,
 				grant_type=EXCLUDED.grant_type,
@@ -292,15 +396,20 @@ func (s *PostgresStore) putConnectorGrant(ctx context.Context, g ConnectorGrant,
 				expires_at=EXCLUDED.expires_at,
 				last_refreshed_at=EXCLUDED.last_refreshed_at,
 				last_checked_at=EXCLUDED.last_checked_at,
-				updated_at=EXCLUDED.updated_at
+				updated_at=EXCLUDED.updated_at, mail_destinations=EXCLUDED.mail_destinations
  WHERE NOT $20::boolean
  RETURNING `+connectorColumns,
 			g.ID, g.Provider, g.GrantType, g.OwnerMemberID, g.AccountLabel,
 			g.AuthURL, g.TokenURL, g.ClientID, g.ClientSecretRef, g.CredentialID,
 			reqRaw, grRaw, g.Status, g.HealthMessage, g.ExpiresAt,
-			g.LastRefreshedAt, g.LastCheckedAt, g.CreatedBy, now, createOnly))
+			g.LastRefreshedAt, g.LastCheckedAt, g.CreatedBy, now, createOnly, mailRaw))
 		if createOnly && errors.Is(err, ErrNotFound) {
 			return ErrConflict
+		}
+		if err == nil && changeAuthorization && previousCredentialID != "" &&
+			(credential == nil || previousCredentialID != credential.ID) {
+			_, err = tx.Exec(ctx, `DELETE FROM credentials WHERE id=$1
+				AND NOT EXISTS (SELECT 1 FROM connector_grants WHERE credential_id=$1 AND id<>$2)`, previousCredentialID, g.ID)
 		}
 		return err
 	})
@@ -311,7 +420,14 @@ func (s *PostgresStore) GetConnectorGrant(ctx context.Context, id string) (_ Con
 	defer func() { storeErr = classifyPostgresError(storeErr) }()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return scanConnectorGrant(s.pool.QueryRow(ctx, "SELECT "+connectorColumns+" FROM connector_grants WHERE id=$1", id))
+	grant, err := scanConnectorGrant(s.pool.QueryRow(ctx, "SELECT "+connectorColumns+" FROM connector_grants WHERE id=$1", id))
+	if err != nil {
+		return ConnectorGrant{}, err
+	}
+	if err := checkAppConnectorBinding(ctx, grant); err != nil {
+		return ConnectorGrant{}, err
+	}
+	return grant, nil
 }
 
 func (s *PostgresStore) ListConnectorGrants(ctx context.Context) (_ []ConnectorGrant, storeErr error) {
@@ -345,4 +461,37 @@ func (s *PostgresStore) DeleteConnectorGrant(ctx context.Context, id string) (st
 		}
 		return err
 	})
+}
+
+// NormalizeMailDestinations validates approved server addresses and transports.
+func NormalizeMailDestinations(input map[string]string) (map[string]string, error) {
+	if len(input) == 0 {
+		return nil, fmt.Errorf("%w: mailDestinations must approve at least one mail operation", ErrInvalid)
+	}
+	result := make(map[string]string, len(input))
+	for operation, destination := range input {
+		u, err := url.Parse(strings.TrimSpace(destination))
+		if err != nil || u.User != nil || u.Hostname() == "" || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return nil, fmt.Errorf("%w: invalid mail destination for %s", ErrInvalid, operation)
+		}
+		port, err := strconv.Atoi(u.Port())
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("%w: a port is required for %s", ErrInvalid, operation)
+		}
+		host := strings.ToLower(u.Hostname())
+		ip := net.ParseIP(host)
+		loopback := host == "localhost" || (ip != nil && ip.IsLoopback())
+		valid := false
+		switch operation {
+		case "imap.poll":
+			valid = u.Scheme == "imaps" || (u.Scheme == "imap" && loopback)
+		case "smtp.send":
+			valid = u.Scheme == "smtps" || u.Scheme == "smtp+starttls" || (u.Scheme == "smtp" && loopback)
+		}
+		if !valid {
+			return nil, fmt.Errorf("%w: unsupported mail operation or transport for %s", ErrInvalid, operation)
+		}
+		result[operation] = u.Scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	return result, nil
 }

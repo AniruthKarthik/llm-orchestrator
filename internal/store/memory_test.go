@@ -9,7 +9,9 @@ import (
 func TestMemoryStore_DeepCopy(t *testing.T) {
 	s := NewMemoryStore()
 	workflowID := "w1"
-	s.SaveWorkflow(t.Context(), WorkflowRecord{ID: workflowID})
+	if err := s.SaveWorkflow(t.Context(), WorkflowRecord{ID: workflowID}); err != nil {
+		t.Fatal(err)
+	}
 
 	nestedMap := map[string]any{
 		"key1": "val1",
@@ -77,8 +79,12 @@ func TestCoreTask_DeepCopy(t *testing.T) {
 	output := map[string]any{
 		"res": map[string]any{"ok": true},
 	}
-	task.Start()
-	task.Complete(output)
+	if err := task.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Complete(output); err != nil {
+		t.Fatal(err)
+	}
 
 	// Mutate output map
 	output["res"].(map[string]any)["ok"] = false
@@ -92,8 +98,12 @@ func TestCoreTask_DeepCopy(t *testing.T) {
 
 func TestMemoryStore_ListWorkflows(t *testing.T) {
 	s := NewMemoryStore()
-	s.SaveWorkflow(t.Context(), WorkflowRecord{ID: "w1", Name: "Workflow 1"})
-	s.SaveWorkflow(t.Context(), WorkflowRecord{ID: "w2", Name: "Workflow 2"})
+	if err := s.SaveWorkflow(t.Context(), WorkflowRecord{ID: "w1", Name: "Workflow 1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveWorkflow(t.Context(), WorkflowRecord{ID: "w2", Name: "Workflow 2"}); err != nil {
+		t.Fatal(err)
+	}
 
 	workflows, err := s.ListWorkflows(t.Context())
 	if err != nil {

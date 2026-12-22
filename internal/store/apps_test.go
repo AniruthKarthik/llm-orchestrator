@@ -86,3 +86,78 @@ func TestAppStoreLifecycleRollbackRevokeAndRunIsolation(t *testing.T) {
 	}
 }
 
+func TestAppOwnershipCommitsWithQueuedRun(t *testing.T) {
+	t.Run("memory", func(t *testing.T) { checkAppRunAdmission(t, NewMemoryStore()) })
+	t.Run("postgres", func(t *testing.T) {
+		db, err := NewPostgresStore(t.Context(), postgresTestSchema(t), postgresTestMigrations)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		checkAppRunAdmission(t, db)
+	})
+}
+
+func checkAppRunAdmission(t *testing.T, db Store) {
+	t.Helper()
+	ctx := t.Context()
+	app, rel, err := db.PublishAppRelease(ctx,
+		PublishedApp{Slug: "report-app", Title: "Report", Mode: "report", TokenDigest: "current-digest"},
+		AppRelease{TemplateID: "template", TemplateVersion: 1, WorkflowID: "report-workflow", ConnectionBindings: map[string]AppConnectionBinding{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := RunRecord{ID: "app-run", WorkflowID: rel.WorkflowID, Status: RunQueued, CreatedAt: time.Now().UTC(),
+		Definition: Definition{Workflow: WorkflowRecord{ID: rel.WorkflowID}, RequestedBy: "app:" + app.Slug},
+		Admission:  RunAdmission{App: &AppAdmission{Slug: app.Slug, ReleaseVersion: rel.ReleaseVersion, TokenDigest: "superseded-digest", AppUpdatedAt: app.UpdatedAt}},
+	}
+	if err := db.CreateRun(ctx, run, nil, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale credential returned %v", err)
+	}
+	if _, err := db.GetRunSummary(ctx, run.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("failed admission left a run, err = %v", err)
+	}
+	if _, err := db.GetAppRun(ctx, app.Slug, run.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("failed admission left ownership, err = %v", err)
+	}
+	run.Admission.App.TokenDigest = app.TokenDigest
+	if err := db.CreateRun(ctx, run, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	owned, err := db.GetAppRun(ctx, app.Slug, run.ID)
+	if err != nil || owned.RunID != run.ID || owned.ReleaseVersion != rel.ReleaseVersion {
+		t.Fatalf("committed ownership = %+v, err = %v", owned, err)
+	}
+	queued, err := db.GetRunSummary(ctx, run.ID)
+	if err != nil || queued.Status != RunQueued || queued.Admission.App != nil {
+		t.Fatalf("committed run status = %q, admission state set = %v, err = %v", queued.Status, queued.Admission.App != nil, err)
+	}
+	const conflictingRunID = "app-existing-association"
+	if err := db.RecordAppRun(ctx, AppRun{RunID: conflictingRunID, Slug: app.Slug, ReleaseVersion: 99}); err != nil {
+		t.Fatal(err)
+	}
+	run.ID = conflictingRunID
+	if err := db.CreateRun(ctx, run, nil, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("ownership write conflict returned %v", err)
+	}
+	if _, err := db.GetRunSummary(ctx, run.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ownership conflict did not roll back the queued run, err = %v", err)
+	}
+	unchanged, err := db.GetAppRun(ctx, app.Slug, run.ID)
+	if err != nil || unchanged.ReleaseVersion != 99 {
+		t.Fatalf("old ownership = %+v, err = %v", unchanged, err)
+	}
+
+	app.Mode, app.TokenDigest = "chat", ""
+	if _, _, err := db.PublishAppRelease(ctx, app, rel); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RollbackApp(ctx, app.Slug, rel.ReleaseVersion); err != nil {
+		t.Fatal(err)
+	}
+	run.ID = "app-stale-revision"
+	if err := db.CreateRun(ctx, run, nil, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("rollback restored an outdated admission revision: %v", err)
+	}
+
+}

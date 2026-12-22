@@ -19,17 +19,26 @@ const (
 	RunInterrupted = "INTERRUPTED"
 )
 
+// RunAdmission carries records that must commit with an admitted run.
+type RunAdmission struct {
+	Trigger  *TriggerAdmission
+	Schedule *ScheduleAdmission
+	App      *AppAdmission
+	Voice    *VoiceTransition
+}
+
 type RunRecord struct {
-	ID         string     `json:"id"`
-	WorkflowID string     `json:"workflowId"`
-	ParentID   string     `json:"parentId,omitempty"`
-	Status     string     `json:"status"`
-	Error      string     `json:"error,omitempty"`
-	CreatedAt  time.Time  `json:"createdAt"`
-	StartedAt  *time.Time `json:"startedAt,omitempty"`
-	FinishedAt *time.Time `json:"finishedAt,omitempty"`
-	Definition Definition `json:"-"`
-	Projected  bool       `json:"-"`
+	ID         string       `json:"id"`
+	WorkflowID string       `json:"workflowId"`
+	ParentID   string       `json:"parentId,omitempty"`
+	Status     string       `json:"status"`
+	Error      string       `json:"error,omitempty"`
+	CreatedAt  time.Time    `json:"createdAt"`
+	StartedAt  *time.Time   `json:"startedAt,omitempty"`
+	FinishedAt *time.Time   `json:"finishedAt,omitempty"`
+	Definition Definition   `json:"-"`
+	Projected  bool         `json:"-"`
+	Admission  RunAdmission `json:"-"`
 }
 
 type RunDetail struct {
@@ -90,6 +99,7 @@ type RunStore interface {
 }
 
 func copyRun(run RunRecord) RunRecord {
+	run.Admission = RunAdmission{}
 	run.StartedAt, run.FinishedAt = copyTime(run.StartedAt), copyTime(run.FinishedAt)
 	def := run.Definition
 	def.Workflow = copyWorkflow(def.Workflow)
@@ -112,6 +122,13 @@ func copyRun(run RunRecord) RunRecord {
 		cp.Params = core.DeepCopyMap(cp.Params)
 		cp.Files = append([]core.FileHandle(nil), cp.Files...)
 		def.RunInput = &cp
+	}
+	if def.GoalPlan != nil {
+		plan := *def.GoalPlan
+		plan.Selections = append([]GoalSelection(nil), plan.Selections...)
+		plan.RequiredCapabilities = append([]string(nil), plan.RequiredCapabilities...)
+		plan.MissingCapabilities = append([]string(nil), plan.MissingCapabilities...)
+		def.GoalPlan = &plan
 	}
 	run.Definition = def
 	return run
@@ -137,10 +154,19 @@ func terminalTaskStatus(status string) bool {
 
 func interruptionEvent(run RunRecord, now time.Time) EventRecord {
 	return EventRecord{ID: "interrupted-" + run.ID, RunID: run.ID, WorkflowID: run.WorkflowID,
-		Type: "WORKFLOW_INTERRUPTED", Severity: "warn", Message: interruptionMessage, Timestamp: now}
+		Type: string(events.WorkflowInterrupted), Severity: "warn", Message: interruptionMessage, Timestamp: now}
 }
 
 func validateNewRun(run RunRecord, tasks []TaskRecord, artifacts []ArtifactRecord) error {
+	sources := 0
+	for _, set := range []bool{run.Admission.Trigger != nil, run.Admission.Schedule != nil, run.Admission.App != nil, run.Admission.Voice != nil} {
+		if set {
+			sources++
+		}
+	}
+	if sources > 1 {
+		return ErrInvalid
+	}
 	if run.ID == "" || run.WorkflowID == "" || run.Status != RunQueued || run.Definition.Workflow.ID != run.WorkflowID {
 		return ErrConflict
 	}
@@ -190,7 +216,7 @@ func EventToRecord(event events.Event) EventRecord {
 	switch event.Type {
 	case events.WorkflowFailed, events.TaskFailed, events.StageFailed:
 		severity = "error"
-	case events.TaskRetried, events.TaskWaitingForApproval:
+	case events.TaskRetried, events.TaskWaitingForApproval, events.WorkflowInterrupted:
 		severity = "warn"
 	}
 
@@ -235,6 +261,8 @@ func RunTransition(record WorkflowRecord, status, message string) events.Event {
 		kind, when = events.WorkflowCompleted, record.FinishedAt
 	case RunFailed, RunCanceled:
 		kind, when = events.WorkflowFailed, record.FinishedAt
+	case RunInterrupted:
+		kind, when = events.WorkflowInterrupted, record.FinishedAt
 	}
 	event := events.NewEvent(kind, record.ID, "", nil)
 	event.ID, event.RunID = transitionID(record.RunID, "", kind), record.RunID

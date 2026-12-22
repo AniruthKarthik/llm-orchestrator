@@ -194,7 +194,9 @@ func (w slackWorker) Execute(ctx context.Context, execCtx *ExecutionContext, tas
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "slack", dest, "", msg)
 		return nil, fmt.Errorf("%w: slack transport failure: %s", ErrOutcomeUncertain, msg)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_ = resp.Body.Close()
+	}()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSlackRespBytes+1))
 	if err != nil || len(raw) > maxSlackRespBytes {
 		w.executor.emitInteropEvent(ctx, execCtx, events.ToolFailed, task, "slack", dest, "", "invalid or oversized slack response")
@@ -242,4 +244,3 @@ func (w slackWorker) Execute(ctx context.Context, execCtx *ExecutionContext, tas
 		"operation":   w.operation,
 	}, nil
 }
-
