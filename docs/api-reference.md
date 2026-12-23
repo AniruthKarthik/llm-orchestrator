@@ -139,3 +139,7 @@ The agent receives up to four recent workspace or agent-private memories and up 
 ### Model connection telemetry
 
 `GET /api/v1/models/connections` and `GET /api/v1/models/connections/{id}` include a `telemetry` object after the connection has handled a model call. It reports `sampleCount`, `successCount`, `errorCount`, `averageLatencyMs`, `lastLatencyMs`, and `lastObservedAt`. The running server keeps the latest 64 generation calls per connection, for up to 256 recently used connections per workspace. Measurements cover dispatched calls, including planner and decision generation. Local rate-limit rejections and canceled calls are excluded. The router continues to order connections by configured policy and enforce privacy ceilings.
+
+### Sandbox task results
+
+A `sandbox.run` workflow task reports its `executionMode` as `external_worker` or `http_fixture`. The `isolated` field reports server-attested isolation and is false for both modes. For named jobs, use the returned `externalRef` to correlate the durable assignment. [Execution boundary](runtime-contracts.md#sandbox-execution-boundary)

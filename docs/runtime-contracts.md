@@ -150,9 +150,16 @@ Create its schedule with `POST /api/v1/schedules` as an operator or owner whose 
 
 Inspect `GET /api/v1/schedules/operations-inbox-watch/deliveries` for the run ID and cursor before and after each poll. The scheduler passes the last successful cursor into the next run, and the worker deduplicates mailbox UIDs within each UIDVALIDITY epoch. Downstream tasks can read the poll output and act on newly returned messages. Keep one `imap.poll` task per scheduled workflow so cursor ownership is unambiguous.
 
-## External worker and gateway completion
+## Sandbox execution boundary
 
-A named `sandbox.run` target uses the existing external worker claim and result routes. Its action type must be `sandbox.run`. The task completes after a durable worker result. The claim response's `maxOutputBytes` is the effective assignment limit.
+A `sandbox.run` task specifies exactly one of `workerId` or `fixtureUrl`. Its `kind` is a task label with the supported values `script` and `browser`.
+
+- A named worker must be registered with action type `sandbox.run`. The server checks the task host allowlist against the worker's registered destinations, creates a durable assignment, and waits for a result within the effective timeout and output limits. The worker deployment owns process, filesystem, memory, and network isolation. [External worker deployment](build-and-deploy.md#supported-enterprise-modes-and-configuration)
+- The fixture path sends a bounded HTTP request to an allowlisted HTTPS endpoint. Loopback HTTP requires `allowLoopbackTest`. The server redacts and caps the returned body. The remote fixture owns any execution behind that URL.
+
+Results report `executionMode` as `external_worker` or `http_fixture`. The legacy `isolated` field is false because the server has no runtime isolation attestation for either path. Worker result reconciliation uses the same result shape.
+
+## Gateway completion
 
 An `automation.invoke` HTTP 202 records an uncertain effect and keeps the request correlation in `externalRef`. The existing `callbackUrl` is forwarded to the provider. The server has no automation completion callback route. Confirm the effect through existing operator reconciliation before continuing the workflow.
 

@@ -49,6 +49,7 @@ Most AI prototypes break the moment they become business-critical: pipelines fai
 - **Provider Flexibility** — Switch or route across Groq, OpenAI, Anthropic, Google Gemini, and self-hosted OpenAI-compatible endpoints (`LOCAL_LLM_URL`).
 - **Goal-Driven Coordination** — Role-, capability-, and cost-aware routing with specialist discovery, handoffs, typed closed-set decisions, and domain memory.
 - **Interoperability** — Versioned tool catalogs plus **MCP** and **A2A** support for integrating external agents and services.
+- **Delegated execution** — `sandbox.run` dispatches to a registered external worker or calls a bounded HTTP fixture. The worker deployment supplies runtime isolation. [Execution contract](docs/runtime-contracts.md#sandbox-execution-boundary)
 
 ### Governance, Security & Reliability
 - **Human-in-the-Loop Approvals** — Pause workflows for one-time, attributable approve/reject decisions in the UI, API, or CLI.

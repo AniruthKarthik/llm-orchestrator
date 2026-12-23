@@ -127,6 +127,9 @@ func TestAutomationBridgeAndSandboxIsolationBoundsCancellation(t *testing.T) {
 	if sb.Output["truncated"] != true || len(sb.Output["output"].(string)) > 200 {
 		t.Fatalf("expected truncated <=200 byte output, got %#v", sb.Output)
 	}
+	if sb.Output["executionMode"] != "http_fixture" || sb.Output["isolated"] != false {
+		t.Fatalf("unexpected fixture execution boundary: %#v", sb.Output)
+	}
 
 	// 4. Canceled execution terminates promptly.
 	cancelCtx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
