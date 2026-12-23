@@ -180,6 +180,10 @@ func (p *ModelPool) Route(ctx context.Context, policy *core.ModelRoutingPolicy) 
 }
 
 func (p *ModelPool) routeForModel(ctx context.Context, policy *core.ModelRoutingPolicy, model string) (RouteDecision, error) {
+	return p.routeForProviderModel(ctx, policy, "", model)
+}
+
+func (p *ModelPool) routeForProviderModel(ctx context.Context, policy *core.ModelRoutingPolicy, provider, model string) (RouteDecision, error) {
 	if err := policy.Validate(); err != nil {
 		return RouteDecision{}, fmt.Errorf("%w: %v", store.ErrInvalid, err)
 	}
@@ -210,6 +214,9 @@ func (p *ModelPool) routeForModel(ctx context.Context, policy *core.ModelRouting
 	var eligible []store.ModelConnection
 	var sawPrivacyBlock, sawCapMiss, sawOutage bool
 	checkEligibility := func(conn store.ModelConnection, privacy int) string {
+		if provider != "" && conn.Provider != provider {
+			return "different provider"
+		}
 		if model != "" && len(conn.Models) > 0 && !slices.Contains(conn.Models, model) {
 			return fmt.Sprintf("missing model %q", model)
 		}

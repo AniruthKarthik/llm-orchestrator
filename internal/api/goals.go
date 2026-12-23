@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -75,6 +76,10 @@ func (s *Server) handleStartGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	plan, err := s.executor.StartGoal(r.Context(), req)
 	if err != nil {
+		if errors.Is(err, executor.ErrGoalPlannerUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		s.writeStoreError(w, err)
 		return
 	}
@@ -126,4 +131,3 @@ func (s *Server) handleCancelGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "canceling", "runId": runID})
 }
-

@@ -36,8 +36,10 @@ type fakeSpecialistProvider struct {
 	usage  providers.TokenUsage
 }
 
-func (p *fakeSpecialistProvider) Name() string                         { return p.name }
-func (p *fakeSpecialistProvider) Capabilities() providers.Capabilities { return providers.Capabilities{} }
+func (p *fakeSpecialistProvider) Name() string { return p.name }
+func (p *fakeSpecialistProvider) Capabilities() providers.Capabilities {
+	return providers.Capabilities{}
+}
 func (p *fakeSpecialistProvider) ListModels(context.Context) ([]string, error) {
 	return []string{"spec-1"}, nil
 }
@@ -238,5 +240,33 @@ func TestPlannerApprovalPausingFailedChildAndBudgetExhaustion(t *testing.T) {
 	bRun := waitForGoalDone(t, s, bPlan.RunID)
 	if bRun.Status != store.RunFailed || !strings.Contains(strings.ToLower(bRun.Error), "budget") {
 		t.Fatalf("expected budget exhaustion failure, got %s (%s)", bRun.Status, bRun.Error)
+	}
+}
+
+func TestExplicitGoalPlannerUnavailableDoesNotEnroll(t *testing.T) {
+	provider := &fakeSpecialistProvider{name: "planner-unavailable-specialist"}
+	providers.Register(provider)
+	t.Cleanup(providers.Clear)
+	s := store.NewMemoryStore()
+	seedPublishedSpecialists(t, s, provider.Name(), 1)
+	bus := events.NewEventBus(1)
+	e := NewExecutor(NewWorkerRegistry(), agents.NewAgentRegistry(), core.NewMemoryRegistry(), core.NewToolRegistry(), core.NewToolPolicy(), bus, s)
+	t.Cleanup(func() {
+		e.StopAdmission()
+		if err := e.Wait(context.Background()); err != nil {
+			t.Error(err)
+		}
+		if err := bus.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+
+	plan, err := e.StartGoal(t.Context(), GoalRequest{Goal: "Do cap-01", UsePlanner: true})
+	if err == nil || !strings.Contains(err.Error(), "planner") {
+		t.Fatalf("expected planner availability error, got plan %+v and error %v", plan, err)
+	}
+	runs, err := s.ListRuns(t.Context(), "", "", 10)
+	if err != nil || len(runs) != 0 {
+		t.Fatalf("unavailable planner admitted runs: %v (%v)", runs, err)
 	}
 }

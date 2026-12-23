@@ -115,6 +115,9 @@ Use the global cursor endpoint for browser backfill across many workflows or sup
 | `GET /api/v1/mcp/servers`, `GET /api/v1/mcp/servers/{id}` | Any member | Lists or reads registered external MCP server definitions. |
 | `PUT /api/v1/mcp/servers/{id}`, `DELETE /api/v1/mcp/servers/{id}` | Owner | Creates, updates, or deletes a persistent MCP server (`http`, `streamable_http`, `sse`, `stdio`) with strict host/command allowlists and credential binding. |
 | `POST /api/v1/mcp/servers/{id}/tools` | Operator / Owner | Runs `initialize` + `tools/list`, returning sanitized schemas, `sideEffect` classification, and `actionRevision`. |
+| `POST /api/v1/goals` | Operator / Owner | Starts a goal and reports `planner` as `llm` or `capability` in the 202 result. |
 | `GET /api/v1/goals` | Any member | Lists goal coordinator runs with optional `status`, `before`, and `limit` (1–100, default 25) parameters. |
 | `GET /api/v1/goals/{runID}` | Any member | Returns status, `goal`, persisted `plan` (`GoalPlanSnapshot`), handoff trace, and merged output. |
 | `POST /api/v1/files`, `PUT /api/v1/files/{id}` | Builder / Operator / Owner | Enforces configurable `MAX_FILE_BYTES` (default `8388608` / 8 MiB, max `67108864` / 64 MiB). |
+
+Set `usePlanner: true` to require LLM planning. The configured default model can be overridden with `plannerModel` and an optional `plannerProvider`. Supplying a planner override also requests LLM planning. Requests without either planner selection use capability matching. A requested planner without an available connection returns 503. Invalid planner output returns 400 before run admission. The optional `privacy: "local_only"` requires local routing for the planner and specialist tasks.

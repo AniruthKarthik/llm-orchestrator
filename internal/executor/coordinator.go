@@ -15,7 +15,6 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
-	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
@@ -46,6 +45,7 @@ type GoalRequest struct {
 	UsePlanner           bool               `json:"usePlanner,omitempty"`
 	PlannerProvider      string             `json:"plannerProvider,omitempty"`
 	PlannerModel         string             `json:"plannerModel,omitempty"`
+	Privacy              string             `json:"privacy,omitempty"`
 }
 
 type SpecialistSelection = store.GoalSelection
@@ -116,6 +116,11 @@ func (g *GoalRequest) normalize(workspaceID string) error {
 		if err := g.Input.Validate(workspaceID); err != nil {
 			return fmt.Errorf("%w: %v", store.ErrInvalid, err)
 		}
+	}
+	g.PlannerProvider = strings.ToLower(strings.TrimSpace(g.PlannerProvider))
+	g.PlannerModel = strings.TrimSpace(g.PlannerModel)
+	if err := (&core.ModelRoutingPolicy{Privacy: g.Privacy}).Validate(); err != nil {
+		return fmt.Errorf("%w: %v", store.ErrInvalid, err)
 	}
 	if len(g.RequiredCapabilities) > g.MaxTasks {
 		return fmt.Errorf("%w: requested %d capabilities exceeding maxTasks %d", ErrGoalLimitExceeded, len(g.RequiredCapabilities), g.MaxTasks)
@@ -281,15 +286,14 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 		missing     []string
 		err         error
 	)
-	planner := e.activeGoalPlanner()
-	if planner == nil && req.PlannerProvider != "" {
-		if prov, pErr := providers.Get(req.PlannerProvider); pErr == nil {
-			planner = LLMGoalPlanner{Provider: prov, Model: req.PlannerModel}
-		} else {
-			return GoalPlan{}, pErr
+	if req.UsePlanner || req.PlannerProvider != "" || req.PlannerModel != "" {
+		planner := e.activeGoalPlanner()
+		if planner == nil {
+			if req.PlannerModel == "" {
+				return GoalPlan{}, fmt.Errorf("%w: configure GOAL_PLANNER_MODEL or provide plannerModel", ErrGoalPlannerUnavailable)
+			}
+			planner = e.WorkspaceGoalPlanner("", "")
 		}
-	}
-	if planner != nil && (req.UsePlanner || len(req.RequiredCapabilities) == 0) {
 		published, lErr := e.store.ListAgentVersions(ctx, "")
 		if lErr != nil {
 			return GoalPlan{}, lErr
@@ -304,6 +308,9 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 			Specialists: published,
 			Input:       req.Input,
 			Budget:      goalBudget,
+			Provider:    req.PlannerProvider,
+			Model:       req.PlannerModel,
+			Privacy:     req.Privacy,
 		})
 		if pErr != nil {
 			return GoalPlan{}, pErr
@@ -620,6 +627,11 @@ func (e *Executor) runGoal(
 				}
 				childTask := core.NewTask("task", wfID, agent.Name, agent.Description, taskInput, nil).WithAgentID(agent.ID)
 				childTask.RunID = childRunID
+				if req.Privacy != "" {
+					childTask.Options = &core.ExecutionOptions{
+						ModelPolicy: &core.ModelRoutingPolicy{Privacy: req.Privacy},
+					}
+				}
 				childTaskRec := store.TaskToRecord(wfID, childTask)
 				childDef := store.Definition{
 					RequestedBy: actor,

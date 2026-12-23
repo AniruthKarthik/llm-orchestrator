@@ -208,6 +208,9 @@ func openRuntime(cfg *config.Config, spec config.Workspace, shared bool) (_ *wor
 	if err := srv.EnableVault(spec.VaultKey); err != nil {
 		return nil, err
 	}
+	if cfg.GoalPlanner.Model != "" {
+		exec.SetGoalPlanner(exec.WorkspaceGoalPlanner(cfg.GoalPlanner.Provider, cfg.GoalPlanner.Model))
+	}
 	if !shared {
 		triggerKeys, err := api.ParseWorkflowTriggerKeys(os.Getenv("WORKFLOW_TRIGGER_KEYS_JSON"), spec.APIKey)
 		if err != nil {
