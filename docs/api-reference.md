@@ -134,7 +134,7 @@ The sender needs an active channel identity and a live operator or owner role in
 
 Set `options.recall.knowledge: true` or `options.recall.memory: true` on an agent task in a workflow definition. Both default to off. Knowledge recall searches from the task prompt or run goal using the admitted actor’s live access. Set `options.recall.connectorId` to narrow results to one connector. Explicit `memory_context` or `knowledge_context` input takes precedence for that source.
 
-The agent receives up to four recent workspace or agent-private memories and up to four authorized active knowledge excerpts with citations. Retrieved context is redacted and fenced as reference data within the task’s context budget. A `local_only` route uses lexical recall when the configured embedding provider is external. The knowledge search API also accepts a `connectorId` filter.
+The agent receives up to four recent memories and up to four authorized active knowledge excerpts with citations. Workspace memories are available to all agent tasks. Private memories require an explicit binding to their owning agent. Retrieved context is redacted and fenced as reference data within the task’s context budget. A `local_only` route uses lexical recall when the configured embedding provider is external. The knowledge search API also accepts a `connectorId` filter.
 
 ### Model connection telemetry
 

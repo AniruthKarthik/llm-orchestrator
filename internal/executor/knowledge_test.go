@@ -116,8 +116,11 @@ func TestAgentAutomaticRecallOptInAndPrivacy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	const textPrefix = "rotation allowed-evidence user@example.test "
+	const emailLocal = "boundary-sensitive-id"
+	fullExcerpt := textPrefix + strings.Repeat(" ", 400-len(textPrefix)-len(emailLocal)) + emailLocal + "@fixture.test"
 	for _, doc := range []struct{ id, actor, text string }{
-		{"allowed-rotation", "alice", "rotation allowed-evidence user@example.test"},
+		{"allowed-rotation", "alice", fullExcerpt},
 		{"restricted-rotation", "bob", "rotation denied-evidence"},
 	} {
 		if _, err := s.PutKnowledgeDocument(ctx, store.KnowledgeDocument{
@@ -158,9 +161,9 @@ func TestAgentAutomaticRecallOptInAndPrivacy(t *testing.T) {
 			t.Fatalf("enabled recall omitted %q: %s", want, enabled)
 		}
 	}
-	for _, forbidden := range []string{"denied-evidence", "other-agent-private-memory", "raw-memory-secret", "user@example.test"} {
+	for _, forbidden := range []string{"denied-evidence", "other-agent-private-memory", "raw-memory-secret", "user@example.test", emailLocal} {
 		if strings.Contains(enabled, forbidden) {
-			t.Fatalf("recall exposed %q", forbidden)
+			t.Errorf("recall exposed %q", forbidden)
 		}
 	}
 	if len(enabled) > 2048 || len(embedding.seen) != 0 {
@@ -200,6 +203,67 @@ func TestAgentAutomaticRecallOptInAndPrivacy(t *testing.T) {
 	default:
 		t.Fatal("local model connection did not receive a system prompt")
 	}
+	t.Run("inline provider uses workspace memories only", func(t *testing.T) {
+		for _, connectionID := range []string{"", "recall-local"} {
+			name := "recall-inline-" + connectionID
+			task := core.NewTask("other-agent", name, "Ask", "", map[string]any{"prompt": "rotation"}, nil)
+			task.Provider, task.Model = provider.Name(), "spec-1"
+			if err := json.Unmarshal([]byte(`{"recall":{"memory":true}}`), &task.Options); err != nil {
+				t.Fatal(err)
+			}
+			if connectionID != "" {
+				task.Options.ModelPolicy = &core.ModelRoutingPolicy{ConnectionID: connectionID}
+			}
+			if err := exec.Execute(WithActor(ctx, "alice"), testWorkflow(t, name, task)); err != nil {
+				t.Fatal(err)
+			}
+			var prompt string
+			if connectionID == "" {
+				provider.mu.Lock()
+				prompt = provider.seen[len(provider.seen)-1]
+				provider.mu.Unlock()
+			} else {
+				select {
+				case prompt = <-routedPrompt:
+				default:
+					t.Fatal("local fixture did not receive a prompt")
+				}
+			}
+			if strings.Contains(prompt, "other-agent-private-memory") || !strings.Contains(prompt, "shared-memory-evidence") {
+				t.Errorf("inline task with connection %q received an unexpected memory scope", connectionID)
+			}
+		}
+	})
+	t.Run("multiple candidates still enforce local model policy", func(t *testing.T) {
+		cloud := &fakeSpecialistProvider{name: "recall-cloud"}
+		providers.Register(cloud)
+		if err := reg.Register(&agents.Agent{
+			ID: "a-cloud", Name: "Cloud candidate", Role: agents.RoleExecutor, Provider: cloud.Name(), Model: "spec-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		task := core.NewTask("ask", "recall-multiple", "Ask", "", map[string]any{"prompt": "rotation"}, nil)
+		if err := json.Unmarshal([]byte(`{"recall":{"knowledge":true},"modelPolicy":{"connectionId":"recall-local","privacy":"local_only"}}`), &task.Options); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.Execute(WithActor(ctx, "alice"), testWorkflow(t, task.WorkflowID, task)); err != nil {
+			t.Fatal(err)
+		}
+		cloud.mu.Lock()
+		calls := len(cloud.seen)
+		cloud.mu.Unlock()
+		if calls != 0 {
+			t.Fatalf("local-only task was dispatched to a cloud candidate %d times", calls)
+		}
+		select {
+		case prompt := <-routedPrompt:
+			if !strings.Contains(prompt, "allowed-evidence") || strings.Contains(prompt, emailLocal) {
+				t.Fatal("local request received unexpected knowledge")
+			}
+		default:
+			t.Fatal("local fixture did not receive the automatically routed request")
+		}
+	})
 	if len(embedding.seen) != 0 {
 		t.Fatal("local-only connection triggered a remote embedding")
 	}

@@ -19,8 +19,12 @@ const (
 	recallReferenceBytes = 160
 )
 
+func redactRecallText(text string) string {
+	return providers.RedactEmbeddingText(observer.RedactString(text))
+}
+
 func recallText(text string, limit int) string {
-	text = providers.RedactEmbeddingText(observer.RedactString(text))
+	text = redactRecallText(text)
 	if len(text) > limit {
 		return strings.ToValidUTF8(text[:limit], "") + "…"
 	}
@@ -34,7 +38,13 @@ func (e *Executor) withAutomaticRecall(ctx context.Context, ec *ExecutionContext
 	options := task.Options.Recall
 	recalled := make(map[string]any, 2)
 	if options.Memory && task.Input["memory_context"] == nil {
-		records, err := e.store.ListMemories(ctx, core.MemoryQuery{CallerAgentID: agentID, Limit: recallItems})
+		// Inline agents use the task ID as a synthetic ID. Private recall requires
+		// an explicit, pinned agent binding.
+		callerAgentID := ""
+		if task.AgentID == agentID {
+			callerAgentID = agentID
+		}
+		records, err := e.store.ListMemories(ctx, core.MemoryQuery{CallerAgentID: callerAgentID, Limit: recallItems})
 		if err != nil {
 			return nil, fmt.Errorf("recall memory: %w", err)
 		}
@@ -77,7 +87,7 @@ func (e *Executor) withAutomaticRecall(ctx context.Context, ec *ExecutionContext
 		}
 		hits, err := e.store.SearchKnowledge(ctx, store.KnowledgeQuery{
 			Query: query, QueryVector: vector, MemberID: memberID, Role: role,
-			ConnectorID: strings.TrimSpace(options.ConnectorID), Limit: recallItems,
+			ConnectorID: strings.TrimSpace(options.ConnectorID), Limit: recallItems, RedactSnippet: redactRecallText,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("recall knowledge: %w", err)
