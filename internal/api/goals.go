@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
 func (s *Server) handleListGoals(w http.ResponseWriter, r *http.Request) {
@@ -76,11 +77,14 @@ func (s *Server) handleStartGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	plan, err := s.executor.StartGoal(r.Context(), req)
 	if err != nil {
-		if errors.Is(err, executor.ErrGoalPlannerUnavailable) {
+		switch {
+		case errors.Is(err, executor.ErrGoalPlannerUnavailable):
 			writeError(w, http.StatusServiceUnavailable, err.Error())
-			return
+		case errors.Is(err, store.ErrBudgetExhausted):
+			writeError(w, http.StatusTooManyRequests, err.Error())
+		default:
+			s.writeStoreError(w, err)
 		}
-		s.writeStoreError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, plan)

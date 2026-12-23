@@ -120,7 +120,7 @@ Use the global cursor endpoint for browser backfill across many workflows or sup
 | `GET /api/v1/goals/{runID}` | Any member | Returns status, `goal`, persisted `plan` (`GoalPlanSnapshot`), handoff trace, and merged output. |
 | `POST /api/v1/files`, `PUT /api/v1/files/{id}` | Builder / Operator / Owner | Enforces configurable `MAX_FILE_BYTES` (default `8388608` / 8 MiB, max `67108864` / 64 MiB). |
 
-Set `usePlanner: true` to require LLM planning. The configured default model can be overridden with `plannerModel` and an optional `plannerProvider`. Supplying a planner override also requests LLM planning. Requests without either planner selection use capability matching. A requested planner without an available connection returns 503. Invalid planner output returns 400 before run admission. The optional `privacy: "local_only"` requires local routing for the planner and specialist tasks.
+Set `usePlanner: true` to require LLM planning. The configured default model can be overridden with `plannerModel` and an optional `plannerProvider`. Supplying a planner override also requests LLM planning. Requests without either planner selection use capability matching. A requested planner without an available connection returns 503. Invalid planner output returns 400 before run admission. Exhausted goal or workspace budget returns 429. Planner calls count against both budgets, including calls that return invalid plans. The optional `privacy: "local_only"` requires local routing for the planner and specialist tasks.
 
 ### Start a goal from chat
 

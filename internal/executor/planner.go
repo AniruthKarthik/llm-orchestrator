@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
@@ -37,6 +38,8 @@ type GoalPlannerRequest struct {
 	Provider    string
 	Model       string
 	Privacy     string
+	runID       string
+	workflowID  string
 }
 
 // GoalPlanner decomposes a high-level goal into a validated DAG of delegation steps.
@@ -45,6 +48,7 @@ type GoalPlanner interface {
 }
 
 type workspaceGoalPlanner struct {
+	executor *Executor
 	pool     *ModelPool
 	resolver ModelSecretResolver
 	provider string
@@ -54,7 +58,7 @@ type workspaceGoalPlanner struct {
 // WorkspaceGoalPlanner resolves the planner through this workspace's model connections and vault.
 func (e *Executor) WorkspaceGoalPlanner(provider, model string) GoalPlanner {
 	return workspaceGoalPlanner{
-		pool: e.modelPool, resolver: e.modelSecretResolver, provider: provider, model: model,
+		executor: e, pool: e.modelPool, resolver: e.modelSecretResolver, provider: provider, model: model,
 	}
 }
 
@@ -86,8 +90,9 @@ func (p workspaceGoalPlanner) Plan(ctx context.Context, req GoalPlannerRequest) 
 		return nil, fmt.Errorf("%w: could not resolve planner connection %s", ErrGoalPlannerUnavailable, conn.ID)
 	}
 	planner := LLMGoalPlanner{
-		Provider: prov,
-		Model:    model,
+		Provider:   prov,
+		Model:      model,
+		budgetHook: executorBudgetHook{executor: p.executor, actor: ActorFrom(ctx), goal: req.Budget, preAdmission: true},
 		recordAttempt: func(latency time.Duration, err error) {
 			p.pool.recordModelSample(conn.ID, latency, err)
 			p.pool.RecordOutcome(conn.ID, err)
@@ -101,6 +106,7 @@ type LLMGoalPlanner struct {
 	Provider      providers.Provider
 	Model         string
 	recordAttempt func(time.Duration, error)
+	budgetHook    agents.UsageBudgetHook
 }
 
 func (p LLMGoalPlanner) Plan(ctx context.Context, req GoalPlannerRequest) ([]GoalPlanStep, error) {
@@ -139,13 +145,17 @@ func (p LLMGoalPlanner) Plan(ctx context.Context, req GoalPlannerRequest) ([]Goa
 		Temperature: 0,
 		MaxTokens:   1024,
 	}
+	var finishUsage agents.FinishUsage
 	var reserved int64
-	if req.Budget != nil {
-		var err error
+	var err error
+	if p.budgetHook != nil {
+		task := &core.Task{ID: "coordinator", RunID: req.runID, WorkflowID: req.workflowID}
+		finishUsage, err = p.budgetHook.Reserve(ctx, p.Provider.Name(), p.Model, task, &genReq)
+	} else {
 		reserved, err = req.Budget.reserve(&genReq)
-		if err != nil {
-			return nil, err
-		}
+	}
+	if err != nil {
+		return nil, err
 	}
 	started := time.Now()
 	resp, err := p.Provider.Generate(ctx, genReq)
@@ -156,12 +166,21 @@ func (p LLMGoalPlanner) Plan(ctx context.Context, req GoalPlannerRequest) ([]Goa
 	if p.recordAttempt != nil {
 		p.recordAttempt(latency, err)
 	}
-	var actual int64
+	var usage providers.TokenUsage
+	var reported interface{ ReportedUsage() providers.TokenUsage }
 	if resp != nil {
-		actual = int64(resp.Usage.TotalTokens)
+		usage = resp.Usage
+	} else if errors.As(err, &reported) {
+		usage = reported.ReportedUsage()
 	}
-	if bErr := req.Budget.finish(reserved, actual, false); bErr != nil && err == nil {
-		err = bErr
+	if finishUsage != nil {
+		err = errors.Join(err, finishUsage(ctx, usage, err))
+	} else {
+		_, _, charge := usageTokens(usage)
+		if charge == 0 && !providerRequestRejected(err) {
+			charge = reserved
+		}
+		err = errors.Join(err, req.Budget.finish(reserved, charge, false))
 	}
 	if err != nil {
 		return nil, err

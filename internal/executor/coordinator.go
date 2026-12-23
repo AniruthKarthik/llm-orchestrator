@@ -289,6 +289,15 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, admission sto
 		}
 	}
 
+	parentRunID := core.NewID()
+	if voice != nil {
+		parentRunID = fmt.Sprintf("voice-%x", sha256.Sum256([]byte(voice.Session.CallID+"\x00"+voice.DeliveryID)))
+	} else if channel := admission.ChannelGoal; channel != nil {
+		parentRunID = channel.RunID()
+	}
+	wfID := "goal-" + parentRunID
+	actor := ActorFrom(ctx)
+
 	var goalBudget *goalTokenBudget
 	if req.MaxTokens > 0 {
 		goalBudget = &goalTokenBudget{limit: req.MaxTokens}
@@ -326,6 +335,8 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, admission sto
 			Provider:    req.PlannerProvider,
 			Model:       req.PlannerModel,
 			Privacy:     req.Privacy,
+			runID:       parentRunID,
+			workflowID:  wfID,
 		})
 		if pErr != nil {
 			return GoalPlan{}, pErr
@@ -357,14 +368,6 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, admission sto
 	}
 
 	now := time.Now().UTC()
-	parentRunID := core.NewID()
-	if voice != nil {
-		parentRunID = fmt.Sprintf("voice-%x", sha256.Sum256([]byte(voice.Session.CallID+"\x00"+voice.DeliveryID)))
-	} else if channel := admission.ChannelGoal; channel != nil {
-		parentRunID = channel.RunID()
-	}
-	wfID := "goal-" + parentRunID
-	actor := ActorFrom(ctx)
 	runInput := &core.RunInput{Goal: req.Goal}
 	if req.Input != nil {
 		runInput.Event = core.DeepCopyMap(req.Input.Event)

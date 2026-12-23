@@ -459,16 +459,14 @@ func (e *Executor) executeRoutedAgent(
 	invoker governedToolInvoker,
 ) (map[string]any, error) {
 	policy := task.Options.ModelPolicy
-	var model string
 	if len(task.Options.Images) > 0 {
-		model = baseAgent.Model
 		if !slices.Contains(policy.RequiredCapabilities, "vision") {
 			copy := *policy
 			copy.RequiredCapabilities = append(slices.Clone(policy.RequiredCapabilities), "vision")
 			policy = &copy
 		}
 	}
-	decision, err := e.modelPool.routeForModel(ctx, policy, model)
+	decision, err := e.modelPool.routeForModel(ctx, policy, baseAgent.Model)
 	if err != nil {
 		return nil, err
 	}

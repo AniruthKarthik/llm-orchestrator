@@ -29,7 +29,7 @@ func TestRuntimeGoalPlanner(t *testing.T) {
 		unknownPlan    = `{"steps":[{"id":"a","agentId":"unknown-agent","prompt":"Prepare summary"}]}`
 	)
 	var cloudCalls atomic.Int32
-	var localCalls atomic.Int32
+	var localCalls, specialistCalls atomic.Int32
 	modelEndpoint := func(calls *atomic.Int32) string {
 		fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var req struct {
@@ -46,9 +46,7 @@ func TestRuntimeGoalPlanner(t *testing.T) {
 				http.Error(w, "planner credential unavailable", http.StatusUnauthorized)
 				return
 			}
-			if req.Model == "default-planner" || req.Model == "override-planner" {
-				calls.Add(1)
-			}
+			calls.Add(1)
 			content := validPlan
 			if len(req.Messages) > 1 {
 				switch {
@@ -63,6 +61,7 @@ func TestRuntimeGoalPlanner(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			if err := json.NewEncoder(w).Encode(map[string]any{
 				"model":   req.Model,
+				"usage":   map[string]int{"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
 				"choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": content}}},
 			}); err != nil {
 				t.Error(err)
@@ -72,6 +71,7 @@ func TestRuntimeGoalPlanner(t *testing.T) {
 		return fixture.URL
 	}
 	cloudURL, localURL := modelEndpoint(&cloudCalls), modelEndpoint(&localCalls)
+	specialistURL := modelEndpoint(&specialistCalls)
 
 	const key = "runtime-goal-test-owner-key"
 	cfg := config.Load()
@@ -111,24 +111,52 @@ func TestRuntimeGoalPlanner(t *testing.T) {
 		fmt.Sprintf(`{"scope":{"agentId":"goal-planner","provider":"openai","action":"generate"},"secret":%q,"expiresAt":%q}`, testCredential, expiry), http.StatusNoContent)
 	call(t, http.MethodPut, "/api/v1/models/connections/test-cloud",
 		fmt.Sprintf(`{"provider":"openai","enabled":true,"endpoint":%q,"credentialId":"test-planner","models":["default-planner"]}`, cloudURL), http.StatusOK)
-	call(t, http.MethodPut, "/api/v1/models/connections/test-local",
-		fmt.Sprintf(`{"provider":"local","enabled":true,"endpoint":%q,"models":["override-planner","specialist-model"]}`, localURL), http.StatusOK)
+	call(t, http.MethodPut, "/api/v1/models/connections/local-planner",
+		fmt.Sprintf(`{"provider":"local","enabled":true,"endpoint":%q,"models":["override-planner"]}`, localURL), http.StatusOK)
+	call(t, http.MethodPut, "/api/v1/models/connections/local-specialist",
+		fmt.Sprintf(`{"provider":"local","enabled":true,"endpoint":%q,"models":["specialist-model"]}`, specialistURL), http.StatusOK)
 	call(t, http.MethodPost, "/api/v1/catalog/agents",
 		`{"id":"test-specialist","name":"Test specialist","role":"EXECUTOR","provider":"local","model":"specialist-model","systemPrompt":"Help.","capabilities":["triage"]}`, http.StatusCreated)
 	call(t, http.MethodPost, "/api/v1/catalog/agents/test-specialist/versions/1/publish", "", http.StatusOK)
 
+	t.Run("workspace quota prevents model contact", func(t *testing.T) {
+		before := cloudCalls.Load()
+		call(t, http.MethodPut, "/api/v1/budget", `{"maxTokensPerDay":1}`, http.StatusOK)
+		defer call(t, http.MethodPut, "/api/v1/budget", `{}`, http.StatusOK)
+		call(t, http.MethodPost, "/api/v1/goals", `{"goal":"Triage intake","usePlanner":true}`, http.StatusTooManyRequests)
+		if cloudCalls.Load() != before {
+			t.Fatal("planner contacted the provider despite the workspace token cap")
+		}
+	})
+	t.Run("rejected plan charges workspace without enrolling a run", func(t *testing.T) {
+		call(t, http.MethodPost, "/api/v1/goals", `{"goal":"bad-json","usePlanner":true}`, http.StatusBadRequest)
+		var budget store.BudgetSummary
+		out := call(t, http.MethodGet, "/api/v1/budget", "", http.StatusOK)
+		if err := json.Unmarshal(out.Body.Bytes(), &budget); err != nil {
+			t.Fatal(err)
+		}
+		if budget.UsedTokens != 20 || budget.ReservedTokens != 0 {
+			t.Fatalf("unexpected usage for rejected plan: %+v", budget)
+		}
+		out = call(t, http.MethodGet, "/api/v1/goals", "", http.StatusOK)
+		if !strings.Contains(out.Body.String(), `"goals":[]`) {
+			t.Fatalf("rejected plan created a run: %s", out.Body)
+		}
+	})
 	t.Run("startup default", func(t *testing.T) {
+		before := cloudCalls.Load()
 		out := call(t, http.MethodPost, "/api/v1/goals", `{"goal":"Triage intake","usePlanner":true}`, http.StatusAccepted)
 		var plan executor.GoalPlan
 		if err := json.Unmarshal(out.Body.Bytes(), &plan); err != nil {
 			t.Fatal(err)
 		}
-		if plan.Planner != "llm" || len(plan.Selections) != 1 || plan.Selections[0].StepID != "by-llm" || cloudCalls.Load() != 1 {
+		if plan.Planner != "llm" || len(plan.Selections) != 1 || plan.Selections[0].StepID != "by-llm" || cloudCalls.Load() != before+1 {
 			t.Fatalf("configured model did not plan the goal: %+v, model calls=%d", plan, cloudCalls.Load())
 		}
 	})
 	t.Run("request override", func(t *testing.T) {
 		beforeCloud, beforeLocal := cloudCalls.Load(), localCalls.Load()
+		beforeSpecialist := specialistCalls.Load()
 		out := call(t, http.MethodPost, "/api/v1/goals",
 			`{"goal":"Triage intake","usePlanner":true,"plannerProvider":"local","plannerModel":"override-planner","privacy":"local_only"}`, http.StatusAccepted)
 		if !strings.Contains(out.Body.String(), `"planner":"llm"`) || localCalls.Load() <= beforeLocal || cloudCalls.Load() != beforeCloud {
@@ -148,6 +176,9 @@ func TestRuntimeGoalPlanner(t *testing.T) {
 			}
 			switch state.Status {
 			case store.RunCompleted:
+				if specialistCalls.Load() != beforeSpecialist+1 || localCalls.Load() != beforeLocal+1 {
+					t.Fatal("specialist work missed the local connection declaring its model")
+				}
 				if cloudCalls.Load() != beforeCloud {
 					t.Fatal("local-only delegation reached the cloud model")
 				}
