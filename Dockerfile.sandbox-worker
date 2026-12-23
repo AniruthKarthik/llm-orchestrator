@@ -1,0 +1,10 @@
+FROM golang:1.25.9-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY cmd/sandbox-worker/*.go ./cmd/sandbox-worker/
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /sandbox-worker ./cmd/sandbox-worker
+
+FROM scratch
+COPY --from=build /sandbox-worker /sandbox-worker
+USER 65534:65534
+ENTRYPOINT ["/sandbox-worker", "job"]
