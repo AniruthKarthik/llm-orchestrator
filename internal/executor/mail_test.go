@@ -472,3 +472,107 @@ func TestLegacyMailCredentialRequiresEndpointEnrollment(t *testing.T) {
 	}
 
 }
+
+func TestPostgresScheduledIMAPCursorSurvivesRestart(t *testing.T) {
+	ctx := t.Context()
+	db := newExecutorPostgresTestStore(t)
+	const password = "scheduled-imap-fixture"
+	message := func(id string) string {
+		return fmt.Sprintf("Message-ID: <%s@fixture.test>\r\nFrom: sender@fixture.test\r\nSubject: Notice %s\r\n\r\nFixture message.\r\n", id, id)
+	}
+	server := startFakeIMAPServer(t, password, 42, map[uint32]string{1: message("first")})
+	host, port, err := net.SplitHostPort(server.ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vault, err := secrets.NewVault(db, base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{55}, 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expires := time.Now().UTC().Add(time.Hour)
+	destination := map[string]string{"imap.poll": "imap://" + server.ln.Addr().String()}
+	scopes := []string{imapReadScope}
+	if err := vault.PutConnectorGrant(ctx, "mail-watch-token", "", "imap_smtp", secrets.OAuthTokenBundle{
+		AccessToken: fmt.Sprintf(`{"username":"mailbox@fixture.test","password":%q}`, password),
+		ExpiresAt:   expires, Scopes: scopes, MailDestinations: destination,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.PutConnectorGrant(ctx, store.ConnectorGrant{
+		ID: "mail-watch", Provider: "imap_smtp", GrantType: store.GrantTeam, Status: store.ConnectorConnected,
+		AuthURL: "https://fixture.test/authorize", TokenURL: "https://fixture.test/token", ClientID: "fixture",
+		AccountLabel: "mailbox@fixture.test", CredentialID: "mail-watch-token", RequestedScopes: scopes, GrantedScopes: scopes,
+		ExpiresAt: &expires, MailDestinations: destination,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task := core.NewTask("poll", "mail-watcher", "imap.poll", "", map[string]any{
+		"connectorId": "mail-watch", "host": host, "port": port, "useTLS": false, "allowInsecureLocal": true,
+		"mailbox": "INBOX", "allowedMailboxes": []any{"INBOX"},
+	}, nil)
+	workflow := testWorkflow(t, "mail-watcher", task)
+	if err := db.SaveDefinition(ctx, store.Definition{
+		Workflow: store.WorkflowToRecord(workflow),
+		Tasks:    []store.TaskRecord{store.TaskToRecord(workflow.ID, task)},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	firstSlot := time.Now().UTC().Truncate(time.Second)
+	if _, err := db.PutSchedule(ctx, store.ScheduleRecord{
+		ID: "watch-inbox", WorkflowID: workflow.ID, Name: "Watch inbox",
+		Kind: store.ScheduleKindInterval, IntervalSeconds: 60, Timezone: "UTC", Enabled: true,
+		MissedPolicy: store.MissedCatchUpOne, OverlapPolicy: store.ScheduleOverlapSkip, NextRunAt: &firstSlot,
+		ExecutionIdentity: store.AdmissionIdentity{MemberID: "owner", KeyDigest: "owner"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	newScheduler := func() *Scheduler {
+		e := newLifecycleExecutor(db, nil)
+		e.SetConnectorTokenResolver(vault)
+		return NewScheduler(db, e, time.Minute)
+	}
+	checkDelivery := func(slot time.Time, before, after string, uid float64) {
+		t.Helper()
+		delivery, err := db.GetScheduleDelivery(ctx, "watch-inbox", slot)
+		if err != nil || delivery.Status != store.DeliveryCompleted ||
+			delivery.CursorBefore != before || delivery.CursorAfter != after {
+			t.Fatalf("unexpected delivery: %+v (%v)", delivery, err)
+		}
+		run, err := db.GetRun(ctx, delivery.RunID)
+		if err != nil || len(run.Tasks) != 1 {
+			t.Fatalf("unexpected run tasks: %+v (%v)", run.Tasks, err)
+		}
+		items, _ := run.Tasks[0].Output["messages"].([]any)
+		if len(items) != 1 {
+			t.Fatalf("unexpected number of emitted messages: %d", len(items))
+		}
+		item, _ := items[0].(map[string]any)
+		if item["uid"] != uid {
+			t.Fatalf("unexpected emitted UID: %v", item["uid"])
+		}
+	}
+
+	if err := newScheduler().Tick(ctx, firstSlot); err != nil {
+		t.Fatal(err)
+	}
+	checkDelivery(firstSlot, "", "42:1", 1)
+
+	server.mu.Lock()
+	server.msgs[2] = message("second")
+	server.mu.Unlock()
+	restarted := newScheduler()
+	secondSlot := firstSlot.Add(time.Minute)
+	if err := restarted.Tick(ctx, secondSlot); err != nil {
+		t.Fatal(err)
+	}
+	checkDelivery(secondSlot, "42:1", "42:2", 2)
+	if err := restarted.Tick(ctx, secondSlot); err != nil {
+		t.Fatal(err)
+	}
+	deliveries, err := db.ListScheduleDeliveries(ctx, "watch-inbox", 10)
+	if err != nil || len(deliveries) != 2 {
+		t.Fatalf("repeated tick changed deliveries: %v (%v)", deliveries, err)
+	}
+}

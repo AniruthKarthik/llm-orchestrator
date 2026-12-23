@@ -104,6 +104,52 @@ An owner enrolls an `imap_smtp` connector through its existing connect route. Su
 
 A worker checks the requested host, port, and transport before dialing. Migration 41 leaves legacy connector credentials in place and requires fresh consent with a reviewed destination before mailbox use. Administrators can identify legacy connectors by `provider = 'imap_smtp'` with a SQL NULL in `connector_grants.mail_destinations`.
 
+### Scheduled inbox polling
+
+Use the server’s durable scheduler to poll a mailbox while the service is running. Enroll an `imap_smtp` connector with `imap.read` and a reviewed `imap.poll` destination. Use PostgreSQL to retain deliveries and the cursor across restarts.
+
+Create a workflow with `POST /api/v1/workflows`. Replace the connector and host with the enrolled values.
+
+```json
+{
+  "id": "inbox-poll",
+  "name": "Poll Operations inbox",
+  "tasks": [
+    {
+      "id": "poll-inbox",
+      "name": "imap.poll",
+      "input": {
+        "connectorId": "operations-mail",
+        "host": "imap.example.com",
+        "port": 993,
+        "mailbox": "INBOX",
+        "allowedMailboxes": ["INBOX"],
+        "maxMessages": 20,
+        "saveAttachments": false
+      }
+    }
+  ]
+}
+```
+
+Create its schedule with `POST /api/v1/schedules` as an operator or owner whose connector grant authorizes the poll.
+
+```json
+{
+  "id": "operations-inbox-watch",
+  "name": "Watch Operations inbox",
+  "workflowId": "inbox-poll",
+  "kind": "interval",
+  "intervalSeconds": 60,
+  "timezone": "UTC",
+  "enabled": true,
+  "missedPolicy": "catch_up_one",
+  "overlapPolicy": "skip"
+}
+```
+
+Inspect `GET /api/v1/schedules/operations-inbox-watch/deliveries` for the run ID and cursor before and after each poll. The scheduler passes the last successful cursor into the next run, and the worker deduplicates mailbox UIDs within each UIDVALIDITY epoch. Downstream tasks can read the poll output and act on newly returned messages. Keep one `imap.poll` task per scheduled workflow so cursor ownership is unambiguous.
+
 ## External worker and gateway completion
 
 A named `sandbox.run` target uses the existing external worker claim and result routes. Its action type must be `sandbox.run`. The task completes after a durable worker result. The claim response's `maxOutputBytes` is the effective assignment limit.

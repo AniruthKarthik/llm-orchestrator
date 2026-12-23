@@ -1,7 +1,10 @@
 package executor
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,5 +88,35 @@ func TestToolUncertaintyKeepsProviderHealthy(t *testing.T) {
 	pool.RecordOutcome("healthy-model", store.ErrEffectUncertain)
 	if !pool.isHealthy("healthy-model") {
 		t.Fatal("tool uncertainty put the model connection in cooldown")
+	}
+}
+
+func TestModelTelemetryRollingWindowAndBoundedConnections(t *testing.T) {
+	pool := NewModelPool(store.NewMemoryStore())
+	pool.recordModelSample("evicted", time.Millisecond, nil)
+
+	var writers sync.WaitGroup
+	for range 100 {
+		writers.Go(func() {
+			pool.recordModelSample("active", time.Millisecond, nil)
+			_, _ = pool.ConnectionTelemetry("active")
+		})
+	}
+	writers.Wait()
+
+	for range 32 {
+		pool.recordModelSample("active", 3*time.Millisecond, errors.New("test provider error"))
+	}
+	pool.recordModelSample("active", time.Second, context.Canceled)
+	metrics, ok := pool.ConnectionTelemetry("active")
+	if !ok || metrics.SampleCount != 64 || metrics.SuccessCount != 32 || metrics.ErrorCount != 32 ||
+		metrics.AverageLatencyMs != 2 || metrics.LastLatencyMs != 3 || metrics.LastObservedAt.IsZero() {
+		t.Fatalf("unexpected rolling telemetry: %+v", metrics)
+	}
+	for i := range 255 {
+		pool.recordModelSample(fmt.Sprintf("connection-%d", i), time.Millisecond, nil)
+	}
+	if _, ok := pool.ConnectionTelemetry("evicted"); ok || len(pool.telemetry) != 256 {
+		t.Fatalf("expected oldest of 257 histories to be evicted, got %d histories", len(pool.telemetry))
 	}
 }

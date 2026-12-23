@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
@@ -87,7 +88,8 @@ func (p workspaceGoalPlanner) Plan(ctx context.Context, req GoalPlannerRequest) 
 	planner := LLMGoalPlanner{
 		Provider: prov,
 		Model:    model,
-		recordOutcome: func(err error) {
+		recordAttempt: func(latency time.Duration, err error) {
+			p.pool.recordModelSample(conn.ID, latency, err)
 			p.pool.RecordOutcome(conn.ID, err)
 		},
 	}
@@ -98,7 +100,7 @@ func (p workspaceGoalPlanner) Plan(ctx context.Context, req GoalPlannerRequest) 
 type LLMGoalPlanner struct {
 	Provider      providers.Provider
 	Model         string
-	recordOutcome func(error)
+	recordAttempt func(time.Duration, error)
 }
 
 func (p LLMGoalPlanner) Plan(ctx context.Context, req GoalPlannerRequest) ([]GoalPlanStep, error) {
@@ -145,9 +147,14 @@ func (p LLMGoalPlanner) Plan(ctx context.Context, req GoalPlannerRequest) ([]Goa
 			return nil, err
 		}
 	}
+	started := time.Now()
 	resp, err := p.Provider.Generate(ctx, genReq)
-	if p.recordOutcome != nil {
-		p.recordOutcome(err)
+	latency := time.Since(started)
+	if err == nil && resp == nil {
+		err = fmt.Errorf("%w: planner returned empty response", store.ErrInvalid)
+	}
+	if p.recordAttempt != nil {
+		p.recordAttempt(latency, err)
 	}
 	var actual int64
 	if resp != nil {
@@ -158,9 +165,6 @@ func (p LLMGoalPlanner) Plan(ctx context.Context, req GoalPlannerRequest) ([]Goa
 	}
 	if err != nil {
 		return nil, err
-	}
-	if resp == nil {
-		return nil, fmt.Errorf("%w: planner returned empty response", store.ErrInvalid)
 	}
 	cleaned := stripJSONFence(resp.Content)
 	var envelope struct {

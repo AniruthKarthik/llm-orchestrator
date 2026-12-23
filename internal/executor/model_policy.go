@@ -58,19 +58,22 @@ type healthEntry struct {
 // ModelPool routes tasks across workspace-scoped ModelConnections with per-connection
 // rate limiting, outage cooldowns, privacy ceilings, and explicit fallback chains.
 type ModelPool struct {
-	store    store.ModelConnectionStore
-	mu       sync.Mutex
-	limiters map[string]limiterEntry
-	health   map[string]healthEntry
-	nowFn    func() time.Time
+	store             store.ModelConnectionStore
+	mu                sync.Mutex
+	limiters          map[string]limiterEntry
+	health            map[string]healthEntry
+	telemetry         map[string]*modelAttemptHistory
+	telemetrySequence uint64
+	nowFn             func() time.Time
 }
 
 func NewModelPool(s store.ModelConnectionStore) *ModelPool {
 	return &ModelPool{
-		store:    s,
-		limiters: make(map[string]limiterEntry),
-		health:   make(map[string]healthEntry),
-		nowFn:    time.Now,
+		store:     s,
+		limiters:  make(map[string]limiterEntry),
+		health:    make(map[string]healthEntry),
+		telemetry: make(map[string]*modelAttemptHistory),
+		nowFn:     time.Now,
 	}
 }
 
@@ -513,6 +516,9 @@ func (e *Executor) executeRoutedAgent(
 			WithEventSink(e.publishEvent).
 			WithProviderResolver(staticProviderResolver{provider: prov}).
 			WithManagedProviders(false).
+			WithGenerationObserver(func(latency time.Duration, err error) {
+				e.modelPool.recordModelSample(conn.ID, latency, err)
+			}).
 			WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy, goal: execCtx.goalBudget}).
 			WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy).
 			WithToolInvoker(invoker)
