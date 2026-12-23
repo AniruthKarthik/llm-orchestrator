@@ -34,6 +34,20 @@ func taskPrivacyTier(task *core.Task) string {
 	return ""
 }
 
+func embedKnowledgeQuery(ctx context.Context, emb providers.EmbeddingProvider, query string) ([]float32, error) {
+	if !emb.IsLocal() {
+		query = providers.RedactEmbeddingText(query)
+	}
+	vecs, err := emb.Embed(ctx, []string{query})
+	if err != nil {
+		return nil, err
+	}
+	if len(vecs) != 1 {
+		return nil, nil
+	}
+	return vecs[0], nil
+}
+
 func buildKnowledgeChunks(input map[string]any, ws string, readFile func(core.FileHandle) (store.FileRecord, error)) ([]store.KnowledgeChunk, error) {
 	locPrefix, _ := input["locationPrefix"].(string)
 	locPrefix = strings.TrimSpace(locPrefix)
@@ -225,15 +239,12 @@ func (w knowledgeWorker) Execute(ctx context.Context, execCtx *ExecutionContext,
 			if pErr := providers.CheckEmbeddingPrivacy(emb, taskPrivacyTier(task)); pErr != nil {
 				return nil, fmt.Errorf("%w: %v", ErrPrivacyViolation, pErr)
 			}
-			qText := query
-			if !emb.IsLocal() {
-				qText = providers.RedactEmbeddingText(query)
-			}
-			if vecs, eErr := emb.Embed(ctx, []string{qText}); eErr == nil && len(vecs) == 1 {
-				queryVec = vecs[0]
-			}
+			// Explicit search retains its lexical fallback on embedding failure.
+			queryVec, _ = embedKnowledgeQuery(ctx, emb, query)
 		}
+		connectorID, _ := task.Input["connectorId"].(string)
 		hits, err := w.executor.store.SearchKnowledge(ctx, store.KnowledgeQuery{
+			ConnectorID:  strings.TrimSpace(connectorID),
 			Query:        query,
 			QueryVector:  queryVec,
 			MemberID:     strings.TrimSpace(memberID),

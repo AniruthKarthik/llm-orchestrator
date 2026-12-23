@@ -495,7 +495,15 @@ func (e *Executor) executeRoutedAgent(
 		localReg := agents.NewAgentRegistry()
 		_ = localReg.Register(cloned)
 
-		taskCopy := task.Snapshot()
+		privacy := policy.Privacy
+		if conn.Privacy == store.PrivacyLocalOnly {
+			privacy = store.PrivacyLocalOnly
+		}
+		withRecall, err := e.withAutomaticRecall(ctx, execCtx, task, cloned.ID, privacy)
+		if err != nil {
+			return nil, err
+		}
+		taskCopy := withRecall.Snapshot()
 		opts := taskCopy.Options.Clone()
 		opts.Credential = conn.ID
 		taskCopy.Options = opts

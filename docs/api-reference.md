@@ -129,3 +129,9 @@ Set `usePlanner: true` to require LLM planning. The configured default model can
 - In Discord, use the `/goal` application command with its string `prompt` option. The acknowledgement includes the goal run ID.
 
 The sender needs an active channel identity and a live operator or owner role in an allowed room. The command uses capability matching and the existing goal size limit of 16 KiB. The workspace can enroll up to 30 chat goals per minute, subject to its concurrent run quota. Delivery IDs and admitted runs commit together. Repeated deliveries are acknowledged without creating a second goal.
+
+### Automatic recall
+
+Set `options.recall.knowledge: true` or `options.recall.memory: true` on an agent task in a workflow definition. Both default to off. Knowledge recall searches from the task prompt or run goal using the admitted actor’s live access. Set `options.recall.connectorId` to narrow results to one connector. Explicit `memory_context` or `knowledge_context` input takes precedence for that source.
+
+The agent receives up to four recent workspace or agent-private memories and up to four authorized active knowledge excerpts with citations. Retrieved context is redacted and fenced as reference data within the task’s context budget. A `local_only` route uses lexical recall when the configured embedding provider is external. The knowledge search API also accepts a `connectorId` filter.

@@ -13,7 +13,7 @@ set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 dump_file="$tmp/orchestrator.dump"
-expected_version="${EXPECTED_MIGRATION_VERSION:-45}"
+expected_version="${EXPECTED_MIGRATION_VERSION:-46}"
 
 query() {
     local dsn=$1

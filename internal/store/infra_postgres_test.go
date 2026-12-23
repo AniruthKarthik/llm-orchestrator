@@ -203,7 +203,7 @@ func TestPostgresFileMaxBytesAbove8MiB(t *testing.T) {
 	}
 }
 
-func TestPostgresMigrations43To45DownAndUp(t *testing.T) {
+func TestPostgresMigrations43To46DownAndUp(t *testing.T) {
 	dsn := postgresTestSchema(t)
 	m, err := migrate.New("file://"+postgresTestMigrations, dsn)
 	if err != nil {
@@ -215,23 +215,23 @@ func TestPostgresMigrations43To45DownAndUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	ver, dirty, err := m.Version()
-	if err != nil || dirty || ver != 45 {
-		t.Fatalf("expected clean version 45 after Up, got v=%d dirty=%v err=%v", ver, dirty, err)
+	if err != nil || dirty || ver != 46 {
+		t.Fatalf("expected clean version 46 after Up, got v=%d dirty=%v err=%v", ver, dirty, err)
 	}
-	// Roll back 000045, 000044, 000043 -> expect clean version 42.
-	if err := m.Steps(-3); err != nil {
-		t.Fatalf("rollback 45->42 failed: %v", err)
+	// Roll back 000046 through 000043 -> expect clean version 42.
+	if err := m.Steps(-4); err != nil {
+		t.Fatalf("rollback 46->42 failed: %v", err)
 	}
 	ver, dirty, err = m.Version()
 	if err != nil || dirty || ver != 42 {
 		t.Fatalf("expected clean version 42 after rollback, got v=%d dirty=%v err=%v", ver, dirty, err)
 	}
-	// Re-apply 43->45 -> expect clean version 45.
+	// Re-apply 43->46 -> expect clean version 46.
 	if err := m.Up(); err != nil {
-		t.Fatalf("re-apply 42->45 failed: %v", err)
+		t.Fatalf("re-apply 42->46 failed: %v", err)
 	}
 	ver, dirty, err = m.Version()
-	if err != nil || dirty || ver != 45 {
-		t.Fatalf("expected clean version 45 after re-apply, got v=%d dirty=%v err=%v", ver, dirty, err)
+	if err != nil || dirty || ver != 46 {
+		t.Fatalf("expected clean version 46 after re-apply, got v=%d dirty=%v err=%v", ver, dirty, err)
 	}
 }
