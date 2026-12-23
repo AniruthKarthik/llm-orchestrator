@@ -3,6 +3,8 @@ import { useParams } from 'react-router-dom';
 import { Download, Loader2, Lock, Send, FileText, Sun, Moon, RefreshCw, AlertCircle } from 'lucide-react';
 import { useTheme } from '@/hooks/useTheme';
 import { StatusBadge, ErrorAlert } from '@/components/ui/primitives';
+import { PublishedOutput } from '@/components/PublishedOutput';
+import { publishedDownloadPath } from '@/lib/publishedOutput';
 
 interface FieldSpec {
   type: string;
@@ -47,23 +49,13 @@ interface AppRunDetail {
   message?: string;
   progress: AppRunProgress;
   outputs: Array<{ artifactId: string; name: string; type: string; data: unknown }>;
-  artifacts: Array<{ id: string; name: string; type: string; downloadUrl: string }>;
-  files: Array<{ id: string; version: number; name: string; mediaType: string; downloadUrl: string }>;
+  artifacts: Array<{ id: string; name: string; type: string }>;
+  files: Array<{ id: string; version: number; name: string; mediaType: string }>;
 }
 
 type AppPhase = 'no-key' | 'loading' | 'ready' | 'denied' | 'error';
 
 const fieldClass = 'w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors';
-
-function renderOutputData(data: unknown): string {
-  if (typeof data === 'string') return data;
-  if (data && typeof data === 'object' && !Array.isArray(data)) {
-    const obj = data as Record<string, unknown>;
-    if (typeof obj.response === 'string') return obj.response;
-    if (typeof obj.output === 'string') return obj.output;
-  }
-  return JSON.stringify(data, null, 2);
-}
 
 function errorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error && err.message) return err.message;
@@ -101,7 +93,7 @@ function PublishedAppInner({ slug }: { slug: string }) {
       if (init?.body && !headers.has('Content-Type')) {
         headers.set('Content-Type', 'application/json');
       }
-      return fetch(path, { ...init, headers });
+      return fetch(path, { ...init, headers, mode: 'same-origin', redirect: 'error' });
     },
     [token],
   );
@@ -193,6 +185,8 @@ function PublishedAppInner({ slug }: { slug: string }) {
           return;
         }
         const detail = (await res.json()) as AppRunDetail;
+        if (controller.signal.aborted) return;
+        if (detail.runId !== runId) throw new Error('The server returned a different run.');
         setActiveRun(detail);
         setPendingRunId(null);
         setError('');
@@ -310,7 +304,11 @@ function PublishedAppInner({ slug }: { slug: string }) {
     }
   };
 
-  const downloadProtected = async (url: string, filename: string) => {
+  const downloadProtected = async (url: string | null, filename: string) => {
+    if (!url) {
+      setError('Download is unavailable for this run.');
+      return;
+    }
     setError('');
     try {
       const res = await authFetch(url);
@@ -523,7 +521,7 @@ function PublishedAppInner({ slug }: { slug: string }) {
           <section className="rounded-xl border border-border bg-card p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
               <div className="flex items-center gap-2">
-                <span className="font-semibold text-foreground">Latest run<span className="sr-only"> Run {activeRun.status}</span></span>
+                <h2 className="font-semibold text-foreground">Run results<span className="sr-only"> Run {activeRun.status}</span></h2>
                 <StatusBadge status={activeRun.status} />
               </div>
               <span className="text-xs text-muted-foreground tabular-nums">
@@ -537,10 +535,7 @@ function PublishedAppInner({ slug }: { slug: string }) {
             {activeRun.outputs.length > 0 && (
               <div className="space-y-3">
                 {activeRun.outputs.map((out) => (
-                  <div key={out.artifactId} className="rounded-lg border border-border bg-muted/30 p-3.5 space-y-1.5">
-                    <div className="text-xs font-semibold text-foreground">{out.name}</div>
-                    <pre className="text-xs whitespace-pre-wrap break-words font-sans text-foreground leading-relaxed">{renderOutputData(out.data)}</pre>
-                  </div>
+                  <PublishedOutput key={out.artifactId} name={out.name} type={out.type} data={out.data} reportMode={meta.mode === 'report'} />
                 ))}
               </div>
             )}
@@ -550,7 +545,10 @@ function PublishedAppInner({ slug }: { slug: string }) {
                   <button
                     key={art.id}
                     type="button"
-                    onClick={() => void downloadProtected(art.downloadUrl, `${art.name}.json`)}
+                    onClick={() => void downloadProtected(
+                      publishedDownloadPath(slug, activeRun.runId, { kind: 'artifact', id: art.id }),
+                      art.name.toLowerCase().endsWith('.json') ? art.name : art.name + '.json',
+                    )}
                     className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium hover:bg-secondary transition-colors"
                   >
                     <Download size={12} /> {art.name}
@@ -560,7 +558,10 @@ function PublishedAppInner({ slug }: { slug: string }) {
                   <button
                     key={`${file.id}@${file.version}`}
                     type="button"
-                    onClick={() => void downloadProtected(file.downloadUrl, file.name)}
+                    onClick={() => void downloadProtected(
+                      publishedDownloadPath(slug, activeRun.runId, { kind: 'file', id: file.id, version: file.version }),
+                      file.name,
+                    )}
                     className="inline-flex items-center gap-1.5 rounded-md border border-primary/40 bg-primary-soft px-3 py-1.5 text-xs font-medium text-primary hover:opacity-90"
                   >
                     <Download size={12} /> {file.name}

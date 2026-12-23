@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -21,28 +22,20 @@ import (
 
 const appTokenPrefix = "app_"
 
+var appOutputKeySeparators = strings.NewReplacer("_", "", "-", "", " ", "")
+
 var forbiddenAppOutputKeys = map[string]bool{
-	"credential":     true,
-	"credentialid":   true,
-	"connectorid":    true,
-	"apikey":         true,
-	"api_key":        true,
-	"accesstoken":    true,
-	"access_token":   true,
-	"refreshtoken":   true,
-	"refresh_token":  true,
-	"clientsecret":   true,
-	"client_secret":  true,
-	"secret":         true,
-	"secretref":      true,
-	"authorization":  true,
-	"signingsecret":  true,
-	"signing_secret": true,
-	"webhooksecret":  true,
-	"webhook_secret": true,
-	"system_prompt":  true,
-	"stack":          true,
-	"error":          true,
+	"accesstoken": true, "apikey": true, "apitoken": true, "apptoken": true,
+	"authorization": true, "base64": true, "bearertoken": true,
+	"clientsecret": true, "clientsecretref": true, "codeverifier": true,
+	"connectorid": true, "cookie": true, "csrftoken": true,
+	"credential": true, "credentialid": true, "credentialref": true, "error": true,
+	"idtoken": true, "internal": true, "internalnote": true, "internalnotes": true,
+	"oidcclientsecret": true, "passwd": true,
+	"password": true, "privatekey": true, "rawresponse": true, "refreshtoken": true,
+	"secret": true, "secretref": true, "sessiontoken": true, "signature": true,
+	"signingsecret": true, "stack": true, "stacktrace": true, "systemprompt": true,
+	"token": true, "tokendigest": true, "webhooksecret": true,
 }
 
 var defaultAppOutputKeys = map[string]bool{
@@ -458,15 +451,56 @@ func appRunProgress(tasks []store.TaskRecord) map[string]int {
 	return p
 }
 
+func decodeAppOutput(raw []byte) (any, bool) {
+	if !json.Valid(raw) {
+		return nil, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	err := decoder.Decode(&value)
+	return value, err == nil
+}
+
+func decodeStructuredAppText(text string) (any, bool) {
+	for {
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" || !strings.ContainsRune(`{["`, rune(trimmed[0])) {
+			return nil, false
+		}
+		value, ok := decodeAppOutput([]byte(trimmed))
+		if !ok {
+			return nil, false
+		}
+		switch decoded := value.(type) {
+		case map[string]any, []any:
+			return decoded, true
+		case string:
+			text = decoded
+		default:
+			return nil, false
+		}
+	}
+}
+
 func filterAppOutputValue(v any, allowList map[string]bool, topLevel bool) (any, bool) {
 	switch typed := v.(type) {
 	case string:
+		if parsed, ok := decodeStructuredAppText(typed); ok {
+			// Keep approved text fields as text after removing nested secrets.
+			filtered, keep := filterAppOutputValue(parsed, allowList, topLevel)
+			if !keep {
+				return nil, false
+			}
+			raw, err := json.Marshal(filtered)
+			return string(raw), err == nil
+		}
 		return observer.RedactString(typed), true
 	case map[string]any:
 		out := make(map[string]any)
 		for k, val := range typed {
 			lower := strings.ToLower(k)
-			if forbiddenAppOutputKeys[lower] {
+			if forbiddenAppOutputKeys[appOutputKeySeparators.Replace(lower)] {
 				continue
 			}
 			if topLevel {
@@ -503,11 +537,22 @@ func filterArtifactForApp(art store.ArtifactRecord, allowedOutputs []string) (an
 	for _, name := range allowedOutputs {
 		allowSet[name] = true
 	}
-	var parsed = art.Data
-	if s, ok := art.Data.(string); ok {
-		var tmp any
-		if json.Unmarshal([]byte(s), &tmp) == nil {
-			parsed = tmp
+	// Memory stores can retain typed maps, slices, and structs. Normalize to
+	// the same JSON representation used by persisted artifacts before filtering.
+	raw, err := json.Marshal(art.Data)
+	if err != nil {
+		return nil, false
+	}
+	parsed, ok := decodeAppOutput(raw)
+	if !ok {
+		return nil, false
+	}
+	if text, ok := parsed.(string); ok {
+		// Resolve encoded root objects before selecting the release field policy.
+		if value, structured := decodeStructuredAppText(text); structured {
+			parsed = value
+		} else if value, decoded := decodeAppOutput([]byte(text)); decoded {
+			parsed = value
 		}
 	}
 	// If artifact name itself is explicitly allowlisted, still redact sensitive nested keys.
@@ -530,8 +575,7 @@ func collectArtifactFileHandles(v any, workspaceID string, out map[string]core.F
 	if s, isStr := v.(string); isStr {
 		trimmed := strings.TrimSpace(s)
 		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-			var decoded any
-			if json.Unmarshal([]byte(trimmed), &decoded) == nil {
+			if decoded, ok := decodeAppOutput([]byte(trimmed)); ok {
 				v = decoded
 			}
 		}
@@ -545,8 +589,8 @@ func collectArtifactFileHandles(v any, workspaceID string, out map[string]core.F
 			if err != nil {
 				return
 			}
-			var decoded any
-			if json.Unmarshal(raw, &decoded) != nil {
+			decoded, ok := decodeAppOutput(raw)
+			if !ok {
 				return
 			}
 			v = decoded
@@ -559,9 +603,15 @@ func collectArtifactFileHandles(v any, workspaceID string, out map[string]core.F
 				var ver int
 				switch n := typed["version"].(type) {
 				case float64:
-					ver = int(n)
+					if candidate := int(n); float64(candidate) == n {
+						ver = candidate
+					}
 				case int:
 					ver = n
+				case json.Number:
+					if candidate, err := strconv.Atoi(string(n)); err == nil {
+						ver = candidate
+					}
 				}
 				if ver >= 1 {
 					key := fmt.Sprintf("%s@%d", id, ver)

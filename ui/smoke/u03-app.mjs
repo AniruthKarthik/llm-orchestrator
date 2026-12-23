@@ -73,8 +73,24 @@ async function runU03(browser, base) {
           id: 'summarize',
           name: 'Summarize',
           provider: 'browser-smoke',
-          model: 'local-echo',
-          input: { prompt: 'Generated brief ready' },
+          model: 'app-report',
+          input: { prompt: JSON.stringify({
+            report: '# Weekly forecast\n\n**Generated brief ready**\n\n- Revenue outlook\n- Expense outlook\n\n<img src="/artifact-preview-trap">\n[Blocked action](javascript:void(0))',
+            summary: 'Additional approved review note',
+            rows: Array.from({ length: 55 }, (_, index) => ({
+              Region: index === 0 ? 'West' : 'Region ' + index,
+              Total: index,
+              ...(index === 0 ? {
+                password: 'fixture-private-value',
+                private_key: 'fixture-signer-value',
+                internalNote: 'fixture-internal-value',
+              } : {}),
+            })),
+          }) },
+        }, {
+          id: 'report-file',
+          name: 'file.create',
+          input: { name: 'weekly-brief.txt', mediaType: 'text/plain', content: 'Downloadable weekly brief' },
         }],
       },
     },
@@ -92,7 +108,9 @@ async function runU03(browser, base) {
   await page.getByLabel('App title').fill('Weekly Brief App');
   await page.getByLabel('Pinned template instance').selectOption({ index: 1 });
   await page.getByLabel('App view mode').selectOption('form');
+  await page.getByLabel('Allowed outputs').fill('report, rows, summary, file');
   await page.getByLabel('Allow JSON artifact downloads').check();
+  await page.getByLabel('Allow generated file downloads').check();
   await page.getByRole('button', { name: 'Publish app release' }).click();
   await page.getByText(/Save the access key for/i).waitFor();
   const appToken = (await page.locator('div.font-mono.break-all.select-all').innerText()).trim();
@@ -116,7 +134,20 @@ async function runU03(browser, base) {
   await uPage.getByRole('textbox').fill('Q4 Growth');
   await uPage.getByRole('button', { name: 'Submit', exact: true }).click();
   await uPage.getByText('Run COMPLETED').waitFor();
-  await uPage.getByText('Generated brief ready').first().waitFor();
+  await uPage.getByRole('heading', { name: 'Weekly forecast' }).waitFor();
+  await uPage.getByText('Generated brief ready', { exact: true }).waitFor();
+  await uPage.getByRole('listitem').filter({ hasText: 'Revenue outlook' }).waitFor();
+  const table = uPage.getByRole('table');
+  assert.equal(await table.getByRole('columnheader').allTextContents().then((items) => items.join(', ')), 'Region, Total');
+  assert.equal(await table.getByRole('cell', { name: 'West', exact: true }).count(), 1);
+  assert.equal(await table.getByRole('row').count(), 51);
+  await uPage.getByText('Preview truncated.', { exact: true }).waitFor();
+  await uPage.getByText('More output', { exact: true }).click();
+  await uPage.getByText('Additional approved review note').waitFor();
+  await uPage.getByText('<img src="/artifact-preview-trap">', { exact: false }).first().waitFor();
+  assert.equal(await uPage.locator('img[src="/artifact-preview-trap"]').count(), 0);
+  assert.equal(await uPage.getByRole('link', { name: 'Blocked action' }).count(), 0);
+  assert.ok(!(await uPage.locator('body').innerText()).includes('fixture-private-value'));
 
   // Download artifact from the scoped app view.
   const [download] = await Promise.all([
@@ -125,7 +156,40 @@ async function runU03(browser, base) {
   ]);
   assert.equal(await download.failure(), null);
   const content = await readFile(await download.path(), 'utf8');
-  assert.ok(content.includes('Generated brief ready'), `Unexpected artifact content: ${content}`);
+  const exported = JSON.parse(content);
+  assert.ok(exported.report.includes('Generated brief ready'));
+  assert.equal(exported.rows.length, 55);
+  assert.deepEqual(exported.rows[0], { Region: 'West', Total: 0 });
+
+  const [fileDownload] = await Promise.all([
+    uPage.waitForEvent('download'),
+    uPage.getByRole('button', { name: 'weekly-brief.txt', exact: true }).click(),
+  ]);
+  assert.equal(fileDownload.suggestedFilename(), 'weekly-brief.txt');
+  assert.equal(await readFile(await fileDownload.path(), 'utf8'), 'Downloadable weekly brief');
+
+  const appHeaders = { Authorization: 'Bearer ' + appToken };
+  const runs = await uPage.request.get(base + '/api/v1/apps/weekly-brief/runs', { headers: appHeaders });
+  assert.equal(runs.status(), 200);
+  const [{ runId }] = await runs.json();
+  const runResponse = await uPage.request.get(base + '/api/v1/apps/weekly-brief/runs/' + runId, { headers: appHeaders });
+  assert.equal(runResponse.status(), 200);
+  const { artifacts, files } = await runResponse.json();
+  const secondRun = await uPage.request.post(base + '/api/v1/apps/weekly-brief/runs', {
+    headers: appHeaders, data: { inputs: { topic: 'Next week' } },
+  });
+  assert.equal(secondRun.status(), 202);
+  const { runId: secondRunId } = await secondRun.json();
+  assert.notEqual(secondRunId, runId);
+  const otherDetail = await uPage.request.get(base + '/api/v1/apps/weekly-brief/runs/' + secondRunId, { headers: appHeaders });
+  assert.equal(otherDetail.status(), 200);
+
+  for (const [item, status] of [[artifacts[0], 404], [files[0], 403]]) {
+    const wrongRunUrl = item.downloadUrl.replace('/runs/' + runId + '/', '/runs/' + secondRunId + '/');
+    const denied = await uPage.request.get(base + wrongRunUrl, { headers: appHeaders });
+    assert.equal(denied.status(), status);
+    assert.ok(!denied.headers()['content-disposition']);
+  }
 
   // Verify app token is blocked from operator APIs and /api/v1/session.
   for (const opPath of ['/api/v1/workflows', '/api/v1/executions', '/api/v1/session']) {
@@ -185,7 +249,7 @@ try {
   await waitForServer(base, child);
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE });
   await runU03(browser, base);
-  console.log('U03 published app browser suite passed: pinned template publish, standalone app shell, form run/progress/filtered output/artifact download, operator API blocking, and revocation.');
+  console.log('U03 published app browser suite passed: pinned template publish, standalone app shell, form run, bounded table and inert Markdown previews, filtered artifact and file downloads, wrong-run denial, and revocation.');
 } catch (error) {
   if (log) console.error(log.slice(-8_000));
   throw error;

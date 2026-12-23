@@ -80,6 +80,23 @@ Published releases record the team connectors declared by their template version
 
 Migration 39 enrolls legacy releases backed by connection-free published templates. Releases with missing template history or unproven connection bindings return HTTP 409 on new submissions. An authenticated publisher can publish a new release using a reviewed, pinned template instance. Administrators can identify affected releases through rows with a SQL NULL in `app_releases.connection_bindings`.
 
+
+### Published app results
+
+The selected run's pinned release decides which outputs, artifact downloads and generated files are available. Set the release's allowed output fields to match the workflow output. For example, approve `report` and `rows` to show a Markdown report followed by a table from this output.
+
+```json
+{
+  "report": "# Weekly forecast\n\n**Revenue outlook**",
+  "rows": [{"region": "West", "total": 42}, {"region": "East", "total": 17}]
+}
+```
+
+Arrays of records can appear directly in an approved artifact or under `rows`, `table`, `report`, `output`, or `response`. Text in `report` or `markdown`, Markdown artifact types, and text in report views support headings, lists, emphasis and code. HTML, images, and link syntax appear as inert text. Plain text and other JSON remain readable. Expand **More output** to see additional approved fields when an artifact also has a formatted report or table.
+
+A single table preview shows up to 50 rows and 12 columns, with up to 240 characters per cell. Text previews show up to 16,000 characters. Authorized artifact downloads contain the complete filtered JSON. A generated file is available only if the opted-in release exposes its exact handle and the file belongs to that run. The server removes known internal and credential fields from structured output and applies text redaction to report strings.
+
+
 ## Voice admission
 
 A signed voice turn records the delivery, current call state, and requested goal in one transaction. A transient admission error leaves the delivery eligible for retry. A duplicate acknowledged delivery returns its existing duplicate response. Concurrent turns cannot replace the link to a queued or running goal.
