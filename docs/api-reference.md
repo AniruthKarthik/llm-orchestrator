@@ -121,3 +121,11 @@ Use the global cursor endpoint for browser backfill across many workflows or sup
 | `POST /api/v1/files`, `PUT /api/v1/files/{id}` | Builder / Operator / Owner | Enforces configurable `MAX_FILE_BYTES` (default `8388608` / 8 MiB, max `67108864` / 64 MiB). |
 
 Set `usePlanner: true` to require LLM planning. The configured default model can be overridden with `plannerModel` and an optional `plannerProvider`. Supplying a planner override also requests LLM planning. Requests without either planner selection use capability matching. A requested planner without an available connection returns 503. Invalid planner output returns 400 before run admission. The optional `privacy: "local_only"` requires local routing for the planner and specialist tasks.
+
+### Start a goal from chat
+
+- In Slack, send an app mention followed by `goal <text>`. Subscribe the app to `app_mention` and use `POST /api/v1/channels/slack/events` as the Events API callback. [Slack app mention event](https://docs.slack.dev/reference/events/app_mention/)
+- In WhatsApp, send `goal <text>` to the mapped business phone number. The signed message must include a timestamp within five minutes of the server clock.
+- In Discord, use the `/goal` application command with its string `prompt` option. The acknowledgement includes the goal run ID.
+
+The sender needs an active channel identity and a live operator or owner role in an allowed room. The command uses capability matching and the existing goal size limit of 16 KiB. The workspace can enroll up to 30 chat goals per minute, subject to its concurrent run quota. Delivery IDs and admitted runs commit together. Repeated deliveries are acknowledged without creating a second goal.

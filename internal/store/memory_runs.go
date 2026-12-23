@@ -27,7 +27,7 @@ func (m *MemoryStore) CreateRun(ctx context.Context, run RunRecord, tasks []Task
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, exists := m.runs[run.ID]; exists {
+	if _, exists := m.runs[run.ID]; exists && run.Admission.ChannelGoal == nil {
 		return ErrConflict
 	}
 	if run.ParentID != "" {
@@ -63,6 +63,11 @@ func (m *MemoryStore) CreateRun(ctx context.Context, run RunRecord, tasks []Task
 	}
 	if admission := run.Admission.Voice; admission != nil {
 		if _, err := m.commitVoiceTransition(*admission, run.ID, run.Definition.RequestedBy); err != nil {
+			return err
+		}
+	}
+	if admission := run.Admission.ChannelGoal; admission != nil {
+		if err := m.admitChannelGoal(*admission, run.Definition.RequestedBy); err != nil {
 			return err
 		}
 	}

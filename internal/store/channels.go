@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,6 +61,165 @@ func (ci ChannelIdentity) AllowsRoom(roomID string) bool {
 		return true
 	}
 	return slices.Contains(ci.AllowedChannels, roomID)
+}
+
+// AllowsDiscordRoom applies both guild and channel restrictions to an interaction.
+func (ci ChannelIdentity) AllowsDiscordRoom(guildID, channelID string) bool {
+	var hasGuilds, hasChannels, guildMatch, channelMatch bool
+	for _, entry := range ci.AllowedChannels {
+		if strings.HasPrefix(entry, "guild:") {
+			hasGuilds = true
+			guildMatch = guildMatch || (guildID != "" && entry == "guild:"+guildID)
+		} else {
+			hasChannels = true
+			channelMatch = channelMatch || entry == channelID
+		}
+	}
+	return (!hasGuilds || guildMatch) && (!hasChannels || channelMatch)
+}
+
+const (
+	channelGoalRunPrefix = "channel-goal-"
+	channelGoalRateLimit = 30
+	channelGoalWindow    = time.Minute
+)
+
+var (
+	ErrChannelGoalDuplicate = errors.New("channel goal delivery already processed")
+	ErrChannelGoalRateLimit = errors.New("workspace chat goal intake limit reached")
+)
+
+// ChannelGoalAdmission binds an authenticated chat delivery to its workspace run.
+type ChannelGoalAdmission struct {
+	Channel        string
+	DeliveryID     string
+	ExternalUserID string
+	RoomID         string
+	GuildID        string
+}
+
+func (a ChannelGoalAdmission) RunID() string {
+	return fmt.Sprintf("%s%x", channelGoalRunPrefix, sha256.Sum256([]byte(a.Channel+"\x00"+a.DeliveryID)))
+}
+
+func (a ChannelGoalAdmission) validate(run RunRecord) error {
+	switch a.Channel {
+	case "slack", "whatsapp", "discord":
+	default:
+		return ErrInvalid
+	}
+	if a.DeliveryID == "" || len(a.DeliveryID) > 512 || strings.ContainsRune(a.DeliveryID, 0) ||
+		a.ExternalUserID == "" || a.RoomID == "" || run.ID != a.RunID() || run.WorkflowID != "goal-"+run.ID ||
+		run.ParentID != "" || run.Definition.GoalPlan == nil {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func (a ChannelGoalAdmission) authorizes(ci ChannelIdentity, actor string) bool {
+	if !ci.Enabled || actor == "" || ci.MemberID != actor {
+		return false
+	}
+	if a.Channel == "discord" {
+		return ci.AllowsDiscordRoom(a.GuildID, a.RoomID)
+	}
+	return ci.AllowsRoom(a.RoomID)
+}
+
+func (m *MemoryStore) admitChannelGoal(a ChannelGoalAdmission, actor string) error {
+	identity := m.channelIdentities[a.Channel+"\x00"+a.ExternalUserID]
+	if !a.authorizes(identity, actor) || (actor != "owner" && m.members[actor].Role != "operator") {
+		return ErrAdmissionActor
+	}
+	deliveryKey := a.Channel + "\x00" + a.DeliveryID
+	if _, exists := m.channelDeliveries[deliveryKey]; exists {
+		return ErrChannelGoalDuplicate
+	}
+	if _, exists := m.runs[a.RunID()]; exists {
+		return ErrConflict
+	}
+	limit := m.budget.MaxConcurrentRuns
+	cutoff := time.Now().UTC().Add(-channelGoalWindow)
+	var active, recent int
+	for _, entry := range m.runs {
+		run := entry.record
+		isChannelGoal := strings.HasPrefix(run.ID, channelGoalRunPrefix)
+		if isChannelGoal && run.CreatedAt.After(cutoff) {
+			recent++
+		}
+		if limit > 0 && (run.Status == RunRunning || (isChannelGoal && run.Status == RunQueued)) {
+			active++
+		}
+	}
+	if limit > 0 && active >= limit {
+		return ErrBudgetExhausted
+	}
+	if recent >= channelGoalRateLimit {
+		return ErrChannelGoalRateLimit
+	}
+	m.channelDeliveries[deliveryKey] = "PROCESSED"
+	return nil
+}
+
+func admitPostgresChannelGoal(ctx context.Context, tx pgx.Tx, a ChannelGoalAdmission, actor string) error {
+	policy, err := lockBudgetPolicy(ctx, tx)
+	if err != nil {
+		return err
+	}
+	identity, err := scanChannelIdentity(tx.QueryRow(ctx, `SELECT channel,external_user_id,member_id,allowed_channels,enabled,created_by,created_at
+		FROM channel_identities WHERE channel=$1 AND external_user_id=$2 FOR SHARE`, a.Channel, a.ExternalUserID))
+	if errors.Is(err, ErrNotFound) {
+		return ErrAdmissionActor
+	}
+	if err != nil {
+		return err
+	}
+	if !a.authorizes(identity, actor) {
+		return ErrAdmissionActor
+	}
+	if actor != "owner" {
+		var id string
+		err := tx.QueryRow(ctx, "SELECT id FROM workspace_members WHERE id=$1 AND role='operator' FOR SHARE", actor).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrAdmissionActor
+		}
+		if err != nil {
+			return err
+		}
+	}
+	var duplicate bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM channel_deliveries WHERE channel=$1 AND delivery_id=$2)`, a.Channel, a.DeliveryID).Scan(&duplicate); err != nil {
+		return err
+	}
+	if duplicate {
+		return ErrChannelGoalDuplicate
+	}
+
+	// The budget lock serializes check-and-create across chat deliveries and run starts.
+	prefix := channelGoalRunPrefix + "%"
+	if policy.MaxConcurrentRuns > 0 {
+		var active int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM execution_runs WHERE status='RUNNING' OR (status='QUEUED' AND id LIKE $1)`, prefix).Scan(&active); err != nil {
+			return err
+		}
+		if active >= policy.MaxConcurrentRuns {
+			return ErrBudgetExhausted
+		}
+	}
+	now := time.Now().UTC()
+	var recent int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM execution_runs WHERE created_at>$1 AND id LIKE $2`, now.Add(-channelGoalWindow), prefix).Scan(&recent); err != nil {
+		return err
+	}
+	if recent >= channelGoalRateLimit {
+		return ErrChannelGoalRateLimit
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO channel_deliveries (channel, delivery_id, status, received_at)
+		VALUES ($1, $2, 'PROCESSED', $3) ON CONFLICT (channel, delivery_id) DO NOTHING`, a.Channel, a.DeliveryID, now)
+	if err == nil && tag.RowsAffected() == 0 {
+		return ErrChannelGoalDuplicate
+	}
+	return err
 }
 
 func cloneChannelIdentity(ci ChannelIdentity) ChannelIdentity {
@@ -259,4 +419,3 @@ func (s *PostgresStore) ClaimChannelDelivery(ctx context.Context, channel, deliv
 	})
 	return fresh, err
 }
-

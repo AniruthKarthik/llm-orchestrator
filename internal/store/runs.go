@@ -21,10 +21,11 @@ const (
 
 // RunAdmission carries records that must commit with an admitted run.
 type RunAdmission struct {
-	Trigger  *TriggerAdmission
-	Schedule *ScheduleAdmission
-	App      *AppAdmission
-	Voice    *VoiceTransition
+	Trigger     *TriggerAdmission
+	Schedule    *ScheduleAdmission
+	App         *AppAdmission
+	Voice       *VoiceTransition
+	ChannelGoal *ChannelGoalAdmission
 }
 
 type RunRecord struct {
@@ -166,13 +167,18 @@ func interruptionEvent(run RunRecord, now time.Time) EventRecord {
 
 func validateNewRun(run RunRecord, tasks []TaskRecord, artifacts []ArtifactRecord) error {
 	sources := 0
-	for _, set := range []bool{run.Admission.Trigger != nil, run.Admission.Schedule != nil, run.Admission.App != nil, run.Admission.Voice != nil} {
+	for _, set := range []bool{run.Admission.Trigger != nil, run.Admission.Schedule != nil, run.Admission.App != nil, run.Admission.Voice != nil, run.Admission.ChannelGoal != nil} {
 		if set {
 			sources++
 		}
 	}
 	if sources > 1 {
 		return ErrInvalid
+	}
+	if admission := run.Admission.ChannelGoal; admission != nil {
+		if err := admission.validate(run); err != nil {
+			return err
+		}
 	}
 	if run.ID == "" || run.WorkflowID == "" || run.Status != RunQueued || run.Definition.Workflow.ID != run.WorkflowID {
 		return ErrConflict

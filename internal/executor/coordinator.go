@@ -236,15 +236,21 @@ func (e *Executor) pinGoalSpecialists(ctx context.Context, selections []Speciali
 // StartGoal validates bounds, discovers authorized specialists by capability,
 // persists the durable parent run, and launches parallel child runs.
 func (e *Executor) StartGoal(ctx context.Context, req GoalRequest) (GoalPlan, error) {
-	return e.startGoal(ctx, req, nil)
+	return e.startGoal(ctx, req, store.RunAdmission{})
 }
 
 // StartVoiceGoal admits the signed delivery, call link, and goal together.
 func (e *Executor) StartVoiceGoal(ctx context.Context, req GoalRequest, transition store.VoiceTransition) (GoalPlan, error) {
-	return e.startGoal(ctx, req, &transition)
+	return e.startGoal(ctx, req, store.RunAdmission{Voice: &transition})
 }
 
-func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.VoiceTransition) (GoalPlan, error) {
+// StartChannelGoal enrolls a signed chat delivery and the goal run together.
+func (e *Executor) StartChannelGoal(ctx context.Context, goal string, delivery store.ChannelGoalAdmission) (GoalPlan, error) {
+	return e.startGoal(ctx, GoalRequest{Goal: goal}, store.RunAdmission{ChannelGoal: &delivery})
+}
+
+func (e *Executor) startGoal(ctx context.Context, req GoalRequest, admission store.RunAdmission) (GoalPlan, error) {
+	voice := admission.Voice
 	e.mu.RLock()
 	stopping := e.stopping
 	e.mu.RUnlock()
@@ -259,6 +265,15 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 			if _, err := e.store.ReadFile(ctx, handle); err != nil {
 				return GoalPlan{}, fmt.Errorf("%w: input file %s@v%d unavailable", store.ErrInvalid, handle.ID, handle.Version)
 			}
+		}
+	}
+	if channel := admission.ChannelGoal; channel != nil {
+		_, err := e.store.GetRunSummary(ctx, channel.RunID())
+		if err == nil {
+			return GoalPlan{}, store.ErrChannelGoalDuplicate
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return GoalPlan{}, err
 		}
 	}
 	if err := e.store.CheckRunQuota(ctx); err != nil {
@@ -345,6 +360,8 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 	parentRunID := core.NewID()
 	if voice != nil {
 		parentRunID = fmt.Sprintf("voice-%x", sha256.Sum256([]byte(voice.Session.CallID+"\x00"+voice.DeliveryID)))
+	} else if channel := admission.ChannelGoal; channel != nil {
+		parentRunID = channel.RunID()
 	}
 	wfID := "goal-" + parentRunID
 	actor := ActorFrom(ctx)
@@ -375,7 +392,7 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 	}
 	if err := e.store.CreateRun(ctx, store.RunRecord{
 		ID: parentRunID, WorkflowID: wfID, Status: store.RunQueued, CreatedAt: now, Definition: parentDef,
-		Admission: store.RunAdmission{Voice: voice},
+		Admission: admission,
 	}, []store.TaskRecord{parentTask}, nil); err != nil {
 		return GoalPlan{}, err
 	}

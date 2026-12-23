@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,9 +23,9 @@ const (
 	discordInteractionCommand   = 2
 	discordInteractionComponent = 3
 
-	discordResponsePong      = 1
-	discordResponseChannel   = 4
-	discordFlagEphemeral     = 64
+	discordResponsePong    = 1
+	discordResponseChannel = 4
+	discordFlagEphemeral   = 64
 )
 
 func verifyDiscordSignature(hexPubKey, timestamp, hexSig string, body []byte, now time.Time) bool {
@@ -58,30 +57,6 @@ func verifyDiscordSignature(hexPubKey, timestamp, hexSig string, body []byte, no
 	return ed25519.Verify(ed25519.PublicKey(pub), msg, sig)
 }
 
-// discordAllowsGuildAndChannel checks channel_identities.allowed_channels.
-// Entries prefixed with "guild:" restrict allowed Discord servers (guilds);
-// plain entries restrict allowed channel IDs. An empty list allows any room.
-func discordAllowsGuildAndChannel(ci store.ChannelIdentity, guildID, channelID string) bool {
-	if len(ci.AllowedChannels) == 0 {
-		return true
-	}
-	var guilds, channels []string
-	for _, entry := range ci.AllowedChannels {
-		if strings.HasPrefix(entry, "guild:") {
-			guilds = append(guilds, entry)
-		} else {
-			channels = append(channels, entry)
-		}
-	}
-	if len(guilds) > 0 && (guildID == "" || !slices.Contains(guilds, "guild:"+guildID)) {
-		return false
-	}
-	if len(channels) > 0 && !slices.Contains(channels, channelID) {
-		return false
-	}
-	return true
-}
-
 func writeDiscordEphemeral(w http.ResponseWriter, status int, content string) {
 	writeJSON(w, status, map[string]any{
 		"type": discordResponseChannel,
@@ -93,12 +68,13 @@ func writeDiscordEphemeral(w http.ResponseWriter, status int, content string) {
 }
 
 type discordInteractionAction struct {
-	Kind       string // "status", "approve", "reject"
+	Kind       string
 	WorkflowID string
 	TaskID     string
 	ApprovalID string
 	RunID      string
 	Reason     string
+	Goal       string
 }
 
 type discordInteractionData struct {
@@ -121,6 +97,9 @@ func parseDiscordAction(typ int, data discordInteractionData) (discordInteractio
 			}
 		}
 		switch strings.ToLower(strings.TrimSpace(data.Name)) {
+		case "goal":
+			act.Kind, act.Goal = "goal", opts["prompt"]
+			return act, validateChannelGoal(act.Goal)
 		case "status":
 			act.Kind = "status"
 			act.RunID = opts["runid"]
@@ -180,9 +159,13 @@ func (s *Server) handleDiscordInteractions(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusServiceUnavailable, "discord public key not configured")
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, (256<<10)+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "unable to read Discord payload")
+		return
+	}
+	if len(raw) > 256<<10 {
+		writeError(w, http.StatusRequestEntityTooLarge, "Discord payload exceeds 256 KiB")
 		return
 	}
 	if !verifyDiscordSignature(pubKeyHex, r.Header.Get("X-Signature-Timestamp"), r.Header.Get("X-Signature-Ed25519"), raw, time.Now().UTC()) {
@@ -237,7 +220,7 @@ func (s *Server) handleDiscordInteractions(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusForbidden, "Discord user is not mapped to an active workspace identity")
 		return
 	}
-	if !discordAllowsGuildAndChannel(ci, env.GuildID, env.ChannelID) {
+	if !ci.AllowsDiscordRoom(env.GuildID, env.ChannelID) {
 		writeError(w, http.StatusForbidden, "Discord server or channel is not permitted for this identity")
 		return
 	}
@@ -258,6 +241,23 @@ func (s *Server) handleDiscordInteractions(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	switch act.Kind {
+	case "goal":
+		if !allowed(role, startGoalRoute) {
+			writeError(w, http.StatusForbidden, "mapped role does not allow goal execution")
+			return
+		}
+		runID, ok := s.admitChannelGoal(w, r, ci.MemberID, act.Goal, store.ChannelGoalAdmission{
+			Channel: "discord", DeliveryID: env.ID, ExternalUserID: userID, RoomID: env.ChannelID, GuildID: env.GuildID,
+		})
+		if !ok {
+			return
+		}
+		if runID == "" {
+			writeDiscordEphemeral(w, http.StatusOK, fmt.Sprintf("Duplicate interaction ignored (%s).", env.ID))
+			return
+		}
+		writeDiscordEphemeral(w, http.StatusOK, fmt.Sprintf("Goal submitted (%s).", runID))
+		return
 	case "approve", "reject":
 		if !allowed(role, "POST /api/v1/workflows/{id}/tasks/{taskID}/approve") {
 			writeError(w, http.StatusForbidden, "mapped role does not allow approval decisions")

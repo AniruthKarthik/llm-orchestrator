@@ -126,9 +126,13 @@ func (s *Server) handleSlackInboundEvents(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusServiceUnavailable, "slack signing secret not configured")
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, (256<<10)+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "unable to read Slack payload")
+		return
+	}
+	if len(raw) > 256<<10 {
+		writeError(w, http.StatusRequestEntityTooLarge, "Slack payload exceeds 256 KiB")
 		return
 	}
 	if !verifySlackSignature(signingSecret, r.Header.Get("X-Slack-Request-Timestamp"), r.Header.Get("X-Slack-Signature"), raw, time.Now().UTC()) {
@@ -150,6 +154,16 @@ func (s *Server) handleSlackInboundEvents(w http.ResponseWriter, r *http.Request
 		RunID      string `json:"runId"`
 		Reason     string `json:"reason"`
 		ThreadTS   string `json:"thread_ts"`
+		Text       string `json:"text"`
+		Event      struct {
+			Type     string `json:"type"`
+			User     string `json:"user"`
+			Channel  string `json:"channel"`
+			Text     string `json:"text"`
+			BotID    string `json:"bot_id"`
+			Subtype  string `json:"subtype"`
+			ThreadTS string `json:"thread_ts"`
+		} `json:"event"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid Slack JSON payload")
@@ -157,6 +171,31 @@ func (s *Server) handleSlackInboundEvents(w http.ResponseWriter, r *http.Request
 	}
 	if env.Type == "url_verification" {
 		writeJSON(w, http.StatusOK, map[string]string{"challenge": env.Challenge})
+		return
+	}
+	goal := strings.TrimSpace(env.Text)
+	if env.Type == "event_callback" && env.Event.Type != "" {
+		if env.Event.Type != "app_mention" || env.Event.BotID != "" || env.Event.Subtype != "" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		text := strings.TrimSpace(env.Event.Text)
+		if strings.HasPrefix(text, "<@") {
+			if _, rest, found := strings.Cut(text, ">"); found {
+				text = rest
+			}
+		}
+		var found bool
+		goal, found = chatGoalCommand(text)
+		if !found {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		env.UserID, env.ChannelID, env.ThreadTS = env.Event.User, env.Event.Channel, env.Event.ThreadTS
+		env.Command, env.Action = "goal", ""
+	}
+	if env.Command == "goal" && env.Action != "" {
+		writeError(w, http.StatusBadRequest, "goal command cannot include an approval action")
 		return
 	}
 	if env.EventID == "" || env.UserID == "" || env.ChannelID == "" {
@@ -191,6 +230,27 @@ func (s *Server) handleSlackInboundEvents(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusForbidden, "mapped role does not allow approval decisions")
 			return
 		}
+	case env.Command == "goal":
+		if !allowed(role, startGoalRoute) {
+			writeError(w, http.StatusForbidden, "mapped role does not allow goal execution")
+			return
+		}
+		if err := validateChannelGoal(goal); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		runID, ok := s.admitChannelGoal(w, r, ci.MemberID, goal, store.ChannelGoalAdmission{
+			Channel: "slack", DeliveryID: env.EventID, ExternalUserID: env.UserID, RoomID: env.ChannelID,
+		})
+		if !ok {
+			return
+		}
+		if runID == "" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "duplicate", "eventId": env.EventID})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "accepted", "eventId": env.EventID, "runId": runID, "thread_ts": env.ThreadTS})
+		return
 	case env.Command == "status":
 		if !allowed(role, executionStatusRoute) {
 			writeError(w, http.StatusForbidden, "mapped role does not allow status reads")
