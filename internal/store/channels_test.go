@@ -138,6 +138,21 @@ func TestChannelGoalAdmissionAtomicStore(t *testing.T) {
 			if err != nil || len(runs) != 1 {
 				t.Fatalf("expected one accepted goal, got %v (%v)", runs, err)
 			}
+			regular := WorkflowRecord{ID: "regular-workflow", RunID: "regular-run"}
+			if err := s.CreateRun(ctx, RunRecord{
+				ID: regular.RunID, WorkflowID: regular.ID, Status: RunQueued, CreatedAt: time.Now().UTC(),
+				Definition: Definition{Workflow: regular},
+			}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.StartRun(ctx, regular, nil); !errors.Is(err, ErrBudgetExhausted) {
+				t.Fatalf("normal run took the reserved chat slot: %v", err)
+			}
+			chatID := (ChannelGoalAdmission{Channel: "slack", DeliveryID: "first"}).RunID()
+			chat := WorkflowRecord{ID: "goal-" + chatID, RunID: chatID}
+			if err := s.StartRun(ctx, chat, nil); err != nil {
+				t.Fatalf("chat run could not claim its own reserved slot: %v", err)
+			}
 			if _, err := s.SetBudget(ctx, BudgetPolicy{}); err != nil {
 				t.Fatal(err)
 			}
@@ -153,8 +168,8 @@ func TestChannelGoalAdmissionAtomicStore(t *testing.T) {
 				t.Fatalf("expected intake rate limit, got %v", err)
 			}
 			runs, err = s.ListRuns(ctx, "", "", 100)
-			if err != nil || len(runs) != 30 {
-				t.Fatalf("expected 30 accepted goals, got %d (%v)", len(runs), err)
+			if err != nil || len(runs) != 31 {
+				t.Fatalf("expected 30 goals and one queued normal run, got %d (%v)", len(runs), err)
 			}
 			if fresh, err := s.ClaimChannelDelivery(ctx, "slack", "rate-limited", "TEST"); err != nil || !fresh {
 				t.Fatalf("rate rejection consumed the delivery: %v (%v)", fresh, err)

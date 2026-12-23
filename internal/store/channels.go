@@ -138,21 +138,16 @@ func (m *MemoryStore) admitChannelGoal(a ChannelGoalAdmission, actor string) err
 	if _, exists := m.runs[a.RunID()]; exists {
 		return ErrConflict
 	}
-	limit := m.budget.MaxConcurrentRuns
+	if err := m.checkRunQuotaLocked(""); err != nil {
+		return err
+	}
 	cutoff := time.Now().UTC().Add(-channelGoalWindow)
-	var active, recent int
+	var recent int
 	for _, entry := range m.runs {
 		run := entry.record
-		isChannelGoal := strings.HasPrefix(run.ID, channelGoalRunPrefix)
-		if isChannelGoal && run.CreatedAt.After(cutoff) {
+		if strings.HasPrefix(run.ID, channelGoalRunPrefix) && run.CreatedAt.After(cutoff) {
 			recent++
 		}
-		if limit > 0 && (run.Status == RunRunning || (isChannelGoal && run.Status == RunQueued)) {
-			active++
-		}
-	}
-	if limit > 0 && active >= limit {
-		return ErrBudgetExhausted
 	}
 	if recent >= channelGoalRateLimit {
 		return ErrChannelGoalRateLimit
@@ -196,16 +191,10 @@ func admitPostgresChannelGoal(ctx context.Context, tx pgx.Tx, a ChannelGoalAdmis
 	}
 
 	// The budget lock serializes check-and-create across chat deliveries and run starts.
-	prefix := channelGoalRunPrefix + "%"
-	if policy.MaxConcurrentRuns > 0 {
-		var active int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM execution_runs WHERE status='RUNNING' OR (status='QUEUED' AND id LIKE $1)`, prefix).Scan(&active); err != nil {
-			return err
-		}
-		if active >= policy.MaxConcurrentRuns {
-			return ErrBudgetExhausted
-		}
+	if err := checkPostgresRunQuota(ctx, tx, policy.MaxConcurrentRuns, ""); err != nil {
+		return err
 	}
+	prefix := channelGoalRunPrefix + "%"
 	now := time.Now().UTC()
 	var recent int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM execution_runs WHERE created_at>$1 AND id LIKE $2`, now.Add(-channelGoalWindow), prefix).Scan(&recent); err != nil {
