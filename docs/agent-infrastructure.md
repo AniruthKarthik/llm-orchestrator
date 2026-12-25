@@ -1,6 +1,6 @@
 # Agent Infrastructure Extensions
 
-This document summarizes the five agent-infrastructure slices shipped on branch `feat/providers-connection-editor`.
+This document summarizes the agent-infrastructure extensions added through migration `000046` (originally landed on `feat/providers-connection-editor`, indexed and extended on `feat/audit-bugs-and-infra-gaps`).
 
 ## New Environment Variables
 

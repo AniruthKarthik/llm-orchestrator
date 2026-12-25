@@ -181,7 +181,7 @@ To help technical buyers plan production rollouts transparently:
 | [Documentation Index](docs/README.md) | Complete knowledge base and module guides |
 | [Architecture](docs/architecture.md) | System layers, runtime boundaries, and extension points |
 | [API Reference](docs/api-reference.md) | REST endpoints, pagination cursors, WebSockets, and errors |
-| [Build & Deploy](docs/build-and-deploy.md) | Deployment modes, PostgreSQL migrations (`000001`–`000042`), backups, and probes |
+| [Build & Deploy](docs/build-and-deploy.md) | Deployment modes, PostgreSQL migrations (`000001`–`000046`), backups, and probes |
 | [Operations](docs/operations.md) | Runbooks, troubleshooting, migration recovery, and scoped CI triggers |
 | [Security](docs/security.md) | Authentication, browser sessions, CSRF protection, and credential isolation |
 | [Testing](docs/testing.md) | Verification suites, commands, and evidence limits |

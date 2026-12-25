@@ -27,7 +27,7 @@
 
 ## Database migration recovery
 
-The server migrates a clean schema through version 42. Check the migration marker in each workspace schema. For a known dirty version 4 from the historical artifact foreign-key issue, stop the server, back up the database and verify both the dirty version marker and the absence of the artifacts table with a valid version 3 schema. With the same target database and migrations directory, run `migrate -path migrations -database "$DATABASE_URL" force 3`, then `migrate -path migrations -database "$DATABASE_URL" up`. For dirty version 8 after validation of legacy foreign keys, back up, verify the version 7 schema, reconcile mismatched artifact/workflow/task ownership, force version 7 and rerun migrations. Investigate other dirty states individually.
+The server migrates a clean schema through version 46. Check the migration marker in each workspace schema. For a known dirty version 4 from the historical artifact foreign-key issue, stop the server, back up the database and verify both the dirty version marker and the absence of the artifacts table with a valid version 3 schema. With the same target database and migrations directory, run `migrate -path migrations -database "$DATABASE_URL" force 3`, then `migrate -path migrations -database "$DATABASE_URL" up`. For dirty version 8 after validation of legacy foreign keys, back up, verify the version 7 schema, reconcile mismatched artifact/workflow/task ownership, force version 7 and rerun migrations. Investigate other dirty states individually.
 
 ## Restart and restore checks
 
