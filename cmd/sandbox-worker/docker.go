@@ -94,10 +94,10 @@ func (r dockerRunner) command(ctx context.Context, input []byte, limit int, args
 	cmd.WaitDelay = time.Second
 	err := cmd.Run()
 	if out.overflow {
-		return nil, errors.New("Docker command exceeded its output limit")
+		return nil, errors.New("docker command exceeded its output limit")
 	}
 	if err != nil {
-		return nil, fmt.Errorf("Docker command failed: %w", err)
+		return nil, fmt.Errorf("docker command failed: %w", err)
 	}
 	return out.buffer.Bytes(), nil
 }

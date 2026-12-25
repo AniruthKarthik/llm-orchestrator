@@ -137,7 +137,7 @@ func TestDockerWorkerPostgresRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var registered struct{ WorkerKey string }
 	if resp.StatusCode != http.StatusCreated || json.NewDecoder(resp.Body).Decode(&registered) != nil || registered.WorkerKey == "" {
 		t.Fatalf("worker enrollment failed with status %d", resp.StatusCode)

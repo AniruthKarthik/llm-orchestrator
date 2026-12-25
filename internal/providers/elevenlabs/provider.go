@@ -84,7 +84,7 @@ func (p *Provider) ListModels(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, providers.RequestFailure(ctx, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, providers.GenerationError(Name, resp)
 	}
@@ -137,7 +137,7 @@ func (p *Provider) SynthesizeSpeech(ctx context.Context, req providers.SpeechSyn
 	if err != nil {
 		return nil, providers.RequestFailure(ctx, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, providers.GenerationError(Name, resp)
 	}

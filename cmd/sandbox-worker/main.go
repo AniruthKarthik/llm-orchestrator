@@ -65,7 +65,7 @@ func runWorker(ctx context.Context, args []string) error {
 	if err != nil {
 		return errors.New("could not create isolated Docker CLI configuration directory")
 	}
-	defer os.RemoveAll(config)
+	defer func() { _ = os.RemoveAll(config) }()
 	runner, err := newDockerRunner(*socket, *image, config)
 	if err != nil {
 		return err
@@ -106,7 +106,7 @@ func readWorkerKey(path string) (string, error) {
 	if err != nil {
 		return "", errors.New("could not open worker key file")
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
 		return "", errors.New("could not inspect worker key file")

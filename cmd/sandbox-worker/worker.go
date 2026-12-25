@@ -107,7 +107,7 @@ func (w *worker) claim(ctx context.Context) (assignment, error) {
 	if err != nil {
 		return assignment{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNoContent {
 		return assignment{}, nil
 	}
@@ -183,8 +183,8 @@ func (w *worker) submit(ctx context.Context, claimed assignment, result receipt)
 		resp, postErr := w.post(ctx, "/api/v1/worker/assignments/"+claimed.ID+"/result", body)
 		if postErr == nil {
 			_ = resp.Body.Close()
-			switch status := resp.StatusCode; {
-			case status == http.StatusOK:
+			switch status := resp.StatusCode; status {
+			case http.StatusOK:
 				return nil
 			default:
 				postErr = workerHTTPError(status)
