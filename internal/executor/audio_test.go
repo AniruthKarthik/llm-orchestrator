@@ -3,9 +3,11 @@ package executor
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -235,7 +237,7 @@ func TestM02AudioSynthesizeTranscribeBudgetsAndRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	leakTask := core.NewTask("leak", "wf-leak", "audio.transcribe", "", map[string]any{
-		"file": map[string]any{"id": audioHandle.ID, "version": audioHandle.Version, "workspaceId": db.WorkspaceID()},
+		"file":  map[string]any{"id": audioHandle.ID, "version": audioHandle.Version, "workspaceId": db.WorkspaceID()},
 		"model": "stt-local", "prompt": "leak-secret",
 	}, nil)
 	leakTask.Options = &core.ExecutionOptions{ModelPolicy: &core.ModelRoutingPolicy{ConnectionID: "local-stt-leak", Privacy: "local_only"}}
@@ -259,5 +261,158 @@ func TestM02AudioSynthesizeTranscribeBudgetsAndRouting(t *testing.T) {
 	summary, _ = db.GetBudgetSummary(ctx, time.Now())
 	if summary.UsedUSDMicros != 700 { // 350 prior + 200 leak + 150 corrupt
 		t.Fatalf("expected settled estimates on uncertain calls (700), got %+v", summary)
+	}
+}
+
+func TestElevenLabsGovernedSpeechWithScopedRouting(t *testing.T) {
+	const provider = "elevenlabs"
+	const model = "eleven_multilingual_v2"
+	const voice = "JBFqnCBsd6RMkjVDRZzb"
+	const key = "test-elevenlabs-scoped-api-key"
+	for _, backend := range []struct {
+		name string
+		open func(*testing.T) store.Store
+	}{
+		{"memory", func(*testing.T) store.Store { return store.NewMemoryStore() }},
+		{"postgres", func(t *testing.T) store.Store { return newExecutorPostgresTestStore(t) }},
+	} {
+		t.Run(backend.name, func(t *testing.T) {
+			ctx := t.Context()
+			var sent atomic.Int32
+			fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("xi-api-key") != key || r.Header.Get("Authorization") != "" {
+					t.Error("speech did not use the scoped native API key")
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				switch r.URL.Path {
+				case "/v1/models":
+					_, _ = io.WriteString(w, `[{"model_id":"eleven_flash_v2_5","can_do_text_to_speech":true},{"model_id":"eleven_multilingual_v2","can_do_text_to_speech":true}]`)
+				case "/v1/text-to-speech/" + voice:
+					sent.Add(1)
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					if r.Method != http.MethodPost || r.URL.Query().Get("output_format") != "mp3_44100_128" || body["model_id"] != model {
+						t.Error("unexpected native speech endpoint contract")
+					}
+					switch body["text"] {
+					case "rejected":
+						http.Error(w, key, http.StatusUnprocessableEntity)
+					case "corrupt":
+						w.Header().Set("Content-Type", "audio/mpeg")
+						_, _ = io.WriteString(w, "<html>invalid audio</html>")
+					default:
+						w.Header().Set("Content-Type", "audio/mpeg")
+						_, _ = w.Write(testMP3Fixture())
+					}
+				default:
+					t.Errorf("unexpected vendor path %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer fixture.Close()
+
+			db := backend.open(t)
+			vault, err := secrets.NewVault(db, "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := vault.Put(ctx, "elevenlabs-speech-key", secrets.Scope{AgentID: "synth", Provider: provider, Action: "generate"}, key, time.Now().Add(time.Hour)); err != nil {
+				t.Fatalf("could not enroll scoped ElevenLabs credential: %v", err)
+			}
+			conn, err := db.PutModelConnection(ctx, store.ModelConnection{
+				ID: "a-voice", Provider: provider, Endpoint: fixture.URL + "/v1",
+				CredentialID: "elevenlabs-speech-key", Models: []string{model}, Enabled: true,
+			})
+			if err != nil || conn.Privacy != store.PrivacyStandard || !conn.Capabilities.SpeechSynthesis || conn.Capabilities.Local {
+				t.Fatalf("invalid native connection %+v: %v", conn, err)
+			}
+			falseLocal := conn
+			falseLocal.ID, falseLocal.Privacy = "false-local", store.PrivacyLocalOnly
+			if _, err := db.PutModelConnection(ctx, falseLocal); !errors.Is(err, store.ErrInvalid) {
+				t.Fatalf("native connection claimed local_only via a custom endpoint: %v", err)
+			}
+			if _, err := db.PutModelConnection(ctx, store.ModelConnection{
+				ID: "z-text", Privacy: store.PrivacyLocalOnly, Provider: "local", Endpoint: fixture.URL,
+				Enabled: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e := newLifecycleExecutor(db, nil)
+			e.RequireManagedProviders()
+			e.SetProviderResolver(vault)
+			e.SetModelSecretResolver(vault)
+			decision, err := e.ModelPool().Route(ctx, &core.ModelRoutingPolicy{})
+			if err != nil || decision.Selected != "z-text" {
+				t.Fatalf("unqualified generation selected the speech-only route: %+v %v", decision, err)
+			}
+			verified, err := e.ModelPool().VerifyEntitlement(ctx, conn.ID, "synth", vault)
+			if err != nil || verified.EntitlementStatus != store.EntitlementVerified || len(verified.Models) != 1 || verified.Models[0] != model {
+				t.Fatalf("probe widened the configured synthesis model list: %+v %v", verified, err)
+			}
+			rates, err := observer.ParseModelPricing(`{"elevenlabs/eleven_multilingual_v2":{"audio":{"usdMicrosPerRequest":100,"maxTokens":30}}}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.SetBudget(ctx, store.BudgetPolicy{MaxSpendUSDMicros: 1000, MaxTokensPerDay: 500}); err != nil {
+				t.Fatal(err)
+			}
+			run := func(taskID, wfID, text, voiceID, privacy string) (*core.Workflow, *core.Task, error) {
+				task := core.NewTask(taskID, wfID, "audio.synthesize", "", map[string]any{
+					"text": text, "voice": voiceID, "retentionDays": 2,
+				}, nil)
+				task.Options = &core.ExecutionOptions{ModelPolicy: &core.ModelRoutingPolicy{ConnectionID: conn.ID, Privacy: privacy}}
+				wf := testWorkflow(t, wfID, task)
+				return wf, task, e.Execute(WithActor(ctx, "owner"), wf)
+			}
+			for _, deny := range []struct{ id, name, voiceID, privacy string }{
+				{"synth", "speech-local-ceiling", voice, store.PrivacyLocalOnly},
+				{"other-task", "speech-wrong-scope", voice, store.PrivacyStandard},
+				{"synth", "speech-missing-voice", "", store.PrivacyStandard},
+			} {
+				if _, _, err := run(deny.id, deny.name, "must stay private", deny.voiceID, deny.privacy); !errors.Is(err, ErrNotApplied) {
+					t.Fatalf("%s expected pre-dispatch denial: %v", deny.name, err)
+				}
+			}
+			if _, _, err := run("synth", "speech-unpriced", "skip unpriced request", voice, store.PrivacyStandard); !errors.Is(err, store.ErrBudgetExhausted) {
+				t.Fatalf("expected the workspace spend cap to block an unpriced call: %v", err)
+			}
+			if sent.Load() != 0 {
+				t.Fatal("a denied request reached the vendor fixture")
+			}
+			e.SetModelPricing(rates)
+			wf, task, err := run("synth", "speech-success", "Read the report.", voice, store.PrivacyStandard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := task.GetOutput()
+			handle, ok := out["file"].(core.FileHandle)
+			if !ok || out["voice"] != voice || out["model"] != model || out["provider"] != provider {
+				t.Fatalf("native output lost its provenance: %+v", out)
+			}
+			file, err := db.ReadFile(ctx, handle)
+			if err != nil || file.RunID != wf.RunID || file.TaskID != task.ID || file.MediaType != "audio/mpeg" ||
+				string(file.Data) != string(testMP3Fixture()) {
+				t.Fatalf("incorrect stored speech file: %+v %v", file, err)
+			}
+			if _, _, err := run("synth", "speech-rejected", "rejected", voice, store.PrivacyStandard); !errors.Is(err, ErrNotApplied) || strings.Contains(err.Error(), key) {
+				t.Fatalf("vendor rejection was misclassified or exposed the credential: %v", err)
+			}
+			corrupt, _, err := run("synth", "speech-uncertain", "corrupt", voice, store.PrivacyStandard)
+			if !errors.Is(err, store.ErrEffectUncertain) {
+				t.Fatalf("accepted request with invalid audio did not enter reconciliation: %v", err)
+			}
+			effects, err := db.ListActionEffects(ctx, corrupt.RunID, store.EffectUncertain, 2)
+			if err != nil || len(effects) != 1 {
+				t.Fatalf("uncertain speech effect not recorded: %v %v", effects, err)
+			}
+			summary, err := db.GetBudgetSummary(ctx, time.Now())
+			if err != nil || summary.UsedUSDMicros != 200 || summary.UsedTokens != 60 ||
+				summary.ReservedUSDMicros != 0 || sent.Load() != 3 {
+				t.Fatalf("incorrect native speech usage settlement or dispatch count: %+v (%v), calls=%d", summary, err, sent.Load())
+			}
+		})
 	}
 }

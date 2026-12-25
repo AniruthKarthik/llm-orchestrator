@@ -131,3 +131,30 @@ func TestVaultCrossActionIsolationAndRedactedErrors(t *testing.T) {
 		t.Fatalf("bad redactedError behavior: %q unwrap=%v", re.Error(), re.Unwrap())
 	}
 }
+
+func TestElevenLabsVaultScope(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewMemoryStore()
+	master := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{5}, 32))
+	vault, err := NewVault(db, master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := Scope{AgentID: "tts-task", Provider: "elevenlabs", Action: "generate"}
+	const key = "elevenlabs-scoped-test-key"
+	if err := vault.Put(ctx, "el-key", scope, key, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("expected elevenlabs credential enrollment to succeed: %v", err)
+	}
+	prov, err := vault.Provider(ctx, "el-key", "tts-task", "elevenlabs")
+	if err != nil || prov.Name() != "elevenlabs" || !prov.Capabilities().SupportsSpeechSynthesis {
+		t.Fatalf("unexpected elevenlabs vault provider: %v %v", prov, err)
+	}
+	for _, wrong := range []struct{ agent, provider string }{
+		{"other-task", "elevenlabs"},
+		{"tts-task", "openai"},
+	} {
+		if _, err := vault.Provider(ctx, "el-key", wrong.agent, wrong.provider); !errors.Is(err, ErrDenied) {
+			t.Fatalf("expected ErrDenied for %+v, got %v", wrong, err)
+		}
+	}
+}

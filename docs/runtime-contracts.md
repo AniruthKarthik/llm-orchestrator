@@ -183,3 +183,12 @@ An `automation.invoke` HTTP 202 records an uncertain effect and keeps the reques
 An `a2a.invoke` task checkpoints the peer task ID and polls within its overall timeout. A continuation resumes a recorded peer task. If admission acknowledgment was lost, it repeats the existing idempotent submission with the same key. A legacy attempt without a matching receipt requires operator investigation before replay.
 
 Social tasks use the existing gateway protocol. Supply an explicit loopback HTTP `baseUrl` for the gateway. Reads use GET `/social/{platform}/{surface}` with `limit` and optional `pageToken`. Writes use POST on that path with the existing `platform`, `surface`, `text`, and optional `replyToId` fields. The capability list describes gateway surfaces. Direct vendor API adapters are unavailable.
+
+## Speech synthesis (`audio.synthesize`) with ElevenLabs
+
+The native `elevenlabs` adapter supports speech synthesis only (`speechSynthesis: true`, `privacy: "standard"`, `accountType: "api_key"`). It is excluded from unqualified text routing, goal planning, audio transcription, fallback chains without `speech_synthesis`, and `local_only` policies (even with a custom endpoint).
+
+- Tasks using an ElevenLabs connection must provide an explicit `voice` ID matching `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$` (there is no default voice), text up to 4,096 UTF-8 characters, and `format: "mp3"` (or omitted, which defaults to `mp3`).
+- Optional `speed` must be between `0.7` and `1.2` when set.
+- Requests authenticate via `xi-api-key`, request `output_format=mp3_44100_128`, refuse redirects, validate the response media type and MP3 header, and cap audio payloads at `8 MiB`.
+- Provider rejections fail as `ErrNotApplied` with the credential redacted and release budget reservations. Accepted responses with invalid or oversized audio record an uncertain effect for reconciliation while settling conservative audio estimates. No OpenAI-style token usage is inferred from provider character or credit counters.

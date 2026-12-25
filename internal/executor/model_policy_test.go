@@ -120,3 +120,51 @@ func TestModelTelemetryRollingWindowAndBoundedConnections(t *testing.T) {
 		t.Fatalf("expected oldest of 257 histories to be evicted, got %d histories", len(pool.telemetry))
 	}
 }
+
+func TestSpeechOnlyConnectionExcludedFromTextAndLocalOnlyRoutes(t *testing.T) {
+	ctx := t.Context()
+	s := store.NewMemoryStore()
+	if _, err := s.PutModelConnection(ctx, store.ModelConnection{
+		ID: "a-elevenlabs", Provider: "elevenlabs", CredentialID: "el-key",
+		Models: []string{"eleven_multilingual_v2"}, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutModelConnection(ctx, store.ModelConnection{
+		ID: "z-text", Provider: "openai", CredentialID: "oa-key",
+		Capabilities: store.ModelCapabilities{Tools: true}, AllowedFallbacks: []string{"a-elevenlabs"}, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pool := NewModelPool(s)
+
+	// Unqualified route selects text connection, never speech-only.
+	if decision, err := pool.Route(ctx, &core.ModelRoutingPolicy{}); err != nil || decision.Selected != "z-text" {
+		t.Fatalf("unqualified route selected speech-only connection: %+v (%v)", decision, err)
+	}
+	// Text fallback chain must not include speech-only connection.
+	if decision, err := pool.Route(ctx, &core.ModelRoutingPolicy{ConnectionID: "z-text", AllowFallback: true}); err != nil || len(decision.Chain) != 1 || decision.Chain[0].ID != "z-text" {
+		t.Fatalf("text fallback included speech-only connection: %+v (%v)", decision, err)
+	}
+	// Explicit speech-only ConnectionID without speech_synthesis capability fails.
+	if _, err := pool.Route(ctx, &core.ModelRoutingPolicy{ConnectionID: "a-elevenlabs"}); !errors.Is(err, ErrMissingCapability) {
+		t.Fatalf("explicit text route to speech-only connection expected ErrMissingCapability, got %v", err)
+	}
+	// Explicit transcription route fails.
+	if _, err := pool.Route(ctx, &core.ModelRoutingPolicy{ConnectionID: "a-elevenlabs", RequiredCapabilities: []string{"audio_transcription"}}); !errors.Is(err, ErrMissingCapability) {
+		t.Fatalf("transcription route to speech-only connection expected ErrMissingCapability, got %v", err)
+	}
+	// local_only route fails even with speech_synthesis capability.
+	if _, err := pool.Route(ctx, &core.ModelRoutingPolicy{ConnectionID: "a-elevenlabs", RequiredCapabilities: []string{"speech_synthesis"}, Privacy: store.PrivacyLocalOnly}); !errors.Is(err, ErrPrivacyViolation) {
+		t.Fatalf("local_only speech route expected ErrPrivacyViolation, got %v", err)
+	}
+	// Explicit speech_synthesis route at standard privacy succeeds.
+	if decision, err := pool.Route(ctx, &core.ModelRoutingPolicy{ConnectionID: "a-elevenlabs", RequiredCapabilities: []string{"speech_synthesis"}, Privacy: store.PrivacyStandard}); err != nil || decision.Selected != "a-elevenlabs" {
+		t.Fatalf("explicit speech route failed: %+v (%v)", decision, err)
+	}
+	// Planner cannot select speech-only connection even when model matches.
+	planner := workspaceGoalPlanner{pool: pool, provider: "elevenlabs", model: "eleven_multilingual_v2"}
+	if _, err := planner.Plan(ctx, GoalPlannerRequest{Goal: "Read summary", Provider: "elevenlabs", Model: "eleven_multilingual_v2"}); !errors.Is(err, ErrGoalPlannerUnavailable) {
+		t.Fatalf("planner expected ErrGoalPlannerUnavailable for speech-only connection, got %v", err)
+	}
+}

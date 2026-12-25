@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/elevenlabs"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/openai"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/secrets"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
@@ -145,6 +147,18 @@ func (p *ModelPool) Acquire(conn store.ModelConnection) bool {
 	return entry.limiter.Allow()
 }
 
+func policyRequestsSpeechSynthesis(policy *core.ModelRoutingPolicy) bool {
+	if policy == nil {
+		return false
+	}
+	for _, reqCap := range policy.RequiredCapabilities {
+		if strings.EqualFold(strings.TrimSpace(reqCap), "speech_synthesis") {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *ModelPool) checkEligibility(c store.ModelConnection, policy *core.ModelRoutingPolicy, requiredPrivacy int) string {
 	if !c.Enabled {
 		return "connection disabled"
@@ -157,6 +171,9 @@ func (p *ModelPool) checkEligibility(c store.ModelConnection, policy *core.Model
 	}
 	if store.PrivacyRank(c.Privacy) < requiredPrivacy {
 		return fmt.Sprintf("privacy tier %q below required ceiling", c.Privacy)
+	}
+	if c.Provider == elevenlabs.Name && !policyRequestsSpeechSynthesis(policy) {
+		return `missing capability "speech_synthesis"`
 	}
 	if policy != nil {
 		for _, reqCap := range policy.RequiredCapabilities {
@@ -386,6 +403,16 @@ func (p *ModelPool) ResolveProvider(ctx context.Context, conn store.ModelConnect
 		SupportsAudioTranscription: conn.Capabilities.AudioTranscription,
 		SupportsSpeechSynthesis:    conn.Capabilities.SpeechSynthesis,
 	}
+	if conn.Provider == elevenlabs.Name {
+		if secret == "" {
+			return nil, fmt.Errorf("elevenlabs connection %s requires a scoped vault credential", conn.ID)
+		}
+		prov, err := elevenlabs.NewProvider(secret, conn.Endpoint)
+		if err != nil {
+			return nil, err
+		}
+		return secrets.WrapRedacted(prov, secret), nil
+	}
 	if conn.Provider == "local" || conn.Endpoint != "" {
 		localOnly := conn.Provider == "local" || conn.Privacy == store.PrivacyLocalOnly
 		prov := openai.NewCompatibleProvider(conn.Provider, conn.Endpoint, secret, caps, localOnly)
@@ -434,9 +461,21 @@ func (p *ModelPool) VerifyEntitlement(ctx context.Context, id, agentID string, r
 		conn.EntitlementStatus, conn.EntitlementMessage = status, msg
 		return conn, err
 	}
+	persistedModels := models
+	if conn.Provider == elevenlabs.Name && len(conn.Models) > 0 {
+		for _, configured := range conn.Models {
+			if !slices.Contains(models, configured) {
+				msg := fmt.Sprintf("configured model %q is not enabled for speech synthesis", configured)
+				_ = p.store.UpdateModelEntitlement(ctx, id, store.EntitlementDenied, msg, nil)
+				conn.EntitlementStatus, conn.EntitlementMessage = store.EntitlementDenied, msg
+				return conn, errors.New(msg)
+			}
+		}
+		persistedModels = nil
+	}
 	p.ResetHealth(id)
 	msg := fmt.Sprintf("verified (%d models)", len(models))
-	if err := p.store.UpdateModelEntitlement(ctx, id, store.EntitlementVerified, msg, models); err != nil {
+	if err := p.store.UpdateModelEntitlement(ctx, id, store.EntitlementVerified, msg, persistedModels); err != nil {
 		return store.ModelConnection{}, err
 	}
 	return p.store.GetModelConnection(ctx, id)
