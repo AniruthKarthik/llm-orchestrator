@@ -88,3 +88,59 @@ Use `mcp.list_tools` with `{"serverId": "crm"}` inside a workflow when dynamic d
   - Discovered schemas are depth-limited (8), property-limited (64), stripped of `__proto__`/`constructor`/`prototype` and non-schema keys, and redacted for secrets/control characters.
   - Tools default to `sideEffect: true` unless listed in `readOnlyTools` or annotated `readOnlyHint: true` (and `destructiveHint: true` always marks a tool side-effecting). Write tools require explicit approval before dispatch.
 
+## Read-Only `streamable_http` Connector Recipe
+
+Use this pattern to onboard one read-only external knowledge or catalog connector with zero new runtime dependencies.
+
+1. **Enroll a scoped vault credential** (`action: "tool.invoke"`, bound to the exact endpoint and protocol version). Because each vault entry binds one exact scope:
+   - Discovery (`POST /api/v1/mcp/servers/{id}/tools`) uses `agentId: "mcp-discover:<serverId>"` and `provider: "mcp:tools/list"`.
+   - Workflow invocation (`mcp.call`) uses `agentId: "<taskId>"` and `provider: "mcp:<tool>"`.
+
+```bash
+curl -X PUT http://127.0.0.1:8080/api/v1/credentials/kb-search-cred \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "secret": "'"$MCP_BEARER_TOKEN"'",
+    "expiresAt": "2027-01-01T00:00:00Z",
+    "scope": {
+      "agentId": "search-kb",
+      "provider": "mcp:docs.search",
+      "action": "tool.invoke",
+      "destination": "https://kb-mcp.example.com/mcp",
+      "actionRevision": "2025-03-26"
+    }
+  }'
+```
+
+2. **Register the server (Owner only)** with `defaultSideEffect: true` and an explicit `readOnlyTools` allowlist:
+
+```bash
+curl -X PUT http://127.0.0.1:8080/api/v1/mcp/servers/kb-readonly \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "transport": "streamable_http",
+    "endpoint": "https://kb-mcp.example.com/mcp",
+    "allowedHosts": ["kb-mcp.example.com"],
+    "credentialId": "kb-search-cred",
+    "protocolVersion": "2025-03-26",
+    "timeoutMs": 15000,
+    "defaultSideEffect": true,
+    "readOnlyTools": ["docs.search"],
+    "enabled": true
+  }'
+```
+
+3. **Run or lint the example workflow:** [examples/mcp_readonly_connector.yaml](../examples/mcp_readonly_connector.yaml)
+
+```bash
+./orch lint -json examples/mcp_readonly_connector.yaml
+```
+
+4. **Behavioral guarantees** (verified in `internal/api/mcp_recipe_test.go`):
+   - `readOnlyTools` entries run without approval; unlisted or destructive tools fail with `ErrToolApprovalBlocked` before dispatch.
+   - `tools/list` sanitizes schemas and redacts secrets in descriptions.
+   - `mcp.call` propagates `Mcp-Session-Id`, rejects responses that echo the bound credential, refuses credentialed redirects, rejects host-allowlist mismatches, and fails closed (`ErrNotApplied`) after credential revocation.
+   - Mutating CRM/revenue write tools are intentionally excluded from this read-only recipe; enable them only behind explicit approval gates and external effect reconciliation.
+
