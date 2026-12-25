@@ -119,17 +119,18 @@ type ToolInvoker interface {
 }
 
 type AgentExecutor struct {
-	managedOnly      bool
-	resolver         ProviderResolver
-	budgetHook       UsageBudgetHook
-	toolInvoker      ToolInvoker
-	actor            string
-	workspaceID      string
-	eventSink        func(context.Context, events.Event)
-	registry         *AgentRegistry
-	artifactRegistry *core.ArtifactRegistry
-	artifactView     *core.ArtifactView
-	eventBus         *events.EventBus
+	managedOnly        bool
+	resolver           ProviderResolver
+	budgetHook         UsageBudgetHook
+	toolInvoker        ToolInvoker
+	actor              string
+	workspaceID        string
+	eventSink          func(context.Context, events.Event)
+	generationObserver func(time.Duration, error)
+	registry           *AgentRegistry
+	artifactRegistry   *core.ArtifactRegistry
+	artifactView       *core.ArtifactView
+	eventBus           *events.EventBus
 }
 
 func NewAgentExecutor(r *AgentRegistry, ar *core.ArtifactRegistry, eb *events.EventBus) *AgentExecutor {
@@ -152,6 +153,12 @@ func (e *AgentExecutor) WithProviderResolver(resolver ProviderResolver) *AgentEx
 
 func (e *AgentExecutor) WithEventSink(sink func(context.Context, events.Event)) *AgentExecutor {
 	e.eventSink = sink
+	return e
+}
+
+// WithGenerationObserver observes model calls after dispatch and before usage settlement.
+func (e *AgentExecutor) WithGenerationObserver(observer func(time.Duration, error)) *AgentExecutor {
+	e.generationObserver = observer
 	return e
 }
 
@@ -251,9 +258,13 @@ func (e *AgentExecutor) Execute(ctx context.Context, agentID string, task *core.
 
 			started := time.Now()
 			resp, err = provider.Generate(ctx, dispatch)
-			latency += time.Since(started)
+			elapsed := time.Since(started)
+			latency += elapsed
 			if err == nil && resp == nil {
 				err = &providers.GenerationFailure{Kind: providers.FailureResponse, Err: fmt.Errorf("provider %s returned no generation response", agent.Provider)}
+			}
+			if e.generationObserver != nil {
+				e.generationObserver(elapsed, err)
 			}
 			var usage providers.TokenUsage
 			var reported interface{ ReportedUsage() providers.TokenUsage }

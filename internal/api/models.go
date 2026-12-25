@@ -11,6 +11,19 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
+type modelConnectionResponse struct {
+	store.ModelConnection
+	Telemetry *executor.ModelConnectionTelemetry `json:"telemetry,omitempty"`
+}
+
+func (s *Server) modelConnectionResponse(conn store.ModelConnection) modelConnectionResponse {
+	out := modelConnectionResponse{ModelConnection: conn}
+	if telemetry, found := s.executor.ModelPool().ConnectionTelemetry(conn.ID); found {
+		out.Telemetry = &telemetry
+	}
+	return out
+}
+
 func (s *Server) handleModelConnections(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx := r.Context()
@@ -23,7 +36,7 @@ func (s *Server) handleModelConnections(w http.ResponseWriter, r *http.Request) 
 				s.writeStoreError(w, err)
 				return
 			}
-			writeJSON(w, http.StatusOK, conn)
+			writeJSON(w, http.StatusOK, s.modelConnectionResponse(conn))
 			return
 		}
 		conns, err := s.store.ListModelConnections(ctx)
@@ -31,7 +44,11 @@ func (s *Server) handleModelConnections(w http.ResponseWriter, r *http.Request) 
 			s.writeStoreError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, conns)
+		out := make([]modelConnectionResponse, 0, len(conns))
+		for _, conn := range conns {
+			out = append(out, s.modelConnectionResponse(conn))
+		}
+		writeJSON(w, http.StatusOK, out)
 	case http.MethodPut:
 		var conn store.ModelConnection
 		if !decodeRequest(w, r, &conn) {

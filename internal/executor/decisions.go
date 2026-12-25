@@ -517,6 +517,7 @@ func (e *Executor) runSingleDecision(ctx context.Context, task *core.Task, actor
 		err = &providers.GenerationFailure{Kind: providers.FailureResponse, Err: errors.New("decision provider returned no result")}
 	}
 	if target.connectionID != "" {
+		e.modelPool.recordModelSample(target.connectionID, latency, err)
 		e.modelPool.RecordOutcome(target.connectionID, err)
 	}
 	var input, output, total int64

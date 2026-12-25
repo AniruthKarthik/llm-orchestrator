@@ -62,6 +62,7 @@ const fieldClass =
   'h-9 w-full rounded-md border border-input bg-background px-3 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus:ring-2 focus:ring-primary/20 transition-colors';
 const labelClass = 'block font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-muted-foreground mb-1';
 const statusFilters = ['', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELED'];
+const plannerLabels: Record<string, string> = { llm: 'LLM planner', capability: 'Capability matcher' };
 
 export default function GoalsPage() {
   const session = useSession();
@@ -186,8 +187,9 @@ export default function GoalsPage() {
     }
     setSubmitting(true);
     try {
-      const { data } = await api.post<{ runId: string }>('/goals', payload);
-      toast.success(`Goal submitted (${data.runId}).`);
+      const { data } = await api.post<{ runId: string; planner: string }>('/goals', payload);
+      const planner = plannerLabels[data.planner] ?? data.planner;
+      toast.success(`Goal submitted using ${planner} (${data.runId}).`);
       setGoalText('');
       setSelectedId(data.runId);
       await fetchGoals(statusFilter);
@@ -273,7 +275,7 @@ export default function GoalsPage() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <label className="inline-flex items-center gap-2 text-xs text-foreground cursor-pointer">
               <input type="checkbox" className="accent-primary" checked={usePlanner} onChange={(e) => setUsePlanner(e.target.checked)} />
-              <span>Use configured LLM planner when available</span>
+              <span>Require LLM planner</span>
             </label>
             <button
               type="submit"
@@ -368,7 +370,7 @@ export default function GoalsPage() {
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="space-y-1 min-w-0">
                   <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">
-                    {detail.plan?.planner ? `Planner: ${detail.plan.planner}` : 'Goal Trace'}
+                    {detail.plan?.planner ? plannerLabels[detail.plan.planner] ?? detail.plan.planner : 'Goal Trace'}
                   </div>
                   <h3 className="font-display text-xl font-medium text-foreground break-words">
                     {detail.goal || detail.runId}

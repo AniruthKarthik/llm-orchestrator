@@ -80,6 +80,23 @@ Published releases record the team connectors declared by their template version
 
 Migration 39 enrolls legacy releases backed by connection-free published templates. Releases with missing template history or unproven connection bindings return HTTP 409 on new submissions. An authenticated publisher can publish a new release using a reviewed, pinned template instance. Administrators can identify affected releases through rows with a SQL NULL in `app_releases.connection_bindings`.
 
+
+### Published app results
+
+The selected run's pinned release decides which outputs, artifact downloads and generated files are available. Set the release's allowed output fields to match the workflow output. For example, approve `report` and `rows` to show a Markdown report followed by a table from this output.
+
+```json
+{
+  "report": "# Weekly forecast\n\n**Revenue outlook**",
+  "rows": [{"region": "West", "total": 42}, {"region": "East", "total": 17}]
+}
+```
+
+Arrays of records can appear directly in an approved artifact or under `rows`, `table`, `report`, `output`, or `response`. Text in `report` or `markdown`, Markdown artifact types, and text in report views support headings, lists, emphasis and code. HTML, images, and link syntax appear as inert text. Plain text and other JSON remain readable. Expand **More output** to see additional approved fields when an artifact also has a formatted report or table.
+
+A single table preview shows up to 50 rows and 12 columns, with up to 240 characters per cell. Text previews show up to 16,000 characters. Authorized artifact downloads contain the complete filtered JSON. A generated file is available only if the opted-in release exposes its exact handle and the file belongs to that run. The server removes known internal and credential fields from structured output and applies text redaction to report strings.
+
+
 ## Voice admission
 
 A signed voice turn records the delivery, current call state, and requested goal in one transaction. A transient admission error leaves the delivery eligible for retry. A duplicate acknowledged delivery returns its existing duplicate response. Concurrent turns cannot replace the link to a queued or running goal.
@@ -104,12 +121,74 @@ An owner enrolls an `imap_smtp` connector through its existing connect route. Su
 
 A worker checks the requested host, port, and transport before dialing. Migration 41 leaves legacy connector credentials in place and requires fresh consent with a reviewed destination before mailbox use. Administrators can identify legacy connectors by `provider = 'imap_smtp'` with a SQL NULL in `connector_grants.mail_destinations`.
 
-## External worker and gateway completion
+### Scheduled inbox polling
 
-A named `sandbox.run` target uses the existing external worker claim and result routes. Its action type must be `sandbox.run`. The task completes after a durable worker result. The claim response's `maxOutputBytes` is the effective assignment limit.
+Use the server’s durable scheduler to poll a mailbox while the service is running. Enroll an `imap_smtp` connector with `imap.read` and a reviewed `imap.poll` destination. Use PostgreSQL to retain deliveries and the cursor across restarts.
+
+Create a workflow with `POST /api/v1/workflows`. Replace the connector and host with the enrolled values.
+
+```json
+{
+  "id": "inbox-poll",
+  "name": "Poll Operations inbox",
+  "tasks": [
+    {
+      "id": "poll-inbox",
+      "name": "imap.poll",
+      "input": {
+        "connectorId": "operations-mail",
+        "host": "imap.example.com",
+        "port": 993,
+        "mailbox": "INBOX",
+        "allowedMailboxes": ["INBOX"],
+        "maxMessages": 20,
+        "saveAttachments": false
+      }
+    }
+  ]
+}
+```
+
+Create its schedule with `POST /api/v1/schedules` as an operator or owner whose connector grant authorizes the poll.
+
+```json
+{
+  "id": "operations-inbox-watch",
+  "name": "Watch Operations inbox",
+  "workflowId": "inbox-poll",
+  "kind": "interval",
+  "intervalSeconds": 60,
+  "timezone": "UTC",
+  "enabled": true,
+  "missedPolicy": "catch_up_one",
+  "overlapPolicy": "skip"
+}
+```
+
+Inspect `GET /api/v1/schedules/operations-inbox-watch/deliveries` for the run ID and cursor before and after each poll. The scheduler passes the last successful cursor into the next run, and the worker deduplicates mailbox UIDs within each UIDVALIDITY epoch. Downstream tasks can read the poll output and act on newly returned messages. Keep one `imap.poll` task per scheduled workflow so cursor ownership is unambiguous.
+
+## Sandbox execution boundary
+
+A `sandbox.run` task specifies exactly one of `workerId` or `fixtureUrl`. Its `kind` is a task label with the supported values `script` and `browser`.
+
+- A named worker must be registered with action type `sandbox.run`. The server checks the task host allowlist against the worker's registered destinations, creates a durable assignment, and waits for a result within the effective timeout and output limits. The worker deployment owns process, filesystem, memory, and network isolation. [Offline sandbox worker deployment](build-and-deploy.md#offline-sandbox-worker)
+- The fixture path sends a bounded HTTP request to an allowlisted HTTPS endpoint. Loopback HTTP requires `allowLoopbackTest`. The server redacts and caps the returned body. The remote fixture owns any execution behind that URL.
+
+Results report `executionMode` as `external_worker` or `http_fixture`. The legacy `isolated` field is false because the server has no runtime isolation attestation for either path. Worker result reconciliation uses the same result shape.
+
+## Gateway completion
 
 An `automation.invoke` HTTP 202 records an uncertain effect and keeps the request correlation in `externalRef`. The existing `callbackUrl` is forwarded to the provider. The server has no automation completion callback route. Confirm the effect through existing operator reconciliation before continuing the workflow.
 
 An `a2a.invoke` task checkpoints the peer task ID and polls within its overall timeout. A continuation resumes a recorded peer task. If admission acknowledgment was lost, it repeats the existing idempotent submission with the same key. A legacy attempt without a matching receipt requires operator investigation before replay.
 
 Social tasks use the existing gateway protocol. Supply an explicit loopback HTTP `baseUrl` for the gateway. Reads use GET `/social/{platform}/{surface}` with `limit` and optional `pageToken`. Writes use POST on that path with the existing `platform`, `surface`, `text`, and optional `replyToId` fields. The capability list describes gateway surfaces. Direct vendor API adapters are unavailable.
+
+## Speech synthesis (`audio.synthesize`) with ElevenLabs
+
+The native `elevenlabs` adapter supports speech synthesis only (`speechSynthesis: true`, `privacy: "standard"`, `accountType: "api_key"`). It is excluded from unqualified text routing, goal planning, audio transcription, fallback chains without `speech_synthesis`, and `local_only` policies (even with a custom endpoint).
+
+- Tasks using an ElevenLabs connection must provide an explicit `voice` ID matching `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$` (there is no default voice), text up to 4,096 UTF-8 characters, and `format: "mp3"` (or omitted, which defaults to `mp3`).
+- Optional `speed` must be between `0.7` and `1.2` when set.
+- Requests authenticate via `xi-api-key`, request `output_format=mp3_44100_128`, refuse redirects, validate the response media type and MP3 header, and cap audio payloads at `8 MiB`.
+- Provider rejections fail as `ErrNotApplied` with the credential redacted and release budget reservations. Accepted responses with invalid or oversized audio record an uncertain effect for reconciliation while settling conservative audio estimates. No OpenAI-style token usage is inferred from provider character or credit counters.

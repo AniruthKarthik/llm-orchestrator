@@ -21,7 +21,16 @@ func (s *PostgresStore) CreateRun(ctx context.Context, run RunRecord, tasks []Ta
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return s.writeTx(ctx, func(tx pgx.Tx) error {
+	write := s.writeTx
+	if run.Admission.ChannelGoal != nil {
+		write = s.writeBudgetTx
+	}
+	return write(ctx, func(tx pgx.Tx) error {
+		if admission := run.Admission.ChannelGoal; admission != nil {
+			if err := admitPostgresChannelGoal(ctx, tx, *admission, run.Definition.RequestedBy); err != nil {
+				return err
+			}
+		}
 		tag, err := tx.Exec(ctx, `INSERT INTO execution_runs
 			(id, workflow_id, parent_id, status, definition, projected, created_at)
 			VALUES ($1,$2,NULLIF($3,''),$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,

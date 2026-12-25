@@ -141,6 +141,7 @@ func (s *Server) handleKnowledgeSearch(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var body struct {
 		Query        string   `json:"query"`
+		ConnectorID  string   `json:"connectorId"`
 		SourceTypes  []string `json:"sourceTypes"`
 		IncludeStale bool     `json:"includeStale"`
 		Limit        int      `json:"limit"`
@@ -151,6 +152,7 @@ func (s *Server) handleKnowledgeSearch(w http.ResponseWriter, r *http.Request) {
 	actor, role := s.requestMemberRole(r)
 	hits, err := s.store.SearchKnowledge(r.Context(), store.KnowledgeQuery{
 		Query:        body.Query,
+		ConnectorID:  strings.TrimSpace(body.ConnectorID),
 		MemberID:     actor,
 		Role:         role,
 		SourceTypes:  body.SourceTypes,

@@ -1027,10 +1027,12 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 		if hErr != nil {
 			return nil, hErr
 		}
-		if task.Options != nil && task.Options.ModelPolicy != nil && len(ids) == 1 {
-			if baseAgent, found := registry.Get(ids[0]); found {
-				return e.executeRoutedAgent(ctx, execCtx, artifacts, baseAgent, task, invoker)
+		if task.Options != nil && task.Options.ModelPolicy != nil {
+			baseAgent, found := registry.Get(ids[0])
+			if !found {
+				return nil, fmt.Errorf("%w: routed agent %s is unavailable", store.ErrNotFound, ids[0])
 			}
+			return e.executeRoutedAgent(ctx, execCtx, artifacts, baseAgent, task, invoker)
 		}
 		var last error
 		budget, _ := ctx.Value(agentCallBudgetKey{}).(*agentCallBudget)
@@ -1046,8 +1048,8 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 			}
 			budget.remaining--
 			attempt := task
+			selected, _ := registry.Get(id)
 			if task.Options == nil || task.Options.Credential == "" {
-				selected, _ := registry.Get(id)
 				if scope := agentCredential(task, selected); scope != "" {
 					attempt = task.Snapshot()
 					if attempt.Options == nil {
@@ -1055,6 +1057,14 @@ func (e *Executor) taskHandler(ctx context.Context, task *core.Task, execCtx *Ex
 					}
 					attempt.Options.Credential = scope
 				}
+			}
+			privacy := taskPrivacyTier(task)
+			if selected != nil && selected.Provider == "local" {
+				privacy = store.PrivacyLocalOnly
+			}
+			attempt, recallErr := e.withAutomaticRecall(ctx, execCtx, attempt, id, privacy)
+			if recallErr != nil {
+				return nil, recallErr
 			}
 			output, err := agentExecutor.Execute(ctx, id, attempt)
 			if err == nil {

@@ -3,14 +3,19 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/AniruthKarthik/llm-orchestrator/internal/agents"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
+
+var ErrGoalPlannerUnavailable = errors.New("goal planner is unavailable")
 
 // GoalPlanStep is a single planned delegation step returned by a GoalPlanner.
 type GoalPlanStep struct {
@@ -30,6 +35,11 @@ type GoalPlannerRequest struct {
 	Specialists []store.AgentVersion
 	Input       *core.RunInput
 	Budget      *goalTokenBudget
+	Provider    string
+	Model       string
+	Privacy     string
+	runID       string
+	workflowID  string
 }
 
 // GoalPlanner decomposes a high-level goal into a validated DAG of delegation steps.
@@ -37,10 +47,66 @@ type GoalPlanner interface {
 	Plan(ctx context.Context, req GoalPlannerRequest) ([]GoalPlanStep, error)
 }
 
+type workspaceGoalPlanner struct {
+	executor *Executor
+	pool     *ModelPool
+	resolver ModelSecretResolver
+	provider string
+	model    string
+}
+
+// WorkspaceGoalPlanner resolves the planner through this workspace's model connections and vault.
+func (e *Executor) WorkspaceGoalPlanner(provider, model string) GoalPlanner {
+	return workspaceGoalPlanner{
+		executor: e, pool: e.modelPool, resolver: e.modelSecretResolver, provider: provider, model: model,
+	}
+}
+
+func (p workspaceGoalPlanner) Plan(ctx context.Context, req GoalPlannerRequest) ([]GoalPlanStep, error) {
+	provider, model := p.provider, p.model
+	if req.Provider != "" {
+		provider = req.Provider
+	}
+	if req.Model != "" {
+		model = req.Model
+	}
+	if model == "" {
+		return nil, fmt.Errorf("%w: configure GOAL_PLANNER_MODEL or provide plannerModel", ErrGoalPlannerUnavailable)
+	}
+
+	decision, err := p.pool.routeForProviderModel(ctx, &core.ModelRoutingPolicy{Privacy: req.Privacy}, provider, model)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) || errors.Is(err, ErrMissingCapability) || errors.Is(err, ErrProviderOutage) {
+			return nil, fmt.Errorf("%w: %w", ErrGoalPlannerUnavailable, err)
+		}
+		return nil, err
+	}
+	conn := decision.Chain[0]
+	if !p.pool.Acquire(conn) {
+		return nil, fmt.Errorf("%w: planner connection %s is rate limited", ErrGoalPlannerUnavailable, conn.ID)
+	}
+	prov, err := p.pool.ResolveProvider(ctx, conn, "goal-planner", p.resolver)
+	if err != nil {
+		return nil, fmt.Errorf("%w: could not resolve planner connection %s", ErrGoalPlannerUnavailable, conn.ID)
+	}
+	planner := LLMGoalPlanner{
+		Provider:   prov,
+		Model:      model,
+		budgetHook: executorBudgetHook{executor: p.executor, actor: ActorFrom(ctx), goal: req.Budget, preAdmission: true},
+		recordAttempt: func(latency time.Duration, err error) {
+			p.pool.recordModelSample(conn.ID, latency, err)
+			p.pool.RecordOutcome(conn.ID, err)
+		},
+	}
+	return planner.Plan(ctx, req)
+}
+
 // LLMGoalPlanner uses a configured LLM provider to decompose goals across published specialists.
 type LLMGoalPlanner struct {
-	Provider providers.Provider
-	Model    string
+	Provider      providers.Provider
+	Model         string
+	recordAttempt func(time.Duration, error)
+	budgetHook    agents.UsageBudgetHook
 }
 
 func (p LLMGoalPlanner) Plan(ctx context.Context, req GoalPlannerRequest) ([]GoalPlanStep, error) {
@@ -79,27 +145,45 @@ func (p LLMGoalPlanner) Plan(ctx context.Context, req GoalPlannerRequest) ([]Goa
 		Temperature: 0,
 		MaxTokens:   1024,
 	}
+	var finishUsage agents.FinishUsage
 	var reserved int64
-	if req.Budget != nil {
-		var err error
+	var err error
+	if p.budgetHook != nil {
+		task := &core.Task{ID: "coordinator", RunID: req.runID, WorkflowID: req.workflowID}
+		finishUsage, err = p.budgetHook.Reserve(ctx, p.Provider.Name(), p.Model, task, &genReq)
+	} else {
 		reserved, err = req.Budget.reserve(&genReq)
-		if err != nil {
-			return nil, err
-		}
-	}
-	resp, err := p.Provider.Generate(ctx, genReq)
-	var actual int64
-	if resp != nil {
-		actual = int64(resp.Usage.TotalTokens)
-	}
-	if bErr := req.Budget.finish(reserved, actual, false); bErr != nil && err == nil {
-		err = bErr
 	}
 	if err != nil {
 		return nil, err
 	}
-	if resp == nil {
-		return nil, fmt.Errorf("%w: planner returned empty response", store.ErrInvalid)
+	started := time.Now()
+	resp, err := p.Provider.Generate(ctx, genReq)
+	latency := time.Since(started)
+	if err == nil && resp == nil {
+		err = fmt.Errorf("%w: planner returned empty response", store.ErrInvalid)
+	}
+	if p.recordAttempt != nil {
+		p.recordAttempt(latency, err)
+	}
+	var usage providers.TokenUsage
+	var reported interface{ ReportedUsage() providers.TokenUsage }
+	if resp != nil {
+		usage = resp.Usage
+	} else if errors.As(err, &reported) {
+		usage = reported.ReportedUsage()
+	}
+	if finishUsage != nil {
+		err = errors.Join(err, finishUsage(ctx, usage, err))
+	} else {
+		_, _, charge := usageTokens(usage)
+		if charge == 0 && !providerRequestRejected(err) {
+			charge = reserved
+		}
+		err = errors.Join(err, req.Budget.finish(reserved, charge, false))
+	}
+	if err != nil {
+		return nil, err
 	}
 	cleaned := stripJSONFence(resp.Content)
 	var envelope struct {
@@ -228,4 +312,3 @@ func (e *Executor) activeGoalPlanner() GoalPlanner {
 	defer e.mu.RUnlock()
 	return e.goalPlanner
 }
-

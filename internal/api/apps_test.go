@@ -550,3 +550,87 @@ func TestAppReleaseKeepsPublishedConnectionBindings(t *testing.T) {
 	}
 
 }
+
+func TestPublishedArtifactFiltersTypedAndEncodedOutput(t *testing.T) {
+	type reportRow struct {
+		Region      string `json:"region"`
+		PrivateKey  string `json:"private-key"`
+		RawResponse string `json:"rawResponse"`
+	}
+	data := map[string]any{
+		"rows": []reportRow{{Region: "West", PrivateKey: "test-private-value", RawResponse: "internal provider data"}},
+		"report": map[string]string{
+			"title": "Weekly totals", "Password": "test-password-value", "api_key": "test-api-value",
+			"clientSecretRef": "test-client-secret-ref", "appToken": "test-app-token",
+			"csrfToken": "test-csrf-token", "oidcClientSecret": "test-oidc-secret", "prompt_tokens": "10",
+		},
+		"encoded": `{"visible":"Published insight","InternalNote":"hidden note","credential_id":"test-credential-value"}`,
+		"file":    core.FileHandle{ID: "report-file", Version: 2, WorkspaceID: "default"},
+		"hidden":  "outside the pinned output list",
+	}
+	artifact := store.ArtifactRecord{Name: "report-output", Type: "JSON", Data: data}
+	filtered, ok := filterArtifactForApp(artifact, []string{"rows", "report", "encoded", "file"})
+	if !ok {
+		t.Fatal("approved output was removed")
+	}
+	jsonData, err := json.Marshal(filtered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{
+		"test-private-value", "internal provider data", "test-password-value", "test-api-value",
+		"hidden note", "test-credential-value", "outside the pinned output list",
+		"test-client-secret-ref", "test-app-token", "test-csrf-token", "test-oidc-secret",
+	} {
+		if strings.Contains(string(jsonData), forbidden) {
+			t.Errorf("published projection exposed %q", forbidden)
+		}
+	}
+	var result struct {
+		Rows    []struct{ Region string } `json:"rows"`
+		Report  map[string]string         `json:"report"`
+		Encoded string                    `json:"encoded"`
+	}
+	if err := json.Unmarshal(jsonData, &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Rows) != 1 || result.Rows[0].Region != "West" || result.Report["title"] != "Weekly totals" || result.Report["prompt_tokens"] != "10" ||
+		result.Encoded != `{"visible":"Published insight"}` {
+		t.Errorf("projection lost approved content: %+v", result)
+	}
+	handles := make(map[string]core.FileHandle)
+	collectArtifactFileHandles(filtered, "default", handles)
+	if h := handles["report-file@2"]; h.Version != 2 || h.ID != "report-file" {
+		t.Errorf("projection lost the versioned file handle: %v", handles)
+	}
+}
+
+func TestPublishedFileHandlesRequireAnExactRevision(t *testing.T) {
+	fixtures := []string{
+		`{"id":"report-file","workspaceId":"default","version":2.5}`,
+		`{"id":"report-file","workspaceId":"default","version":99999999999999999999999999}`,
+	}
+	for _, fixture := range fixtures {
+		handles := make(map[string]core.FileHandle)
+		collectArtifactFileHandles(fixture, "default", handles)
+		if len(handles) != 0 {
+			t.Errorf("a malformed revision exposed a file handle: %v", handles)
+		}
+	}
+}
+
+func TestPublishedArtifactAppliesTopLevelPolicyAfterRepeatedEncoding(t *testing.T) {
+	object := `{"report":"approved persisted text","rawNote":"non-allowlisted field"}`
+	encoded, err := json.Marshal(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, keep := filterArtifactForApp(store.ArtifactRecord{Type: "JSON", Data: string(encoded)}, nil)
+	if !keep {
+		t.Fatal("default report disappeared from the encoded output")
+	}
+	raw, err := json.Marshal(got)
+	if err != nil || string(raw) != `{"report":"approved persisted text"}` {
+		t.Fatalf("encoded artifact escaped the top-level projection: %s (%v)", raw, err)
+	}
+}

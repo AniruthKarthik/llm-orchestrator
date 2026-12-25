@@ -15,7 +15,6 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
-	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
@@ -46,6 +45,7 @@ type GoalRequest struct {
 	UsePlanner           bool               `json:"usePlanner,omitempty"`
 	PlannerProvider      string             `json:"plannerProvider,omitempty"`
 	PlannerModel         string             `json:"plannerModel,omitempty"`
+	Privacy              string             `json:"privacy,omitempty"`
 }
 
 type SpecialistSelection = store.GoalSelection
@@ -116,6 +116,11 @@ func (g *GoalRequest) normalize(workspaceID string) error {
 		if err := g.Input.Validate(workspaceID); err != nil {
 			return fmt.Errorf("%w: %v", store.ErrInvalid, err)
 		}
+	}
+	g.PlannerProvider = strings.ToLower(strings.TrimSpace(g.PlannerProvider))
+	g.PlannerModel = strings.TrimSpace(g.PlannerModel)
+	if err := (&core.ModelRoutingPolicy{Privacy: g.Privacy}).Validate(); err != nil {
+		return fmt.Errorf("%w: %v", store.ErrInvalid, err)
 	}
 	if len(g.RequiredCapabilities) > g.MaxTasks {
 		return fmt.Errorf("%w: requested %d capabilities exceeding maxTasks %d", ErrGoalLimitExceeded, len(g.RequiredCapabilities), g.MaxTasks)
@@ -231,15 +236,21 @@ func (e *Executor) pinGoalSpecialists(ctx context.Context, selections []Speciali
 // StartGoal validates bounds, discovers authorized specialists by capability,
 // persists the durable parent run, and launches parallel child runs.
 func (e *Executor) StartGoal(ctx context.Context, req GoalRequest) (GoalPlan, error) {
-	return e.startGoal(ctx, req, nil)
+	return e.startGoal(ctx, req, store.RunAdmission{})
 }
 
 // StartVoiceGoal admits the signed delivery, call link, and goal together.
 func (e *Executor) StartVoiceGoal(ctx context.Context, req GoalRequest, transition store.VoiceTransition) (GoalPlan, error) {
-	return e.startGoal(ctx, req, &transition)
+	return e.startGoal(ctx, req, store.RunAdmission{Voice: &transition})
 }
 
-func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.VoiceTransition) (GoalPlan, error) {
+// StartChannelGoal enrolls a signed chat delivery and the goal run together.
+func (e *Executor) StartChannelGoal(ctx context.Context, goal string, delivery store.ChannelGoalAdmission) (GoalPlan, error) {
+	return e.startGoal(ctx, GoalRequest{Goal: goal}, store.RunAdmission{ChannelGoal: &delivery})
+}
+
+func (e *Executor) startGoal(ctx context.Context, req GoalRequest, admission store.RunAdmission) (GoalPlan, error) {
+	voice := admission.Voice
 	e.mu.RLock()
 	stopping := e.stopping
 	e.mu.RUnlock()
@@ -256,6 +267,15 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 			}
 		}
 	}
+	if channel := admission.ChannelGoal; channel != nil {
+		_, err := e.store.GetRunSummary(ctx, channel.RunID())
+		if err == nil {
+			return GoalPlan{}, store.ErrChannelGoalDuplicate
+		}
+		if !errors.Is(err, store.ErrNotFound) {
+			return GoalPlan{}, err
+		}
+	}
 	if err := e.store.CheckRunQuota(ctx); err != nil {
 		return GoalPlan{}, err
 	}
@@ -269,6 +289,15 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 		}
 	}
 
+	parentRunID := core.NewID()
+	if voice != nil {
+		parentRunID = fmt.Sprintf("voice-%x", sha256.Sum256([]byte(voice.Session.CallID+"\x00"+voice.DeliveryID)))
+	} else if channel := admission.ChannelGoal; channel != nil {
+		parentRunID = channel.RunID()
+	}
+	wfID := "goal-" + parentRunID
+	actor := ActorFrom(ctx)
+
 	var goalBudget *goalTokenBudget
 	if req.MaxTokens > 0 {
 		goalBudget = &goalTokenBudget{limit: req.MaxTokens}
@@ -281,15 +310,14 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 		missing     []string
 		err         error
 	)
-	planner := e.activeGoalPlanner()
-	if planner == nil && req.PlannerProvider != "" {
-		if prov, pErr := providers.Get(req.PlannerProvider); pErr == nil {
-			planner = LLMGoalPlanner{Provider: prov, Model: req.PlannerModel}
-		} else {
-			return GoalPlan{}, pErr
+	if req.UsePlanner || req.PlannerProvider != "" || req.PlannerModel != "" {
+		planner := e.activeGoalPlanner()
+		if planner == nil {
+			if req.PlannerModel == "" {
+				return GoalPlan{}, fmt.Errorf("%w: configure GOAL_PLANNER_MODEL or provide plannerModel", ErrGoalPlannerUnavailable)
+			}
+			planner = e.WorkspaceGoalPlanner("", "")
 		}
-	}
-	if planner != nil && (req.UsePlanner || len(req.RequiredCapabilities) == 0) {
 		published, lErr := e.store.ListAgentVersions(ctx, "")
 		if lErr != nil {
 			return GoalPlan{}, lErr
@@ -304,6 +332,11 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 			Specialists: published,
 			Input:       req.Input,
 			Budget:      goalBudget,
+			Provider:    req.PlannerProvider,
+			Model:       req.PlannerModel,
+			Privacy:     req.Privacy,
+			runID:       parentRunID,
+			workflowID:  wfID,
 		})
 		if pErr != nil {
 			return GoalPlan{}, pErr
@@ -335,12 +368,6 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 	}
 
 	now := time.Now().UTC()
-	parentRunID := core.NewID()
-	if voice != nil {
-		parentRunID = fmt.Sprintf("voice-%x", sha256.Sum256([]byte(voice.Session.CallID+"\x00"+voice.DeliveryID)))
-	}
-	wfID := "goal-" + parentRunID
-	actor := ActorFrom(ctx)
 	runInput := &core.RunInput{Goal: req.Goal}
 	if req.Input != nil {
 		runInput.Event = core.DeepCopyMap(req.Input.Event)
@@ -368,7 +395,7 @@ func (e *Executor) startGoal(ctx context.Context, req GoalRequest, voice *store.
 	}
 	if err := e.store.CreateRun(ctx, store.RunRecord{
 		ID: parentRunID, WorkflowID: wfID, Status: store.RunQueued, CreatedAt: now, Definition: parentDef,
-		Admission: store.RunAdmission{Voice: voice},
+		Admission: admission,
 	}, []store.TaskRecord{parentTask}, nil); err != nil {
 		return GoalPlan{}, err
 	}
@@ -620,6 +647,11 @@ func (e *Executor) runGoal(
 				}
 				childTask := core.NewTask("task", wfID, agent.Name, agent.Description, taskInput, nil).WithAgentID(agent.ID)
 				childTask.RunID = childRunID
+				if req.Privacy != "" {
+					childTask.Options = &core.ExecutionOptions{
+						ModelPolicy: &core.ModelRoutingPolicy{Privacy: req.Privacy},
+					}
+				}
 				childTaskRec := store.TaskToRecord(wfID, childTask)
 				childDef := store.Definition{
 					RequestedBy: actor,

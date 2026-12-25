@@ -127,7 +127,7 @@ func TestRemoteWorkerExecutionFailureCancelAndLocalPrecedence(t *testing.T) {
 	}
 }
 
-func TestRunIsolatedCommandSandbox(t *testing.T) {
+func TestRunIsolatedCommandProcessBounds(t *testing.T) {
 	t.Setenv("CONTROL_PLANE_SECRET", "top-secret-never-visible")
 
 	// Clean environment + isolated scratch dir.
@@ -218,6 +218,9 @@ func TestSandboxWorkerAssignmentLifecycle(t *testing.T) {
 			}
 			if result, _ := task.GetOutput()["result"].(map[string]any); result["result"] != "sample processed" {
 				t.Fatalf("sandbox lost the actual worker result: %+v", task.GetOutput())
+			}
+			if out := task.GetOutput(); out["executionMode"] != "external_worker" || out["isolated"] != false {
+				t.Fatalf("unexpected delegated execution boundary: %+v", out)
 			}
 			effects, err := db.ListActionEffects(ctx, wf.RunID, store.EffectSucceeded, 1)
 			if err != nil || len(effects) != 1 || effects[0].ExternalRef != assignment.ID {

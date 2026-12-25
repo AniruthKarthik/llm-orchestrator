@@ -370,3 +370,17 @@ func TestGoalCoordinationFailuresCancellationAndLimits(t *testing.T) {
 		t.Fatalf("expected one child handoff FAILED with budget error, got %+v", budgeted.Handoffs)
 	}
 }
+
+func TestGoalHTTPExplicitPlannerUnavailable(t *testing.T) {
+	srv, s := testServer(t)
+	r := httptest.NewRequest("POST", "/api/v1/goals", strings.NewReader(`{"goal":"Triage intake","usePlanner":true}`))
+	w := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(w, r)
+	if w.Code != 503 || !strings.Contains(w.Body.String(), "goal planner is unavailable") {
+		t.Fatalf("wanted a planner availability error, got status %d and body %s", w.Code, w.Body)
+	}
+	runs, err := s.ListRuns(t.Context(), "", "", 10)
+	if err != nil || len(runs) != 0 {
+		t.Fatalf("unavailable planner admitted runs: %v (%v)", runs, err)
+	}
+}

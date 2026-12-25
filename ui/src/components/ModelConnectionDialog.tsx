@@ -116,6 +116,10 @@ function ModelConnectionForm({
       if (accountType === 'enterprise_sso') setAccountType('local');
       setPrivacy('local_only');
       setCapabilities((prev) => ({ ...prev, local: true }));
+    } else if (next === 'elevenlabs') {
+      setAccountType('api_key');
+      setPrivacy('standard');
+      setCapabilities({ speechSynthesis: true });
     } else {
       if (accountType === 'local') setAccountType('api_key');
     }
@@ -133,6 +137,7 @@ function ModelConnectionForm({
 
   function toggleCapability(key: keyof ModelCapabilities) {
     if (provider === 'local' && key === 'local') return;
+    if (provider === 'elevenlabs') return;
     setCapabilities((prev) => ({ ...prev, [key]: !prev[key] }));
   }
 
@@ -166,6 +171,10 @@ function ModelConnectionForm({
       return;
     }
     const trimmedCred = credentialId.trim();
+    if (provider === 'elevenlabs' && !trimmedCred) {
+      setError('An ElevenLabs connection requires a vault credential ID.');
+      return;
+    }
     if (/\s/.test(trimmedCred) || trimmedCred.startsWith('sk-')) {
       setError('Credential ID must reference a vault entry ID, not a raw API key.');
       return;
@@ -183,9 +192,13 @@ function ModelConnectionForm({
       const parsedBurst = parseOptionalNumber(rateLimitBurst, 'Rate limit burst', true);
 
       const cleanCaps: ModelCapabilities = {};
-      for (const opt of CAPABILITY_OPTIONS) {
-        if (capabilities[opt.key] || (provider === 'local' && opt.key === 'local')) {
-          cleanCaps[opt.key] = true;
+      if (provider === 'elevenlabs') {
+        cleanCaps.speechSynthesis = true;
+      } else {
+        for (const opt of CAPABILITY_OPTIONS) {
+          if (capabilities[opt.key] || (provider === 'local' && opt.key === 'local')) {
+            cleanCaps[opt.key] = true;
+          }
         }
       }
 
@@ -231,10 +244,12 @@ function ModelConnectionForm({
           { value: 'local', label: 'local' },
           { value: 'api_key', label: 'api_key' },
         ]
-      : [
-          { value: 'api_key', label: 'api_key' },
-          { value: 'enterprise_sso', label: 'enterprise_sso' },
-        ];
+      : provider === 'elevenlabs'
+        ? [{ value: 'api_key', label: 'api_key' }]
+        : [
+            { value: 'api_key', label: 'api_key' },
+            { value: 'enterprise_sso', label: 'enterprise_sso' },
+          ];
 
   return (
     <>
@@ -305,7 +320,7 @@ function ModelConnectionForm({
               id="mc-privacy"
               className={fieldClass}
               value={privacy}
-              disabled={provider === 'local'}
+              disabled={provider === 'local' || provider === 'elevenlabs'}
               onChange={(e) => handlePrivacyChange(e.target.value as ModelPrivacyTier)}
             >
               {PRIVACY_TIERS.map((t) => (
@@ -329,6 +344,19 @@ function ModelConnectionForm({
           </div>
         )}
 
+        {provider === 'elevenlabs' && (
+          <div
+            role="note"
+            className="flex items-start gap-2.5 rounded-md border border-border-strong bg-secondary/40 px-3.5 py-2.5 text-xs text-muted-foreground"
+          >
+            <span>
+              <strong>Speech synthesis only (MP3):</strong> requires <code>standard</code> privacy and
+              a scoped vault credential. Excluded from text, planner, transcription, and{' '}
+              <code>local_only</code> routes. Tasks must supply an explicit <code>voice</code> ID.
+            </span>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label htmlFor="mc-endpoint" className={labelClass}>
@@ -339,17 +367,25 @@ function ModelConnectionForm({
               className={fieldClass}
               value={endpoint}
               onChange={(e) => setEndpoint(e.target.value)}
-              placeholder={provider === 'local' ? 'http://127.0.0.1:11434/v1' : 'https://api.openai.com/v1'}
+              placeholder={
+                provider === 'local'
+                  ? 'http://127.0.0.1:11434/v1'
+                  : provider === 'elevenlabs'
+                    ? 'https://api.elevenlabs.io/v1'
+                    : 'https://api.openai.com/v1'
+              }
             />
           </div>
           <div>
-            <label htmlFor="mc-cred" className={labelClass}>Vault Credential ID (optional)</label>
+            <label htmlFor="mc-cred" className={labelClass}>
+              Vault Credential ID {provider === 'elevenlabs' ? '(required)' : '(optional)'}
+            </label>
             <input
               id="mc-cred"
               className={fieldClass}
               value={credentialId}
               onChange={(e) => setCredentialId(e.target.value)}
-              placeholder="e.g. openai-prod-key"
+              placeholder={provider === 'elevenlabs' ? 'e.g. elevenlabs-speech-key' : 'e.g. openai-prod-key'}
             />
           </div>
         </div>
@@ -361,7 +397,13 @@ function ModelConnectionForm({
             className={fieldClass}
             value={modelsText}
             onChange={(e) => setModelsText(e.target.value)}
-            placeholder={provider === 'local' ? 'llama3.2, qwen2.5-coder' : 'gpt-4o-mini, gpt-4o'}
+            placeholder={
+              provider === 'local'
+                ? 'llama3.2, qwen2.5-coder'
+                : provider === 'elevenlabs'
+                  ? 'eleven_multilingual_v2'
+                  : 'gpt-4o-mini, gpt-4o'
+            }
           />
         </div>
 
@@ -369,8 +411,12 @@ function ModelConnectionForm({
           <legend className={labelClass}>Capabilities</legend>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             {CAPABILITY_OPTIONS.map((opt) => {
-              const locked = provider === 'local' && opt.key === 'local';
-              const checked = locked || Boolean(capabilities[opt.key]);
+              const locked =
+                (provider === 'local' && opt.key === 'local') || provider === 'elevenlabs';
+              const checked =
+                provider === 'elevenlabs'
+                  ? opt.key === 'speechSynthesis'
+                  : locked || Boolean(capabilities[opt.key]);
               return (
                 <label
                   key={opt.key}

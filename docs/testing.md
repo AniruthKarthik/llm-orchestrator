@@ -21,7 +21,7 @@ CI runs Go with PostgreSQL 16 and 17, plus dedicated jobs for Go lint and module
 - Executor tests cover wide stages, concurrency, branch and failure policies, approvals, continuation, timeout and retry budgets.
 - API tests cover session/CSRF, scoped triggers, run history, cancellation, trace analytics, live overflow recovery and shutdown.
 - Provider adapter tests use fake HTTP servers for all four providers, including authentication failures, throttling, malformed or empty responses, timeouts and cancellation.
-- Storage tests check snapshot isolation, PostgreSQL migrations through version 42, durable transitions, query plans, event pages and a read blocked by a table lock.
+- Storage tests check snapshot isolation, PostgreSQL migrations through version 46, durable transitions, query plans, event pages and a read blocked by a table lock.
 - The UI event tests exercise filtering, deduplication and deterministic merging. The recorded local Chromium smoke also covered search and pagination across 51 workflows, authenticated execution, approval/rejection, reconnect and CLI replay after server restart.
 
 ## Scope of evidence

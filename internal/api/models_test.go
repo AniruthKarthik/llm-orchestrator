@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/openai"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/openai"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
@@ -175,7 +175,9 @@ func TestModelConnectionsWorkspaceIsolationEntitlementAndOfflinePolicy(t *testin
 	call(hA, "owner-a", "POST", "/api/v1/catalog/agents/ag-local/versions/1/publish", "", 200)
 	call(hA, "owner-a", "POST", "/api/v1/workflows", `{"id":"wf-local","name":"Offline","tasks":[{"id":"t1","name":"ask","agentId":"ag-local","input":{"prompt":"hello offline"},"options":{"modelPolicy":{"privacy":"local_only","allowFallback":true}}}]}`, 201)
 	execRes := call(hA, "owner-a", "POST", "/api/v1/workflows/wf-local/execute", "", 202)
-	var started struct{ RunID string `json:"runId"` }
+	var started struct {
+		RunID string `json:"runId"`
+	}
 	_ = json.Unmarshal(execRes.Body.Bytes(), &started)
 	deadline := time.Now().Add(5 * time.Second)
 	var detail store.RunDetail
@@ -252,7 +254,9 @@ func TestModelPolicyRateLimitAndOutageFailover(t *testing.T) {
 	runOnce := func() store.RunDetail {
 		t.Helper()
 		res := call("POST", "/api/v1/workflows/wf-rl/execute", "", 202)
-		var out struct{ RunID string `json:"runId"` }
+		var out struct {
+			RunID string `json:"runId"`
+		}
 		_ = json.Unmarshal(res.Body.Bytes(), &out)
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
@@ -290,5 +294,30 @@ func TestModelPolicyRateLimitAndOutageFailover(t *testing.T) {
 	route := call("POST", "/api/v1/models/route", `{"requiredCapabilities":["tools"],"privacy":"enterprise_zero_retention","prefer":"cost","allowFallback":true}`, 200)
 	if !strings.Contains(route.Body.String(), `"selected":"backup"`) || !strings.Contains(route.Body.String(), "outage cooldown") {
 		t.Fatalf("expected backup selected and primary cooldown rejection, got %s", route.Body)
+	}
+
+	var connections []struct {
+		ID        string `json:"id"`
+		Telemetry struct {
+			SampleCount      int     `json:"sampleCount"`
+			SuccessCount     int     `json:"successCount"`
+			ErrorCount       int     `json:"errorCount"`
+			AverageLatencyMs float64 `json:"averageLatencyMs"`
+		} `json:"telemetry"`
+	}
+	list := call("GET", "/api/v1/models/connections", "", 200)
+	if err := json.Unmarshal(list.Body.Bytes(), &connections); err != nil {
+		t.Fatal(err)
+	}
+	wantSuccess := map[string]int{"primary": 1, "backup": 2}
+	if len(connections) != len(wantSuccess) {
+		t.Fatalf("unexpected connections: %+v", connections)
+	}
+	for _, conn := range connections {
+		metrics := conn.Telemetry
+		if metrics.SampleCount != 2 || metrics.SuccessCount != wantSuccess[conn.ID] ||
+			metrics.ErrorCount != metrics.SampleCount-metrics.SuccessCount || metrics.AverageLatencyMs <= 0 {
+			t.Fatalf("unexpected observed attempts for %s: %+v", conn.ID, metrics)
+		}
 	}
 }

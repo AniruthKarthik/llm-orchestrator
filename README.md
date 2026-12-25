@@ -22,7 +22,7 @@ Design, govern, and run multi-step AI pipelines with durable checkpointing, huma
 
 Most AI prototypes break the moment they become business-critical: pipelines fail halfway through, retry steps silently repeat billable API calls, sensitive actions run without oversight, and teams get locked into one provider.
 
-**LLM Orchestrator** is a self-hosted execution platform that turns declarative AI workflows into resilient, auditable dependency graphs (DAGs). It pairs a visual workflow builder, REST/WebSocket API, and CLI with durable PostgreSQL state (migrations `000001`–`000045`), multi-workspace isolation, role-based access control, and native support for cloud and local LLM providers (Groq, OpenAI, Anthropic, Gemini, OpenRouter via `OPENROUTER_API_KEY`, Ollama via `OLLAMA_BASE_URL`, and generic `LOCAL_LLM_URL` endpoints). See [agent infrastructure](docs/agent-infrastructure.md) and [external MCP servers](docs/mcp-servers.md) for the pluggable decision backend, MCP server registry/transports, LLM boss planner (`/goals`), hybrid vector + BM25 RAG, and configurable `MAX_FILE_BYTES`.
+**LLM Orchestrator** is a self-hosted execution platform that turns declarative AI workflows into resilient, auditable dependency graphs (DAGs). It pairs a visual workflow builder, REST/WebSocket API, and CLI with durable PostgreSQL state (migrations `000001`–`000046`), multi-workspace isolation, role-based access control, and native support for cloud and local LLM providers (Groq, OpenAI, Anthropic, Gemini, OpenRouter via `OPENROUTER_API_KEY`, Ollama via `OLLAMA_BASE_URL`, and generic `LOCAL_LLM_URL` endpoints). See [agent infrastructure](docs/agent-infrastructure.md) and [external MCP servers](docs/mcp-servers.md) for the pluggable decision backend, MCP server registry/transports, LLM boss planner (`/goals`), hybrid vector + BM25 RAG, and configurable `MAX_FILE_BYTES`.
 
 ---
 
@@ -49,6 +49,7 @@ Most AI prototypes break the moment they become business-critical: pipelines fai
 - **Provider Flexibility** — Switch or route across Groq, OpenAI, Anthropic, Google Gemini, and self-hosted OpenAI-compatible endpoints (`LOCAL_LLM_URL`).
 - **Goal-Driven Coordination** — Role-, capability-, and cost-aware routing with specialist discovery, handoffs, typed closed-set decisions, and domain memory.
 - **Interoperability** — Versioned tool catalogs plus **MCP** and **A2A** support for integrating external agents and services.
+- **Delegated execution** — `sandbox.run` dispatches to a registered external worker or calls a bounded HTTP fixture. The worker deployment supplies runtime isolation. [Execution contract](docs/runtime-contracts.md#sandbox-execution-boundary)
 
 ### Governance, Security & Reliability
 - **Human-in-the-Loop Approvals** — Pause workflows for one-time, attributable approve/reject decisions in the UI, API, or CLI.
@@ -180,7 +181,7 @@ To help technical buyers plan production rollouts transparently:
 | [Documentation Index](docs/README.md) | Complete knowledge base and module guides |
 | [Architecture](docs/architecture.md) | System layers, runtime boundaries, and extension points |
 | [API Reference](docs/api-reference.md) | REST endpoints, pagination cursors, WebSockets, and errors |
-| [Build & Deploy](docs/build-and-deploy.md) | Deployment modes, PostgreSQL migrations (`000001`–`000042`), backups, and probes |
+| [Build & Deploy](docs/build-and-deploy.md) | Deployment modes, PostgreSQL migrations (`000001`–`000046`), backups, and probes |
 | [Operations](docs/operations.md) | Runbooks, troubleshooting, migration recovery, and scoped CI triggers |
 | [Security](docs/security.md) | Authentication, browser sessions, CSRF protection, and credential isolation |
 | [Testing](docs/testing.md) | Verification suites, commands, and evidence limits |

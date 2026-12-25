@@ -381,12 +381,13 @@ func (w sandboxWorker) Execute(ctx context.Context, execCtx *ExecutionContext, t
 	output := observer.RedactString(string(raw))
 	w.executor.emitInteropEvent(ctx, execCtx, events.ToolInvoked, task, "sandbox", params.Kind, params.FixtureURL, "")
 	return map[string]any{
-		"kind":       params.Kind,
-		"isolated":   true,
-		"fixtureUrl": params.FixtureURL,
-		"httpStatus": resp.StatusCode,
-		"truncated":  truncated,
-		"output":     output,
+		"kind":          params.Kind,
+		"executionMode": "http_fixture",
+		"isolated":      false,
+		"fixtureUrl":    params.FixtureURL,
+		"httpStatus":    resp.StatusCode,
+		"truncated":     truncated,
+		"output":        output,
 	}, nil
 }
 
@@ -396,9 +397,15 @@ func sandboxAssignmentResult(params sandboxParams, assignmentID string, result m
 		return nil, fmt.Errorf("%w: sandbox worker result exceeded its output limit or could not be encoded", ErrOutcomeUncertain)
 	}
 	return map[string]any{
-		"kind": params.Kind, "workerId": params.WorkerID, "isolated": true, "status": "completed",
-		"allowedHosts": params.AllowedHosts, "maxOutputBytes": params.MaxOutputBytes,
-		"result": redactMemoryValue(result), "externalRef": assignmentID,
+		"kind":           params.Kind,
+		"workerId":       params.WorkerID,
+		"executionMode":  "external_worker",
+		"isolated":       false,
+		"status":         "completed",
+		"allowedHosts":   params.AllowedHosts,
+		"maxOutputBytes": params.MaxOutputBytes,
+		"result":         redactMemoryValue(result),
+		"externalRef":    assignmentID,
 	}, nil
 }
 

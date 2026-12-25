@@ -115,6 +115,31 @@ Use the global cursor endpoint for browser backfill across many workflows or sup
 | `GET /api/v1/mcp/servers`, `GET /api/v1/mcp/servers/{id}` | Any member | Lists or reads registered external MCP server definitions. |
 | `PUT /api/v1/mcp/servers/{id}`, `DELETE /api/v1/mcp/servers/{id}` | Owner | Creates, updates, or deletes a persistent MCP server (`http`, `streamable_http`, `sse`, `stdio`) with strict host/command allowlists and credential binding. |
 | `POST /api/v1/mcp/servers/{id}/tools` | Operator / Owner | Runs `initialize` + `tools/list`, returning sanitized schemas, `sideEffect` classification, and `actionRevision`. |
+| `POST /api/v1/goals` | Operator / Owner | Starts a goal and reports `planner` as `llm` or `capability` in the 202 result. |
 | `GET /api/v1/goals` | Any member | Lists goal coordinator runs with optional `status`, `before`, and `limit` (1–100, default 25) parameters. |
 | `GET /api/v1/goals/{runID}` | Any member | Returns status, `goal`, persisted `plan` (`GoalPlanSnapshot`), handoff trace, and merged output. |
 | `POST /api/v1/files`, `PUT /api/v1/files/{id}` | Builder / Operator / Owner | Enforces configurable `MAX_FILE_BYTES` (default `8388608` / 8 MiB, max `67108864` / 64 MiB). |
+
+Set `usePlanner: true` to require LLM planning. The configured default model can be overridden with `plannerModel` and an optional `plannerProvider`. Supplying a planner override also requests LLM planning. Requests without either planner selection use capability matching. A requested planner without an available connection returns 503. Invalid planner output returns 400 before run admission. Exhausted goal or workspace budget returns 429. Planner calls count against both budgets, including calls that return invalid plans. The optional `privacy: "local_only"` requires local routing for the planner and specialist tasks.
+
+### Start a goal from chat
+
+- In Slack, send an app mention followed by `goal <text>`. Subscribe the app to `app_mention` and use `POST /api/v1/channels/slack/events` as the Events API callback. [Slack app mention event](https://docs.slack.dev/reference/events/app_mention/)
+- In WhatsApp, send `goal <text>` to the mapped business phone number. The signed message must include a timestamp within five minutes of the server clock.
+- In Discord, use the `/goal` application command with its string `prompt` option. The acknowledgement includes the goal run ID.
+
+The sender needs an active channel identity and a live operator or owner role in an allowed room. The command uses capability matching and the existing goal size limit of 16 KiB. The workspace can enroll up to 30 chat goals per minute, subject to its concurrent run quota. Delivery IDs and admitted runs commit together. Repeated deliveries are acknowledged without creating a second goal.
+
+### Automatic recall
+
+Set `options.recall.knowledge: true` or `options.recall.memory: true` on an agent task in a workflow definition. Both default to off. Knowledge recall searches from the task prompt or run goal using the admitted actor’s live access. Set `options.recall.connectorId` to narrow results to one connector. Explicit `memory_context` or `knowledge_context` input takes precedence for that source.
+
+The agent receives up to four recent memories and up to four authorized active knowledge excerpts with citations. Workspace memories are available to all agent tasks. Private memories require an explicit binding to their owning agent. Retrieved context is redacted and fenced as reference data within the task’s context budget. A `local_only` route uses lexical recall when the configured embedding provider is external. The knowledge search API also accepts a `connectorId` filter.
+
+### Model connection telemetry
+
+`GET /api/v1/models/connections` and `GET /api/v1/models/connections/{id}` include a `telemetry` object after the connection has handled a model call. It reports `sampleCount`, `successCount`, `errorCount`, `averageLatencyMs`, `lastLatencyMs`, and `lastObservedAt`. The running server keeps the latest 64 generation calls per connection, for up to 256 recently used connections per workspace. Measurements cover dispatched calls, including planner and decision generation. Local rate-limit rejections and canceled calls are excluded. The router continues to order connections by configured policy and enforce privacy ceilings.
+
+### Sandbox task results
+
+A `sandbox.run` workflow task reports its `executionMode` as `external_worker` or `http_fixture`. The `isolated` field reports server-attested isolation and is false for both modes. For named jobs, use the returned `externalRef` to correlate the durable assignment. [Execution boundary](runtime-contracts.md#sandbox-execution-boundary)

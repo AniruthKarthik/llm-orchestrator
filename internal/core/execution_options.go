@@ -162,7 +162,15 @@ type ExecutionOptions struct {
 	Join        string              `json:"join,omitempty" yaml:"join,omitempty"`
 	ForEach     *Iteration          `json:"forEach,omitempty" yaml:"for_each,omitempty"`
 	Context     *ContextBudget      `json:"context,omitempty" yaml:"context,omitempty"`
+	Recall      *RecallOptions      `json:"recall,omitempty" yaml:"recall,omitempty"`
 	Images      []ImageInput        `json:"images,omitempty" yaml:"images,omitempty"`
+}
+
+// RecallOptions opts an agent task into durable memory or authorized knowledge context.
+type RecallOptions struct {
+	Memory      bool   `json:"memory,omitempty" yaml:"memory,omitempty"`
+	Knowledge   bool   `json:"knowledge,omitempty" yaml:"knowledge,omitempty"`
+	ConnectorID string `json:"connectorId,omitempty" yaml:"connector_id,omitempty"`
 }
 
 type OutputReference struct {
@@ -237,6 +245,10 @@ func (o *ExecutionOptions) Clone() *ExecutionOptions {
 	if o.Context != nil {
 		budget := *o.Context
 		copy.Context = &budget
+	}
+	if o.Recall != nil {
+		recall := *o.Recall
+		copy.Recall = &recall
 	}
 	return &copy
 }

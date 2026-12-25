@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -149,16 +150,19 @@ func (m *MemoryStore) CheckRunQuota(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return m.checkRunQuotaLocked()
+	return m.checkRunQuotaLocked("")
 }
 
-func (m *MemoryStore) checkRunQuotaLocked() error {
+func (m *MemoryStore) checkRunQuotaLocked(claimingRunID string) error {
 	if m.budget.MaxConcurrentRuns <= 0 {
 		return nil
 	}
 	active := 0
-	for _, r := range m.runs {
-		if r.record.Status == RunRunning {
+	for _, entry := range m.runs {
+		run := entry.record
+		// An admitted chat run holds its slot until it starts or becomes terminal.
+		if run.ID != claimingRunID && (run.Status == RunRunning ||
+			(run.Status == RunQueued && strings.HasPrefix(run.ID, channelGoalRunPrefix))) {
 			active++
 		}
 	}
@@ -344,7 +348,9 @@ func checkPostgresRunQuota(ctx context.Context, tx pgx.Tx, limit int, claimingRu
 		return nil
 	}
 	var active int
-	if err := tx.QueryRow(ctx, "SELECT count(*) FROM execution_runs WHERE status='RUNNING' AND id<>$1", claimingRunID).Scan(&active); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM execution_runs
+		WHERE id<>$1 AND (status='RUNNING' OR (status='QUEUED' AND id LIKE $2))`,
+		claimingRunID, channelGoalRunPrefix+"%").Scan(&active); err != nil {
 		return err
 	}
 	if active >= limit {

@@ -139,7 +139,7 @@ func ValidateModelConnection(c *ModelConnection) error {
 	}
 	c.Provider = strings.ToLower(strings.TrimSpace(c.Provider))
 	switch c.Provider {
-	case "openai", "anthropic", "gemini", "groq", "local":
+	case "openai", "anthropic", "gemini", "groq", "local", "elevenlabs":
 	default:
 		return fmt.Errorf("%w: unsupported provider %q", ErrInvalid, c.Provider)
 	}
@@ -184,6 +184,22 @@ func ValidateModelConnection(c *ModelConnection) error {
 		return fmt.Errorf("%w: cloud provider %q cannot claim local_only privacy without a local endpoint", ErrInvalid, c.Provider)
 	}
 
+	if c.Provider == "elevenlabs" {
+		if c.AccountType != AccountAPIKey {
+			return fmt.Errorf("%w: elevenlabs requires accountType api_key", ErrUnsupportedModel)
+		}
+		if c.Privacy != PrivacyStandard {
+			return fmt.Errorf("%w: elevenlabs connections must use standard privacy", ErrInvalid)
+		}
+		if c.CredentialID == "" {
+			return fmt.Errorf("%w: elevenlabs requires a vault credentialId", ErrInvalid)
+		}
+		if c.Capabilities.Tools || c.Capabilities.Vision || c.Capabilities.Streaming || c.Capabilities.JSON ||
+			c.Capabilities.Local || c.Capabilities.ImageGeneration || c.Capabilities.AudioTranscription {
+			return fmt.Errorf("%w: elevenlabs connections support speechSynthesis only", ErrInvalid)
+		}
+		c.Capabilities.SpeechSynthesis = true
+	}
 	c.Endpoint = strings.TrimSpace(c.Endpoint)
 	if c.Provider == "local" && c.Endpoint == "" {
 		return fmt.Errorf("%w: local provider requires an endpoint URL", ErrInvalid)
@@ -196,7 +212,14 @@ func ValidateModelConnection(c *ModelConnection) error {
 		if u.User != nil {
 			return fmt.Errorf("%w: endpoint must not embed credentials", ErrInvalid)
 		}
-		if c.Privacy == PrivacyLocalOnly || c.Provider == "local" {
+		if c.Provider == "elevenlabs" {
+			if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+				return fmt.Errorf("%w: elevenlabs endpoint must not include query or fragment", ErrInvalid)
+			}
+			if u.Scheme != "https" && !strings.EqualFold(u.Hostname(), "localhost") && !net.ParseIP(u.Hostname()).IsLoopback() {
+				return fmt.Errorf("%w: elevenlabs remote endpoint must use HTTPS", ErrInvalid)
+			}
+		} else if c.Privacy == PrivacyLocalOnly || c.Provider == "local" {
 			if !IsLocalHost(u.Hostname()) {
 				return fmt.Errorf("%w: local_only endpoint host %q is not loopback or private", ErrInvalid, u.Hostname())
 			}

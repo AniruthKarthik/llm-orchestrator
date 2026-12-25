@@ -15,6 +15,7 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/events"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/elevenlabs"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
@@ -162,9 +163,6 @@ func parseAudioSynthesizeParams(input map[string]any, opts *core.ExecutionOption
 	}
 	p.Voice, _ = input["voice"].(string)
 	p.Voice = strings.TrimSpace(p.Voice)
-	if p.Voice == "" {
-		p.Voice = "alloy"
-	}
 	p.Format, _ = input["format"].(string)
 	p.Format = strings.ToLower(strings.TrimSpace(p.Format))
 	if p.Format == "" {
@@ -554,6 +552,21 @@ func (w audioSynthesizeWorker) Execute(ctx context.Context, execCtx *ExecutionCo
 	if !ok {
 		return nil, fmt.Errorf("%w: provider %q does not implement SpeechSynthesizer", ErrNotApplied, providerName)
 	}
+	voice := params.Voice
+	if voice == "" {
+		if providerName == elevenlabs.Name {
+			return nil, fmt.Errorf("%w: elevenlabs requires an explicit voice ID", ErrNotApplied)
+		}
+		voice = "alloy"
+	}
+	if providerName == elevenlabs.Name {
+		if params.Format != "mp3" {
+			return nil, fmt.Errorf("%w: elevenlabs supports mp3 output only", ErrNotApplied)
+		}
+		if params.Speed != 0 && (params.Speed < 0.7 || params.Speed > 1.2) {
+			return nil, fmt.Errorf("%w: elevenlabs speech speed must be between 0.7 and 1.2", ErrNotApplied)
+		}
+	}
 
 	actor := ActorFrom(ctx)
 	if execCtx != nil && execCtx.requestedBy != "" {
@@ -569,7 +582,7 @@ func (w audioSynthesizeWorker) Execute(ctx context.Context, execCtx *ExecutionCo
 	resp, err := synth.SynthesizeSpeech(ctx, providers.SpeechSynthesizeRequest{
 		Model:    modelName,
 		Input:    text,
-		Voice:    params.Voice,
+		Voice:    voice,
 		Format:   params.Format,
 		Speed:    params.Speed,
 		Metadata: map[string]any{"workflowId": task.WorkflowID, "taskId": task.ID},
@@ -621,7 +634,7 @@ func (w audioSynthesizeWorker) Execute(ctx context.Context, execCtx *ExecutionCo
 		"mediaType":   rec.MediaType,
 		"size":        rec.Size,
 		"format":      params.Format,
-		"voice":       params.Voice,
+		"voice":       voice,
 		"durationSec": resp.DurationSec,
 		"provider":    providerName,
 		"model":       modelName,

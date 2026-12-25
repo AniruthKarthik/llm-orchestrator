@@ -118,3 +118,39 @@ func TestModelConnectionsStoreAndValidation(t *testing.T) {
 	}
 }
 
+func TestElevenLabsModelConnectionValidation(t *testing.T) {
+	ctx := t.Context()
+	s := NewMemoryStore()
+
+	conn, err := s.PutModelConnection(ctx, ModelConnection{
+		ID: "el-voice", Provider: "elevenlabs", CredentialID: "el-key",
+		Models: []string{"eleven_multilingual_v2"}, Enabled: true,
+	})
+	if err != nil || conn.Privacy != PrivacyStandard || conn.AccountType != AccountAPIKey ||
+		!conn.Capabilities.SpeechSynthesis || conn.Capabilities.Local {
+		t.Fatalf("unexpected saved elevenlabs connection: %+v (%v)", conn, err)
+	}
+
+	cases := []struct {
+		name string
+		conn ModelConnection
+		want error
+	}{
+		{"local_only rejected", ModelConnection{ID: "el-bad", Provider: "elevenlabs", Endpoint: "http://127.0.0.1:9999/v1", CredentialID: "el-key", Privacy: PrivacyLocalOnly, Enabled: true}, ErrInvalid},
+		{"zero_retention rejected", ModelConnection{ID: "el-bad", Provider: "elevenlabs", CredentialID: "el-key", Privacy: PrivacyEnterpriseZeroRetention, Enabled: true}, ErrInvalid},
+		{"enterprise_sso rejected", ModelConnection{ID: "el-bad", Provider: "elevenlabs", CredentialID: "el-key", AccountType: AccountEnterpriseSSO, Enabled: true}, ErrUnsupportedModel},
+		{"missing credential rejected", ModelConnection{ID: "el-bad", Provider: "elevenlabs", Enabled: true}, ErrInvalid},
+		{"tools capability rejected", ModelConnection{ID: "el-bad", Provider: "elevenlabs", CredentialID: "el-key", Capabilities: ModelCapabilities{Tools: true}, Enabled: true}, ErrInvalid},
+		{"transcription capability rejected", ModelConnection{ID: "el-bad", Provider: "elevenlabs", CredentialID: "el-key", Capabilities: ModelCapabilities{AudioTranscription: true}, Enabled: true}, ErrInvalid},
+		{"local capability rejected", ModelConnection{ID: "el-bad", Provider: "elevenlabs", CredentialID: "el-key", Capabilities: ModelCapabilities{Local: true}, Enabled: true}, ErrInvalid},
+		{"non-loopback http rejected", ModelConnection{ID: "el-bad", Provider: "elevenlabs", Endpoint: "http://192.168.1.5:8000/v1", CredentialID: "el-key", Enabled: true}, ErrInvalid},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := s.PutModelConnection(ctx, tc.conn); !errors.Is(err, tc.want) {
+				t.Fatalf("%s: expected %v, got %v", tc.name, tc.want, err)
+			}
+		})
+	}
+}
+

@@ -1,11 +1,13 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
 func (s *Server) handleListGoals(w http.ResponseWriter, r *http.Request) {
@@ -75,7 +77,14 @@ func (s *Server) handleStartGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	plan, err := s.executor.StartGoal(r.Context(), req)
 	if err != nil {
-		s.writeStoreError(w, err)
+		switch {
+		case errors.Is(err, executor.ErrGoalPlannerUnavailable):
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+		case errors.Is(err, store.ErrBudgetExhausted):
+			writeError(w, http.StatusTooManyRequests, err.Error())
+		default:
+			s.writeStoreError(w, err)
+		}
 		return
 	}
 	writeJSON(w, http.StatusAccepted, plan)
@@ -126,4 +135,3 @@ func (s *Server) handleCancelGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "canceling", "runId": runID})
 }
-

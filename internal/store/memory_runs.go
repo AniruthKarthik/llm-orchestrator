@@ -27,7 +27,7 @@ func (m *MemoryStore) CreateRun(ctx context.Context, run RunRecord, tasks []Task
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, exists := m.runs[run.ID]; exists {
+	if _, exists := m.runs[run.ID]; exists && run.Admission.ChannelGoal == nil {
 		return ErrConflict
 	}
 	if run.ParentID != "" {
@@ -63,6 +63,11 @@ func (m *MemoryStore) CreateRun(ctx context.Context, run RunRecord, tasks []Task
 	}
 	if admission := run.Admission.Voice; admission != nil {
 		if _, err := m.commitVoiceTransition(*admission, run.ID, run.Definition.RequestedBy); err != nil {
+			return err
+		}
+	}
+	if admission := run.Admission.ChannelGoal; admission != nil {
+		if err := m.admitChannelGoal(*admission, run.Definition.RequestedBy); err != nil {
 			return err
 		}
 	}
@@ -158,7 +163,7 @@ func (m *MemoryStore) StartRun(ctx context.Context, workflow WorkflowRecord, tas
 	if r == nil || r.record.WorkflowID != workflow.ID || r.record.Status != RunQueued {
 		return ErrConflict
 	}
-	if err := m.checkRunQuotaLocked(); err != nil {
+	if err := m.checkRunQuotaLocked(workflow.RunID); err != nil {
 		return err
 	}
 	r.record.Status, r.record.StartedAt = RunRunning, workflow.StartedAt

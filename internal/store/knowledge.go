@@ -29,13 +29,14 @@ const (
 )
 
 type KnowledgeChunk struct {
-	ID         string    `json:"id"`
-	DocumentID string    `json:"documentId"`
-	ChunkIndex int       `json:"chunkIndex"`
-	Location   string    `json:"location"`
-	Text       string    `json:"text"`
-	TokenCount int       `json:"tokenCount"`
-	Embedding  []float32 `json:"embedding,omitempty"`
+	ID          string    `json:"id"`
+	DocumentID  string    `json:"documentId"`
+	ChunkIndex  int       `json:"chunkIndex"`
+	Location    string    `json:"location"`
+	Text        string    `json:"text"`
+	TokenCount  int       `json:"tokenCount"`
+	Embedding   []float32 `json:"embedding,omitempty"`
+	vectorScore *float64
 }
 
 type KnowledgeDocument struct {
@@ -64,8 +65,11 @@ type KnowledgeQuery struct {
 	MemberID     string    `json:"memberId,omitempty"`
 	Role         string    `json:"role,omitempty"`
 	SourceTypes  []string  `json:"sourceTypes,omitempty"`
+	ConnectorID  string    `json:"connectorId,omitempty"`
 	IncludeStale bool      `json:"includeStale,omitempty"`
 	Limit        int       `json:"limit,omitempty"`
+	// RedactSnippet sanitizes the entire excerpt source before it is shortened.
+	RedactSnippet func(string) string `json:"-"`
 }
 
 type KnowledgeHit struct {
@@ -261,16 +265,24 @@ func CosineSimilarity(a, b []float32) float64 {
 		normA += fa * fa
 		normB += fb * fb
 	}
-	if normA == 0 || normB == 0 {
+	if normA == 0 || normB == 0 || math.IsNaN(dot) || math.IsInf(normA, 0) || math.IsInf(normB, 0) {
 		return 0
 	}
 	return dot / (math.Sqrt(normA) * math.Sqrt(normB))
 }
 
-func rankKnowledgeChunksHybrid(query string, queryVec []float32, limit int, visit visitKnowledgeChunks) ([]KnowledgeHit, error) {
+func normalizeKnowledgeLimit(limit int) int {
+	if limit <= 0 || limit > 25 {
+		return 5
+	}
+	return limit
+}
+
+func rankKnowledgeChunksHybrid(q KnowledgeQuery, visit visitKnowledgeChunks) ([]KnowledgeHit, error) {
+	queryVec := q.QueryVector
 	terms := make([]string, 0)
 	index := make(map[string]int)
-	for _, token := range TokenizeKnowledge(query) {
+	for _, token := range TokenizeKnowledge(q.Query) {
 		if _, found := index[token]; !found {
 			index[token] = len(terms)
 			terms = append(terms, token)
@@ -280,9 +292,7 @@ func rankKnowledgeChunksHybrid(query string, queryVec []float32, limit int, visi
 	if len(terms) == 0 && len(queryVec) == 0 {
 		return hits, nil
 	}
-	if limit <= 0 || limit > 25 {
-		limit = 5
-	}
+	limit := normalizeKnowledgeLimit(q.Limit)
 	counts := make([]int, len(terms))
 	countTerms := func(doc KnowledgeDocument, chunk KnowledgeChunk) int {
 		clear(counts)
@@ -303,7 +313,7 @@ func rankKnowledgeChunksHybrid(query string, queryVec []float32, limit int, visi
 	if err := visit(func(doc KnowledgeDocument, chunk KnowledgeChunk) {
 		sumLength += float64(countTerms(doc, chunk))
 		total++
-		if len(queryVec) > 0 && len(chunk.Embedding) == len(queryVec) {
+		if len(queryVec) > 0 && (chunk.vectorScore != nil || len(chunk.Embedding) == len(queryVec)) {
 			hasVectors = true
 		}
 		for i, count := range counts {
@@ -352,7 +362,7 @@ func rankKnowledgeChunksHybrid(query string, queryVec []float32, limit int, visi
 			if score <= 0 {
 				return
 			}
-			appendKnowledgeHit(&hits, limit, doc, chunk, score)
+			appendKnowledgeHit(&hits, limit, doc, chunk, score, q.RedactSnippet)
 		}); err != nil {
 			return nil, err
 		}
@@ -370,9 +380,11 @@ func rankKnowledgeChunksHybrid(query string, queryVec []float32, limit int, visi
 	}
 	if err := visit(func(doc KnowledgeDocument, chunk KnowledgeChunk) {
 		bm := bm25Score(doc, chunk)
-		vec := CosineSimilarity(queryVec, chunk.Embedding)
-		if vec < 0 {
-			vec = 0
+		var vec float64
+		if chunk.vectorScore != nil {
+			vec = *chunk.vectorScore
+		} else {
+			vec = max(0, CosineSimilarity(queryVec, chunk.Embedding))
 		}
 		var score float64
 		if maxBM25 > 0 {
@@ -383,14 +395,14 @@ func rankKnowledgeChunksHybrid(query string, queryVec []float32, limit int, visi
 		if score <= 0 {
 			return
 		}
-		appendKnowledgeHit(&hits, limit, doc, chunk, score)
+		appendKnowledgeHit(&hits, limit, doc, chunk, score, q.RedactSnippet)
 	}); err != nil {
 		return nil, err
 	}
 	return hits, nil
 }
 
-func appendKnowledgeHit(hits *[]KnowledgeHit, limit int, doc KnowledgeDocument, chunk KnowledgeChunk, score float64) {
+func appendKnowledgeHit(hits *[]KnowledgeHit, limit int, doc KnowledgeDocument, chunk KnowledgeChunk, score float64, redact func(string) string) {
 	hit := KnowledgeHit{Score: math.Round(score*1000) / 1000, DocumentID: doc.ID, Location: chunk.Location}
 	if len(*hits) == limit && !knowledgeHitPrecedes(hit, (*hits)[len(*hits)-1]) {
 		return
@@ -398,6 +410,9 @@ func appendKnowledgeHit(hits *[]KnowledgeHit, limit int, doc KnowledgeDocument, 
 	hit.SourceType, hit.SourceID, hit.Title = doc.SourceType, doc.SourceID, doc.Title
 	hit.Revision, hit.SourceURL = doc.Revision, doc.SourceURL
 	hit.Snippet = chunk.Text
+	if redact != nil {
+		hit.Snippet = redact(hit.Snippet)
+	}
 	if len(hit.Snippet) > 400 {
 		hit.Snippet = hit.Snippet[:400] + "…"
 	}
@@ -580,6 +595,9 @@ func (m *MemoryStore) SearchKnowledge(ctx context.Context, q KnowledgeQuery) ([]
 	}
 	lookup := m.knowledgeLookupLocked()
 	for _, doc := range m.knowledgeDocs {
+		if q.ConnectorID != "" && q.ConnectorID != doc.ConnectorID {
+			continue
+		}
 		if len(q.SourceTypes) > 0 && !slices.Contains(q.SourceTypes, doc.SourceType) {
 			continue
 		}
@@ -600,7 +618,7 @@ func (m *MemoryStore) SearchKnowledge(ctx context.Context, q KnowledgeQuery) ([]
 		}
 	}
 	m.mutex.RUnlock()
-	return rankKnowledgeChunksHybrid(q.Query, q.QueryVector, q.Limit, func(yield func(KnowledgeDocument, KnowledgeChunk)) error {
+	return rankKnowledgeChunksHybrid(q, func(yield func(KnowledgeDocument, KnowledgeChunk)) error {
 		for _, candidate := range candidates {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -847,10 +865,21 @@ func (s *PostgresStore) SearchKnowledge(ctx context.Context, q KnowledgeQuery) (
 	defer cancel()
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
 		lookup := postgresKnowledgeLookup(tx, s.WorkspaceID())
-		var err error
-		out, err = rankKnowledgeChunksHybrid(q.Query, q.QueryVector, q.Limit, func(yield func(KnowledgeDocument, KnowledgeChunk)) error {
-			return s.visitKnowledgeCandidates(ctx, tx, q, lookup, yield)
-		})
+		scores, err := s.knowledgeVectorScores(ctx, tx, q, lookup)
+		if err != nil {
+			return err
+		}
+		rank := func(scores map[string]float64) ([]KnowledgeHit, error) {
+			return rankKnowledgeChunksHybrid(q, func(yield func(KnowledgeDocument, KnowledgeChunk)) error {
+				return s.visitAuthorizedKnowledgePages(ctx, tx, q, lookup, func(ids []string, documents map[string]KnowledgeDocument) error {
+					return visitKnowledgeChunkPage(ctx, tx, ids, documents, scores, yield)
+				})
+			})
+		}
+		out, err = rank(scores)
+		if err == nil && len(scores) > 0 && len(out) < normalizeKnowledgeLimit(q.Limit) {
+			out, err = rank(nil)
+		}
 		return err
 	})
 	if err != nil {
@@ -859,7 +888,7 @@ func (s *PostgresStore) SearchKnowledge(ctx context.Context, q KnowledgeQuery) (
 	return out, nil
 }
 
-func (s *PostgresStore) visitKnowledgeCandidates(ctx context.Context, tx pgx.Tx, q KnowledgeQuery, lookup knowledgeLookup, yield func(KnowledgeDocument, KnowledgeChunk)) error {
+func (s *PostgresStore) visitAuthorizedKnowledgePages(ctx context.Context, tx pgx.Tx, q KnowledgeQuery, lookup knowledgeLookup, visit func([]string, map[string]KnowledgeDocument) error) error {
 	after := ""
 	for {
 		page, err := s.knowledgeCandidatePage(ctx, tx, q, after)
@@ -878,7 +907,7 @@ func (s *PostgresStore) visitKnowledgeCandidates(ctx context.Context, tx pgx.Tx,
 				documents[doc.ID] = doc
 			}
 		}
-		if err := visitKnowledgeChunkPage(ctx, tx, ids, documents, yield); err != nil {
+		if err := visit(ids, documents); err != nil {
 			return err
 		}
 		if len(page) < knowledgePageSize {
@@ -893,9 +922,10 @@ func (s *PostgresStore) knowledgeCandidatePage(ctx context.Context, tx pgx.Tx, q
 		WHERE id > $1 AND provenance IS NOT NULL AND status NOT IN ('REVOKED','DELETED')
 		AND (COALESCE(cardinality($2::text[]),0)=0 OR source_type=ANY($2))
 		AND ($3 OR status <> 'STALE')
+		AND ($7='' OR connector_id=$7)
 		AND ($4='owner' OR ((allowed_members='[]'::jsonb OR allowed_members ? $5)
 		                    AND (allowed_roles='[]'::jsonb OR allowed_roles ? $4)))
-		ORDER BY id LIMIT $6`, after, q.SourceTypes, q.IncludeStale, q.Role, q.MemberID, knowledgePageSize)
+		ORDER BY id LIMIT $6`, after, q.SourceTypes, q.IncludeStale, q.Role, q.MemberID, knowledgePageSize, q.ConnectorID)
 	if err != nil {
 		return nil, err
 	}
@@ -911,12 +941,13 @@ func (s *PostgresStore) knowledgeCandidatePage(ctx context.Context, tx pgx.Tx, q
 	return page, rows.Err()
 }
 
-func visitKnowledgeChunkPage(ctx context.Context, tx pgx.Tx, ids []string, documents map[string]KnowledgeDocument, yield func(KnowledgeDocument, KnowledgeChunk)) error {
+func visitKnowledgeChunkPage(ctx context.Context, tx pgx.Tx, ids []string, documents map[string]KnowledgeDocument, scores map[string]float64, yield func(KnowledgeDocument, KnowledgeChunk)) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := tx.Query(ctx, `SELECT id, document_id, chunk_index, location, text, token_count, embedding
-		FROM knowledge_chunks WHERE document_id=ANY($1) ORDER BY document_id,chunk_index`, ids)
+	rows, err := tx.Query(ctx, `SELECT id, document_id, chunk_index, location, text, token_count,
+		CASE WHEN $2 THEN NULL ELSE embedding END
+		FROM knowledge_chunks WHERE document_id=ANY($1) ORDER BY document_id,chunk_index`, ids, scores != nil)
 	if err != nil {
 		return err
 	}
@@ -925,6 +956,9 @@ func visitKnowledgeChunkPage(ctx context.Context, tx pgx.Tx, ids []string, docum
 		var ch KnowledgeChunk
 		if err := rows.Scan(&ch.ID, &ch.DocumentID, &ch.ChunkIndex, &ch.Location, &ch.Text, &ch.TokenCount, &ch.Embedding); err != nil {
 			return err
+		}
+		if score, found := scores[ch.ID]; found {
+			ch.vectorScore = &score
 		}
 		yield(documents[ch.DocumentID], ch)
 	}

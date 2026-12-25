@@ -1,4 +1,4 @@
-export type ModelProvider = 'openai' | 'anthropic' | 'gemini' | 'groq' | 'local';
+export type ModelProvider = 'openai' | 'anthropic' | 'gemini' | 'groq' | 'local' | 'elevenlabs';
 export type ModelAccountType = 'api_key' | 'enterprise_sso' | 'local';
 export type ModelPrivacyTier = 'standard' | 'enterprise_zero_retention' | 'local_only';
 export type ModelRoutingPrefer = '' | 'cost' | 'latency' | 'privacy';
@@ -78,6 +78,7 @@ export const MODEL_PROVIDERS: { value: ModelProvider; label: string }[] = [
   { value: 'gemini', label: 'Gemini' },
   { value: 'groq', label: 'Groq' },
   { value: 'local', label: 'Local (Ollama / OpenAI-compatible)' },
+  { value: 'elevenlabs', label: 'ElevenLabs (Speech synthesis only)' },
 ];
 
 export const PRIVACY_TIERS: { value: ModelPrivacyTier; label: string; hint: string }[] = [

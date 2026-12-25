@@ -17,9 +17,10 @@ import (
 )
 
 type executorBudgetHook struct {
-	executor *Executor
-	actor    string
-	goal     *goalTokenBudget
+	executor     *Executor
+	actor        string
+	goal         *goalTokenBudget
+	preAdmission bool
 }
 
 var (
@@ -80,7 +81,7 @@ func (h executorBudgetHook) Reserve(ctx context.Context, provider, model string,
 	}
 	goalReservation, err := h.goal.reserve(req)
 	if err != nil {
-		h.executor.recordBudgetAlert(ctx, task.WorkflowID, task.RunID, task.ID, h.actor, provider, model, task.Attempt, err.Error())
+		h.recordBudgetAlert(ctx, task, provider, model, err)
 		return nil, err
 	}
 	rate, priced := h.executor.textModelRate(provider, model)
@@ -146,9 +147,18 @@ func (h executorBudgetHook) reserve(ctx context.Context, task *core.Task, provid
 	res.ID, res.RunID, res.WorkflowID, res.TaskID = "usage-"+core.NewID(), task.RunID, task.WorkflowID, task.ID
 	saved, err := h.executor.store.ReserveUsage(ctx, res)
 	if err != nil {
-		h.executor.recordBudgetAlert(ctx, task.WorkflowID, task.RunID, task.ID, h.actor, provider, model, task.Attempt, err.Error())
+		h.recordBudgetAlert(ctx, task, provider, model, err)
 	}
 	return saved, err
+}
+
+func (h executorBudgetHook) recordBudgetAlert(ctx context.Context, task *core.Task, provider, model string, err error) {
+	runID := task.RunID
+	if h.preAdmission {
+		// Planning reserves usage before the run record exists.
+		runID = ""
+	}
+	h.executor.recordBudgetAlert(ctx, task.WorkflowID, runID, task.ID, h.actor, provider, model, task.Attempt, err.Error())
 }
 
 func providerRequestRejected(err error) bool {

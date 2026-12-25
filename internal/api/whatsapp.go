@@ -9,14 +9,18 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/executor"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
 )
 
 const (
 	whatsAppVerifyTokenCredID = "whatsapp-verify-token"
 	whatsAppAppSecretCredID   = "whatsapp-app-secret"
+	maxWhatsAppGoalSkew       = 5 * time.Minute
 )
 
 func verifyWhatsAppSignature(appSecret, sigHeader string, body []byte) bool {
@@ -77,6 +81,7 @@ type waParsedCommand struct {
 	ApprovalID string
 	RunID      string
 	Reason     string
+	Goal       string
 }
 
 func parseWhatsAppCommand(msgType, textBody, buttonID string) (waParsedCommand, error) {
@@ -93,6 +98,9 @@ func parseWhatsAppCommand(msgType, textBody, buttonID string) (waParsedCommand, 
 			ApprovalID: parts[3],
 		}, nil
 	case "text":
+		if goal, ok := chatGoalCommand(textBody); ok {
+			return waParsedCommand{Kind: "goal", Goal: goal}, validateChannelGoal(goal)
+		}
 		fields := strings.Fields(strings.TrimSpace(textBody))
 		if len(fields) == 0 {
 			return waParsedCommand{}, fmt.Errorf("empty WhatsApp command")
@@ -136,9 +144,13 @@ func (s *Server) handleWhatsAppEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "whatsapp app secret not configured")
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, (256<<10)+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "unable to read WhatsApp payload")
+		return
+	}
+	if len(raw) > 256<<10 {
+		writeError(w, http.StatusRequestEntityTooLarge, "WhatsApp payload exceeds 256 KiB")
 		return
 	}
 	if !verifyWhatsAppSignature(appSecret, r.Header.Get("X-Hub-Signature-256"), raw) {
@@ -156,10 +168,11 @@ func (s *Server) handleWhatsAppEvents(w http.ResponseWriter, r *http.Request) {
 						PhoneNumberID string `json:"phone_number_id"`
 					} `json:"metadata"`
 					Messages []struct {
-						ID   string `json:"id"`
-						From string `json:"from"`
-						Type string `json:"type"`
-						Text *struct {
+						ID        string          `json:"id"`
+						From      string          `json:"from"`
+						Type      string          `json:"type"`
+						Timestamp json.RawMessage `json:"timestamp"`
+						Text      *struct {
 							Body string `json:"body"`
 						} `json:"text"`
 						Interactive *struct {
@@ -244,6 +257,23 @@ func (s *Server) handleWhatsAppEvents(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				switch cmd.Kind {
+				case "goal":
+					var timestamp string
+					if err := json.Unmarshal(m.Timestamp, &timestamp); err != nil {
+						writeError(w, http.StatusUnauthorized, "invalid WhatsApp goal message timestamp")
+						return
+					}
+					ts, err := strconv.ParseInt(timestamp, 10, 64)
+					now := time.Now()
+					sent := time.Unix(ts, 0)
+					if err != nil || sent.Before(now.Add(-maxWhatsAppGoalSkew)) || sent.After(now.Add(maxWhatsAppGoalSkew)) {
+						writeError(w, http.StatusUnauthorized, "invalid WhatsApp goal message timestamp")
+						return
+					}
+					if !allowed(role, startGoalRoute) {
+						writeError(w, http.StatusForbidden, "mapped role does not allow goal execution")
+						return
+					}
 				case "approve", "reject":
 					if !allowed(role, "POST /api/v1/workflows/{id}/tasks/{taskID}/approve") {
 						writeError(w, http.StatusForbidden, "mapped role does not allow approval decisions")
@@ -297,6 +327,20 @@ func (s *Server) handleWhatsAppEvents(w http.ResponseWriter, r *http.Request) {
 	// Phase 3: deduplicate and execute authorized inbound commands.
 	msgResults := []map[string]any{}
 	for _, pm := range pendingMsgs {
+		if pm.cmd.Kind == "goal" {
+			runID, ok := s.admitChannelGoal(w, r, pm.memberID, pm.cmd.Goal, store.ChannelGoalAdmission{
+				Channel: "whatsapp", DeliveryID: "msg:" + pm.msgID, ExternalUserID: pm.from, RoomID: pm.phoneNumberID,
+			})
+			if !ok {
+				return
+			}
+			item := map[string]any{"messageId": pm.msgID, "status": "duplicate"}
+			if runID != "" {
+				item["runId"], item["status"] = runID, "accepted"
+			}
+			msgResults = append(msgResults, item)
+			continue
+		}
 		fresh, err := s.store.ClaimChannelDelivery(r.Context(), "whatsapp", "msg:"+pm.msgID, "PROCESSED")
 		if err != nil {
 			s.writeStoreError(w, err)
@@ -332,4 +376,3 @@ func (s *Server) handleWhatsAppEvents(w http.ResponseWriter, r *http.Request) {
 		"statuses": statusResults,
 	})
 }
-

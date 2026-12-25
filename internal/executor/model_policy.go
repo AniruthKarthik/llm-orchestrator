@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/AniruthKarthik/llm-orchestrator/internal/core"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/observer"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/elevenlabs"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/openai"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/secrets"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/store"
@@ -58,19 +60,22 @@ type healthEntry struct {
 // ModelPool routes tasks across workspace-scoped ModelConnections with per-connection
 // rate limiting, outage cooldowns, privacy ceilings, and explicit fallback chains.
 type ModelPool struct {
-	store    store.ModelConnectionStore
-	mu       sync.Mutex
-	limiters map[string]limiterEntry
-	health   map[string]healthEntry
-	nowFn    func() time.Time
+	store             store.ModelConnectionStore
+	mu                sync.Mutex
+	limiters          map[string]limiterEntry
+	health            map[string]healthEntry
+	telemetry         map[string]*modelAttemptHistory
+	telemetrySequence uint64
+	nowFn             func() time.Time
 }
 
 func NewModelPool(s store.ModelConnectionStore) *ModelPool {
 	return &ModelPool{
-		store:    s,
-		limiters: make(map[string]limiterEntry),
-		health:   make(map[string]healthEntry),
-		nowFn:    time.Now,
+		store:     s,
+		limiters:  make(map[string]limiterEntry),
+		health:    make(map[string]healthEntry),
+		telemetry: make(map[string]*modelAttemptHistory),
+		nowFn:     time.Now,
 	}
 }
 
@@ -142,6 +147,18 @@ func (p *ModelPool) Acquire(conn store.ModelConnection) bool {
 	return entry.limiter.Allow()
 }
 
+func policyRequestsSpeechSynthesis(policy *core.ModelRoutingPolicy) bool {
+	if policy == nil {
+		return false
+	}
+	for _, reqCap := range policy.RequiredCapabilities {
+		if strings.EqualFold(strings.TrimSpace(reqCap), "speech_synthesis") {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *ModelPool) checkEligibility(c store.ModelConnection, policy *core.ModelRoutingPolicy, requiredPrivacy int) string {
 	if !c.Enabled {
 		return "connection disabled"
@@ -154,6 +171,9 @@ func (p *ModelPool) checkEligibility(c store.ModelConnection, policy *core.Model
 	}
 	if store.PrivacyRank(c.Privacy) < requiredPrivacy {
 		return fmt.Sprintf("privacy tier %q below required ceiling", c.Privacy)
+	}
+	if c.Provider == elevenlabs.Name && !policyRequestsSpeechSynthesis(policy) {
+		return `missing capability "speech_synthesis"`
 	}
 	if policy != nil {
 		for _, reqCap := range policy.RequiredCapabilities {
@@ -180,6 +200,10 @@ func (p *ModelPool) Route(ctx context.Context, policy *core.ModelRoutingPolicy) 
 }
 
 func (p *ModelPool) routeForModel(ctx context.Context, policy *core.ModelRoutingPolicy, model string) (RouteDecision, error) {
+	return p.routeForProviderModel(ctx, policy, "", model)
+}
+
+func (p *ModelPool) routeForProviderModel(ctx context.Context, policy *core.ModelRoutingPolicy, provider, model string) (RouteDecision, error) {
 	if err := policy.Validate(); err != nil {
 		return RouteDecision{}, fmt.Errorf("%w: %v", store.ErrInvalid, err)
 	}
@@ -210,6 +234,9 @@ func (p *ModelPool) routeForModel(ctx context.Context, policy *core.ModelRouting
 	var eligible []store.ModelConnection
 	var sawPrivacyBlock, sawCapMiss, sawOutage bool
 	checkEligibility := func(conn store.ModelConnection, privacy int) string {
+		if provider != "" && conn.Provider != provider {
+			return "different provider"
+		}
 		if model != "" && len(conn.Models) > 0 && !slices.Contains(conn.Models, model) {
 			return fmt.Sprintf("missing model %q", model)
 		}
@@ -376,6 +403,16 @@ func (p *ModelPool) ResolveProvider(ctx context.Context, conn store.ModelConnect
 		SupportsAudioTranscription: conn.Capabilities.AudioTranscription,
 		SupportsSpeechSynthesis:    conn.Capabilities.SpeechSynthesis,
 	}
+	if conn.Provider == elevenlabs.Name {
+		if secret == "" {
+			return nil, fmt.Errorf("elevenlabs connection %s requires a scoped vault credential", conn.ID)
+		}
+		prov, err := elevenlabs.NewProvider(secret, conn.Endpoint)
+		if err != nil {
+			return nil, err
+		}
+		return secrets.WrapRedacted(prov, secret), nil
+	}
 	if conn.Provider == "local" || conn.Endpoint != "" {
 		localOnly := conn.Provider == "local" || conn.Privacy == store.PrivacyLocalOnly
 		prov := openai.NewCompatibleProvider(conn.Provider, conn.Endpoint, secret, caps, localOnly)
@@ -424,9 +461,21 @@ func (p *ModelPool) VerifyEntitlement(ctx context.Context, id, agentID string, r
 		conn.EntitlementStatus, conn.EntitlementMessage = status, msg
 		return conn, err
 	}
+	persistedModels := models
+	if conn.Provider == elevenlabs.Name && len(conn.Models) > 0 {
+		for _, configured := range conn.Models {
+			if !slices.Contains(models, configured) {
+				msg := fmt.Sprintf("configured model %q is not enabled for speech synthesis", configured)
+				_ = p.store.UpdateModelEntitlement(ctx, id, store.EntitlementDenied, msg, nil)
+				conn.EntitlementStatus, conn.EntitlementMessage = store.EntitlementDenied, msg
+				return conn, errors.New(msg)
+			}
+		}
+		persistedModels = nil
+	}
 	p.ResetHealth(id)
 	msg := fmt.Sprintf("verified (%d models)", len(models))
-	if err := p.store.UpdateModelEntitlement(ctx, id, store.EntitlementVerified, msg, models); err != nil {
+	if err := p.store.UpdateModelEntitlement(ctx, id, store.EntitlementVerified, msg, persistedModels); err != nil {
 		return store.ModelConnection{}, err
 	}
 	return p.store.GetModelConnection(ctx, id)
@@ -449,16 +498,14 @@ func (e *Executor) executeRoutedAgent(
 	invoker governedToolInvoker,
 ) (map[string]any, error) {
 	policy := task.Options.ModelPolicy
-	var model string
 	if len(task.Options.Images) > 0 {
-		model = baseAgent.Model
 		if !slices.Contains(policy.RequiredCapabilities, "vision") {
 			copy := *policy
 			copy.RequiredCapabilities = append(slices.Clone(policy.RequiredCapabilities), "vision")
 			policy = &copy
 		}
 	}
-	decision, err := e.modelPool.routeForModel(ctx, policy, model)
+	decision, err := e.modelPool.routeForModel(ctx, policy, baseAgent.Model)
 	if err != nil {
 		return nil, err
 	}
@@ -488,7 +535,15 @@ func (e *Executor) executeRoutedAgent(
 		localReg := agents.NewAgentRegistry()
 		_ = localReg.Register(cloned)
 
-		taskCopy := task.Snapshot()
+		privacy := policy.Privacy
+		if conn.Privacy == store.PrivacyLocalOnly {
+			privacy = store.PrivacyLocalOnly
+		}
+		withRecall, err := e.withAutomaticRecall(ctx, execCtx, task, cloned.ID, privacy)
+		if err != nil {
+			return nil, err
+		}
+		taskCopy := withRecall.Snapshot()
 		opts := taskCopy.Options.Clone()
 		opts.Credential = conn.ID
 		taskCopy.Options = opts
@@ -498,6 +553,9 @@ func (e *Executor) executeRoutedAgent(
 			WithEventSink(e.publishEvent).
 			WithProviderResolver(staticProviderResolver{provider: prov}).
 			WithManagedProviders(false).
+			WithGenerationObserver(func(latency time.Duration, err error) {
+				e.modelPool.recordModelSample(conn.ID, latency, err)
+			}).
 			WithBudgetHook(executorBudgetHook{executor: e, actor: execCtx.requestedBy, goal: execCtx.goalBudget}).
 			WithCorrelation(e.store.WorkspaceID(), execCtx.requestedBy).
 			WithToolInvoker(invoker)

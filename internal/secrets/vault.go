@@ -14,6 +14,7 @@ import (
 
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/anthropic"
+	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/elevenlabs"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/gemini"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/groq"
 	"github.com/AniruthKarthik/llm-orchestrator/internal/providers/openai"
@@ -273,6 +274,8 @@ func Adapter(provider, key string) (providers.Provider, error) {
 		return anthropic.NewAnthropicProvider(key), nil
 	case "gemini":
 		return gemini.NewGeminiProvider(key), nil
+	case elevenlabs.Name:
+		return elevenlabs.NewProvider(key, "")
 	default:
 		return nil, ErrDenied
 	}

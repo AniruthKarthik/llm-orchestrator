@@ -207,9 +207,10 @@ func (w *remoteWorker) waitForAssignment(ctx context.Context, id string) (output
 	}
 }
 
-// RunIsolatedCommand runs a local external worker binary with a clean environment,
-// dedicated temporary scratch directory, process-group kill on timeout/cancel,
-// and bounded stdout output.
+// RunIsolatedCommand runs a trusted binary with a clean environment, temporary
+// working directory, process-group cancellation, and bounded stdout. The command
+// inherits the calling process's operating-system permissions. Deploy untrusted
+// jobs in a worker environment with its own filesystem and network controls.
 func RunIsolatedCommand(ctx context.Context, deadline time.Duration, maxOutputBytes int, stdin []byte, name string, args ...string) ([]byte, error) {
 	if deadline <= 0 {
 		deadline = store.DefaultWorkerMaxTimeoutMs * time.Millisecond

@@ -51,6 +51,12 @@ type EmbeddingConfig struct {
 	timeoutErr error
 }
 
+// GoalPlannerConfig selects the default planner model from the workspace model pool.
+type GoalPlannerConfig struct {
+	Provider string
+	Model    string
+}
+
 // Config is the top-level configuration structure.
 type Config struct {
 	WorkspaceID     string
@@ -60,6 +66,7 @@ type Config struct {
 	Database        DatabaseConfig
 	Decision        DecisionConfig
 	Embedding       EmbeddingConfig
+	GoalPlanner     GoalPlannerConfig
 }
 
 func parseCommaList(raw string) []string {
@@ -165,6 +172,10 @@ func Load() *Config {
 			LocalOnly:     os.Getenv("DECISION_BACKEND_LOCAL_ONLY") == "true",
 			FallbackToLLM: os.Getenv("DECISION_BACKEND_FALLBACK_LLM") == "true",
 			timeoutErr:    decTimeoutErr,
+		},
+		GoalPlanner: GoalPlannerConfig{
+			Provider: strings.ToLower(strings.TrimSpace(os.Getenv("GOAL_PLANNER_PROVIDER"))),
+			Model:    strings.TrimSpace(os.Getenv("GOAL_PLANNER_MODEL")),
 		},
 		Embedding: EmbeddingConfig{
 			URL:        strings.TrimSpace(os.Getenv("EMBEDDING_URL")),
