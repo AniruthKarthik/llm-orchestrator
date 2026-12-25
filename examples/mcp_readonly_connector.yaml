@@ -1,0 +1,12 @@
+id: mcp-readonly-connector
+name: Read-only MCP connector recipe
+description: Query an owner-enrolled streamable_http MCP server using a readOnlyTools allowlist and scoped vault credential.
+tasks:
+  - id: search-kb
+    name: mcp.call
+    description: Invoke the allowlisted read-only docs.search tool on server kb-readonly.
+    input:
+      serverId: kb-readonly
+      tool: docs.search
+      arguments:
+        query: incident runbook
